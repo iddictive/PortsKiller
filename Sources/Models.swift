@@ -75,6 +75,7 @@ struct ActivityProcess: Identifiable, Hashable, Sendable {
     let targetPIDs: [Int32]
     let identity: ProcessIdentity?
     let canStop: Bool
+    var projectContext: String? = nil
 
     var primaryPID: Int32? {
         targetPIDs.first

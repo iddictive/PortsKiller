@@ -185,22 +185,26 @@ final class ProcessScanner {
                         || snapshot.resources.memoryBytes >= activityMinimumMemory)
             }
             .map { snapshot in
-                let executable = includingIdle ? Self.localExecutable(pid: snapshot.pid) : nil
+                let ownProcess = snapshot.ownerUID == getuid()
+                let executable = includingIdle || ownProcess ? Self.localExecutable(pid: snapshot.pid) : nil
                 let kind = activityKind(for: snapshot, executable: executable)
                 let allowsStop = includingIdle && (kind == .developerTool || kind == .other)
-                    && snapshot.ownerUID == getuid() && executable.map { Self.isActivityActionable(executable: $0, pid: snapshot.pid) } == true
+                    && ownProcess && executable.map { Self.isActivityActionable(executable: $0, pid: snapshot.pid) } == true
                 let identity = allowsStop ? Self.verifiedIdentity(for: snapshot, observedBefore: observedBefore) : nil
+                let context = ownProcess
+                    ? Self.activityContext(for: snapshot, executable: executable, snapshots: snapshots) : nil
                 return ActivityProcess(
                     id: "process:\(snapshot.pid)",
                     name: activityDisplayName(for: snapshot, executable: executable),
-                    detail: "PID \(snapshot.pid)",
+                    detail: [context, "PID \(snapshot.pid)"].compactMap { $0 }.joined(separator: " · "),
                     command: snapshot.command,
                     kind: kind,
                     resources: snapshot.resources,
                     processCount: 1,
                     targetPIDs: [snapshot.pid],
                     identity: identity,
-                    canStop: identity != nil
+                    canStop: identity != nil,
+                    projectContext: context
                 )
             }
             .sorted(by: resourceSort)
@@ -433,7 +437,7 @@ final class ProcessScanner {
     private func activityDisplayName(for snapshot: ProcessSnapshot, executable: String? = nil) -> String {
         if let executable {
             let name = URL(fileURLWithPath: executable).lastPathComponent
-            if name == "node", snapshot.command.hasPrefix("next-server") { return "Next.js server" }
+            if let title = Self.activityRuntimeTitle(executable: executable, command: snapshot.command) { return title }
             if !name.isEmpty && name != "/" { return name }
         }
         if let appRange = snapshot.command.range(of: ".app/", options: [.caseInsensitive, .backwards]) {
@@ -446,6 +450,47 @@ final class ProcessScanner {
         let executableName = URL(fileURLWithPath: snapshot.executable).lastPathComponent
         if !executableName.isEmpty && executableName != "/" { return executableName }
         return "PID \(snapshot.pid)"
+    }
+
+    static func activityRuntimeTitle(executable: String, command: String) -> String? {
+        let sample = AgentActivityScanner.Sample(pid: 0, parent: 0, executable: executable, cpu: nil)
+        if let provider = sample.runtimeProvider { return provider.title }
+        if let service = sample.service,
+           ["Computer use", "Codex hooks", "Codex artifact runtime"].contains(service) { return service }
+        guard sample.name == "node" else { return nil }
+        let words = command.split(whereSeparator: \.isWhitespace)
+        if command == "next-server" || command.hasPrefix("next-server (") {
+            return "Next.js server"
+        }
+        if let script = words.dropFirst().first, script.hasSuffix("/next/dist/bin/next"),
+           let mode = words.dropFirst(2).first, mode == "dev" || mode == "start" {
+            return "Next.js server"
+        }
+        return "Node.js"
+    }
+
+    private static func activityContext(for snapshot: ProcessSnapshot, executable: String?, snapshots: [Int32: ProcessSnapshot]) -> String? {
+        guard let executable else { return nil }
+        let sample = AgentActivityScanner.Sample(pid: snapshot.pid, parent: snapshot.parentPID, executable: executable, cpu: nil)
+        guard sample.service == nil, sample.runtimeProvider != .claudeDesktop,
+              sample.runtimeProvider != nil || ["node", "npm", "pnpm", "yarn", "bun", "tsx"].contains(sample.name) else { return nil }
+        let project = AgentActivityScanner.workingDirectory(snapshot.pid)
+            .flatMap(AgentActivityScanner.projectRoot)?.lastPathComponent
+        var parentID = snapshot.parentPID
+        var runtime: String?
+        for _ in 0..<8 {
+            guard parentID > 1, let parent = snapshots[parentID], parent.ownerUID == snapshot.ownerUID else { break }
+            let reported = AgentActivityScanner.Sample(pid: parent.pid, parent: parent.parentPID, executable: parent.executable, cpu: nil)
+            if reported.possiblyRuntime, let path = localExecutable(pid: parent.pid),
+               let provider = reported.resolving(to: path).runtimeProvider {
+                if provider != sample.runtimeProvider { runtime = provider.title }
+                break
+            }
+            guard parent.parentPID != parentID else { break }
+            parentID = parent.parentPID
+        }
+        let fields = [project, runtime].compactMap { $0 }
+        return fields.isEmpty ? nil : fields.joined(separator: " · ")
     }
 
     private func resourceSort(_ lhs: ActivityProcess, _ rhs: ActivityProcess) -> Bool {

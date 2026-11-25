@@ -62,7 +62,7 @@ struct QuickAppsView: View {
     private static let coreServicesPath = "/System/Library/CoreServices/"
     private static let rowHeight: CGFloat = 42
     private static let confirmationHeight: CGFloat = 64
-    static let width: CGFloat = 344
+    static let width: CGFloat = 328
     static let maxBodyHeight: CGFloat = 296
     static let maxChromeHeight: CGFloat = 182
 
@@ -183,6 +183,8 @@ struct QuickAppsView: View {
             .labelsHidden()
             .accessibilityIdentifier("quick-apps.category")
 
+            Spacer(minLength: 0)
+
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
@@ -200,8 +202,8 @@ struct QuickAppsView: View {
         WorkspaceFilterField(
             query: mode == .apps ? $appQuery : $processQuery,
             focus: $searchFocused,
-            prompt: mode == .apps ? "Filter apps" : "Process name or PID",
-            label: mode == .apps ? "Filter running apps" : "Filter local processes by name or PID",
+            prompt: mode == .apps ? "Filter apps" : "Name, project, PID",
+            label: mode == .apps ? "Filter running apps" : "Filter local processes by name, project, or PID",
             identifier: "quick-apps.search", height: 32
         )
     }
@@ -363,6 +365,7 @@ struct QuickAppsView: View {
             return "Claude " + role.trimmingCharacters(in: CharacterSet(charactersIn: ")"))
         }
         if name == "Codex (Aperitif Renderer)" { return "Codex Renderer" }
+        if name.hasPrefix("com.apple.WebKit.") { return String(name.dropFirst("com.apple.".count)) }
         return name
     }
 
@@ -385,15 +388,15 @@ struct QuickAppsView: View {
                         .truncationMode(.tail)
                         .help(process.name)
                         .accessibilityLabel(process.name)
-                    HStack(spacing: 5) {
-                        Text(process.kind.title)
-                        if let pid { Text("· PID \(pid)").monospacedDigit() }
-                    }
+                    Text(verbatim: process.projectContext ?? process.detail)
                     .font(.caption)
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .lineLimit(1)
+                    .help(process.detail)
+                    .accessibilityLabel(process.detail)
                 }
                 .accessibilityElement(children: .combine)
+                .layoutPriority(1)
 
                 Spacer(minLength: 4)
                 if process.resources.memoryBytes > 0 {
@@ -403,7 +406,7 @@ struct QuickAppsView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .lineLimit(1)
-                    .frame(width: 59, alignment: .trailing)
+                    .frame(width: 54, alignment: .trailing)
                     .help("Resident memory")
                 }
                 if let pending {

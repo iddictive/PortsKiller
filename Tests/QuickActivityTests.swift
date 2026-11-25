@@ -4,6 +4,16 @@ import XCTest
 @testable import PortsKiller
 
 final class QuickActivityTests: XCTestCase {
+    func testRuntimeTitlesUseActualEntryPointNotAnArgumentMentioningNext() {
+        let node = "/opt/homebrew/bin/node"
+        XCTAssertEqual(ProcessScanner.activityRuntimeTitle(executable: node, command: "next-server (v16.3.1)"), "Next.js server")
+        XCTAssertEqual(ProcessScanner.activityRuntimeTitle(executable: node, command: "node /repo/node_modules/next/dist/bin/next dev"), "Next.js server")
+        XCTAssertEqual(ProcessScanner.activityRuntimeTitle(executable: node, command: "node /repo/node_modules/next/dist/bin/next build"), "Node.js")
+        XCTAssertEqual(ProcessScanner.activityRuntimeTitle(executable: node, command: "node script.mjs next-server"), "Node.js")
+        XCTAssertNil(ProcessScanner.activityRuntimeTitle(executable: "/bin/sleep", command: "next-server"))
+        XCTAssertEqual(ProcessScanner.activityRuntimeTitle(executable: "/Applications/Codex.app/Contents/MacOS/codex", command: "codex"), "Codex")
+    }
+
     func testQuietOwnedProcessIsSearchableAndStoppableInQuickActivity() async throws {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")

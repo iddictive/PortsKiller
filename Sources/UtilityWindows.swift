@@ -50,9 +50,10 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let label = statusView ?? StatusLabel(rootView: root)
         label.rootView = root
         if statusView == nil { button.addSubview(label); statusView = label }
-        let width = label.fittingSize.width + 12
+        let contentWidth = ceil(label.fittingSize.width)
+        let width = max(NSStatusBar.system.thickness, contentWidth + 8)
         statusItem?.length = width
-        label.frame = NSRect(x: 6, y: 0, width: width - 12, height: button.bounds.height)
+        label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
         button.toolTip = "PortsKiller · Right-click for apps and processes"
     }
 

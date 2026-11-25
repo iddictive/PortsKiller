@@ -406,7 +406,7 @@ struct AgentActivityScanner {
                            actualExecutable: path, provider: provider)
     }
 
-    private static func workingDirectory(_ pid: Int32) -> URL? {
+    static func workingDirectory(_ pid: Int32) -> URL? {
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
@@ -417,7 +417,7 @@ struct AgentActivityScanner {
         return URL(fileURLWithPath: cwd, isDirectory: true)
     }
 
-    private static func projectRoot(_ cwd: URL) -> URL? {
+    static func projectRoot(_ cwd: URL) -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         guard cwd.path.hasPrefix(home + "/") else { return nil }
         let parts = cwd.path.dropFirst(home.count + 1).split(separator: "/")
