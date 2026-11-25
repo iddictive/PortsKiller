@@ -1,5 +1,19 @@
 # PortsKiller tasks
 
+## Make the quick process context useful
+
+Local `ea98397`: show a recognized runtime, verified Git project and verified
+parent agent when available. Never turn a generic Node script into a Next.js
+server from a loose argument match. Search still accepts PID and the
+underlying identity checks still govern Stop. Compact the quick panel and
+status-item padding without crowding the process labels.
+
+Native offscreen scan recognized two real Next.js processes
+and rendered the 328pt panel. Swift build passed; the Mac command-line tools
+did not provide XCTest. The installed and public release remains 0.6.0.
+Before promoting this code, verify the actual menu-bar popover and run the
+normal release tests; publishing it is a separate step.
+
 ## Correct the 0.5.0 workspace and menu bar regressions
 
 Agents, Dev and Ports must expose safe actions in a stable trailing column.
