@@ -17,6 +17,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var quickAppsPreviousApplication: NSRunningApplication?
     private var restoreFocusAfterQuickApps = false
     private var closingQuickApps = false
+    private var quickAppsHandoff: (() -> Void)?
+    private weak var lastUsedWindow: NSWindow?
     private var subscription: AnyCancellable?
     private var promptStatusSubscription: AnyCancellable?
     private var mainWindow: NSWindow?
@@ -48,7 +50,17 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         appMenu.addItem(withTitle: "Quit PortsKiller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         menu.addItem(appItem)
+        let windowItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Open Activity", action: #selector(showProcesses), keyEquivalent: "").target = self
+        windowMenu.addItem(withTitle: "Open Repeat Prompts", action: #selector(showPromptRepeater), keyEquivalent: "").target = self
+        windowItem.submenu = windowMenu
+        menu.addItem(windowItem)
         NSApp.mainMenu = menu
+        NSApp.windowsMenu = windowMenu
         subscription = model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateStatus() }
         }
@@ -84,7 +96,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     private func showQuickApps() {
         guard let button = statusItem?.button, button.window?.isVisible == true else { return }
-        if let quickAppsPopover, quickAppsPopover.isShown {
+        if let quickAppsPopover, quickAppsPopover.isShown || closingQuickApps {
             dismissQuickApps(restoreFocus: true)
             return
         }
@@ -94,6 +106,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         quickAppsPreviousWindow = quickAppsPreviousApplication == nil ? NSApp.keyWindow : nil
         restoreFocusAfterQuickApps = false
         closingQuickApps = false
+        quickAppsHandoff = nil
 
         let panel = NSPopover()
         let focus = QuickAppsFocus()
@@ -184,7 +197,9 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let shouldRestore = restoreFocusAfterQuickApps
         let previousWindow = quickAppsPreviousWindow
         let previousApplication = quickAppsPreviousApplication
+        let handoff = quickAppsHandoff
         clearQuickAppsState()
+        if let handoff { handoff(); return }
         guard shouldRestore, NSApp.isActive else { return }
         if let previousWindow, previousWindow.isVisible, !previousWindow.isMiniaturized {
             previousWindow.makeKey()
@@ -202,17 +217,31 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         quickAppsPreviousApplication = nil
         restoreFocusAfterQuickApps = false
         closingQuickApps = false
+        quickAppsHandoff = nil
+    }
+
+    private func afterQuickAppsClose(_ action: @escaping () -> Void) {
+        guard let panel = quickAppsPopover, panel.isShown || closingQuickApps else {
+            action()
+            return
+        }
+        quickAppsHandoff = action
+        dismissQuickApps(restoreFocus: false)
+        restoreFocusAfterQuickApps = false
     }
 
     @objc private func showProcesses() {
-        dismissQuickApps(restoreFocus: false)
+        afterQuickAppsClose { [weak self] in self?.revealProcesses() }
+    }
+
+    private func revealProcesses() {
         if let mainWindow {
             reveal(mainWindow)
             return
         }
         let content = MenuContentView(addProjectAction: { [weak self] process in self?.showProject(process) })
             .environmentObject(model)
-        let window = makeWindow("PortsKiller", role: .processes, content: content)
+        let window = makeWindow("Activity", role: .processes, frameName: "PortsKiller.PortsKiller", content: content)
         mainWindow = window
         reveal(window)
         // A fresh workspace opens for viewing, not editing. Native Tab and
@@ -236,25 +265,22 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     }
 
     @objc private func showPromptRepeater() {
-        dismissQuickApps(restoreFocus: false)
+        afterQuickAppsClose { [weak self] in self?.revealPromptRepeater() }
+    }
+
+    private func revealPromptRepeater() {
         if let promptWindow {
             reveal(promptWindow)
             return
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 245),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.title = "Repeat Prompts"
-        window.delegate = self
-        window.contentView = NSHostingView(rootView: PromptRepeaterView(repeater: promptRepeater) { [weak self, weak window] in
-            if self?.promptRepeater.arm() == true { window?.close() }
+        let window = makeWindow("Repeat Prompts", role: .prompts, content: PromptRepeaterView(repeater: promptRepeater) { [weak self] in
+            if self?.promptRepeater.arm() == true { self?.promptWindow?.close() }
         })
-        window.center()
         promptWindow = window
         reveal(window)
     }
 
-    private func makeWindow<Content: View>(_ title: String, role: UtilityPanelSize, content: Content) -> NSWindow {
+    private func makeWindow<Content: View>(_ title: String, role: UtilityPanelSize, frameName: String? = nil, content: Content) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: role.initialSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -294,30 +320,56 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         window.contentMinSize = role.minimumSize
         window.setContentSize(role.initialSize)
         window.center()
-        window.setFrameAutosaveName("PortsKiller.\(title)")
-        window.setFrameUsingName("PortsKiller.\(title)")
+        let savedFrame = frameName ?? "PortsKiller.\(title)"
+        window.setFrameAutosaveName(savedFrame)
+        window.setFrameUsingName(savedFrame)
         return window
     }
 
+    private var managedWindows: [NSWindow] {
+        [mainWindow, projectWindow, promptWindow].compactMap { $0 }
+    }
+
     private func reveal(_ window: NSWindow) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        window.deminiaturize(nil)
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if !NSApp.isActive {
+            if #available(macOS 14.0, *) { NSApp.activate() }
+            else { NSApp.activate(ignoringOtherApps: true) }
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+        lastUsedWindow = window
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showProcesses()
-        return true
+        if let window = lastUsedWindow, window.isVisible || window.isMiniaturized {
+            afterQuickAppsClose { [weak self, weak window] in
+                if let window { self?.reveal(window) }
+            }
+        } else {
+            showProcesses()
+        }
+        return false
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              managedWindows.contains(where: { $0 === window }) else { return }
+        lastUsedWindow = window
     }
 
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
-        let remaining = [mainWindow, projectWindow, promptWindow].compactMap { $0 }.contains {
+        let remaining = managedWindows.filter {
             $0 !== closing && ($0.isVisible || $0.isMiniaturized)
         }
-        if !remaining { NSApp.setActivationPolicy(.accessory) }
+        if closing === lastUsedWindow {
+            lastUsedWindow = NSApp.orderedWindows.first { candidate in remaining.contains { $0 === candidate } }
+                ?? remaining.first
+        }
+        if remaining.isEmpty { NSApp.setActivationPolicy(.accessory) }
     }
+
 }
 
 private final class StatusLabel: NSHostingView<MenuBarIcon> {

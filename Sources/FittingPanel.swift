@@ -14,12 +14,13 @@ struct FittingScrollView<Content: View>: View {
 }
 
 enum UtilityPanelSize {
-    case processes, preferences, project
+    case processes, preferences, project, prompts
 
     var minimumSize: CGSize {
         switch self {
         case .processes: CGSize(width: 620, height: 310)
         case .preferences, .project: CGSize(width: 460, height: 300)
+        case .prompts: CGSize(width: 380, height: 230)
         }
     }
 
@@ -28,6 +29,7 @@ enum UtilityPanelSize {
         case .processes: CGSize(width: 740, height: 480)
         case .preferences: CGSize(width: 600, height: 440)
         case .project: CGSize(width: 620, height: 400)
+        case .prompts: CGSize(width: 410, height: 250)
         }
     }
 }
