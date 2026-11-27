@@ -58,6 +58,8 @@ final class PromptRepeater: ObservableObject {
     }
 
     private var target: Target?
+    enum Suspension: Hashable { case systemSleep, screenSleep, inactiveSession }
+    private var suspensions = Set<Suspension>()
     private var choosing = false
     private var generation = 0
     private var mouseMonitor: Any?
@@ -198,7 +200,45 @@ final class PromptRepeater: ObservableObject {
         return nil
     }
 
+    func setSuspended(_ reason: Suspension, _ suspended: Bool) {
+        let wasPaused = !suspensions.isEmpty
+        if suspended { suspensions.insert(reason) } else { suspensions.remove(reason) }
+        guard active, wasPaused != !suspensions.isEmpty else { return }
+        if !suspensions.isEmpty {
+            guard target != nil else {
+                stop("Field selection ended when the session became inactive.")
+                return
+            }
+            generation &+= 1
+            scheduled?.cancel()
+            scheduled = nil
+            nextSend = nil
+            status = "Paused · Mac or display asleep"
+        } else {
+            status = "Waiting for the original field"
+            schedule()
+        }
+    }
+
+    private func waitForUnlockedSession() {
+        generation &+= 1
+        scheduled?.cancel()
+        scheduled = nil
+        nextSend = nil
+        status = "Paused · Waiting for an unlocked session"
+        schedule()
+    }
+
+    private var inputSessionAvailable: Bool {
+        guard suspensions.isEmpty, !IsSecureEventInputEnabled(),
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
+        return true
+    }
+
     private func schedule() {
+        guard suspensions.isEmpty else { return }
         let delay = Int.random(in: 300...1_800)
         nextSend = Date().addingTimeInterval(Double(delay))
         scheduled = Task { [weak self] in
@@ -210,8 +250,12 @@ final class PromptRepeater: ObservableObject {
     private func fire() {
         guard active, let target else { return }
         guard AXIsProcessTrusted(), CGPreflightListenEventAccess(), CGPreflightPostEventAccess(),
-              !IsSecureEventInputEnabled(), !target.app.isTerminated else {
-            stop("The target closed, secure input started, or macOS permissions changed.")
+              !target.app.isTerminated else {
+            stop("The target closed or macOS permissions changed.")
+            return
+        }
+        guard inputSessionAvailable else {
+            waitForUnlockedSession()
             return
         }
         let name = target.app.localizedName ?? "Selected app"
@@ -240,6 +284,7 @@ final class PromptRepeater: ObservableObject {
             var remainder = prompt[...]
             while !remainder.isEmpty {
                 guard !Task.isCancelled, let self, self.active, self.generation == attempt else { return }
+                guard self.inputSessionAvailable else { self.waitForUnlockedSession(); return }
                 guard self.canContinueTyping(target, expecting: written) else {
                     self.stop("The field changed. Nothing was sent.")
                     return
@@ -255,6 +300,7 @@ final class PromptRepeater: ObservableObject {
                 do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
             }
             guard !Task.isCancelled, let self, self.active, self.generation == attempt else { return }
+            guard self.inputSessionAvailable else { self.waitForUnlockedSession(); return }
             guard self.canContinueTyping(target, expecting: prompt) else {
                 self.stop("Stopped before Return. Check the selected field for an unsent draft.")
                 return
@@ -266,7 +312,7 @@ final class PromptRepeater: ObservableObject {
     private enum TextInsertion { case value, selection, keyboard }
 
     private func canContinueTyping(_ target: Target, expecting text: String) -> Bool {
-        !IsSecureEventInputEnabled() && CGPreflightListenEventAccess() && CGPreflightPostEventAccess()
+        inputSessionAvailable && CGPreflightListenEventAccess() && CGPreflightPostEventAccess()
             && matches(target) && self.text(in: target.field) == text
     }
 
@@ -303,6 +349,7 @@ final class PromptRepeater: ObservableObject {
         scheduled = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             guard let self, self.active, self.generation == attempt else { return }
+            guard self.inputSessionAvailable else { self.waitForUnlockedSession(); return }
             guard self.matches(target), self.text(in: target.field) == "" else {
                 self.stop("Return did not clear the field, or focus changed. Check the app before restarting.")
                 return
@@ -324,7 +371,7 @@ final class PromptRepeater: ObservableObject {
     }
 
     private func frontContext() -> Context? {
-        guard let app = NSWorkspace.shared.frontmostApplication,
+        guard inputSessionAvailable, let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != NSRunningApplication.current.processIdentifier,
               app.activationPolicy == .regular else { return nil }
         let ax = AXUIElementCreateApplication(app.processIdentifier)

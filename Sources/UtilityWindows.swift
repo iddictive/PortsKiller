@@ -40,8 +40,11 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             DispatchQueue.main.async { self?.updateStatus() }
         }
         let workspace = NSWorkspace.shared.notificationCenter
-        workspace.addObserver(self, selector: #selector(stopRepeaterForSessionChange), name: NSWorkspace.willSleepNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(stopRepeaterForSessionChange), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(promptSessionChanged(_:)), name: name, object: nil)
+        }
         updateStatus()
         let menu = NSMenu()
         let appItem = NSMenuItem()
@@ -294,8 +297,16 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         reveal(projectWindow!)
     }
 
-    @objc private func stopRepeaterForSessionChange() {
-        if promptRepeater.active { promptRepeater.stop("Stopped when the Mac session became inactive.") }
+    @objc private func promptSessionChanged(_ notification: Notification) {
+        switch notification.name {
+        case NSWorkspace.willSleepNotification: promptRepeater.setSuspended(.systemSleep, true)
+        case NSWorkspace.didWakeNotification: promptRepeater.setSuspended(.systemSleep, false)
+        case NSWorkspace.screensDidSleepNotification: promptRepeater.setSuspended(.screenSleep, true)
+        case NSWorkspace.screensDidWakeNotification: promptRepeater.setSuspended(.screenSleep, false)
+        case NSWorkspace.sessionDidResignActiveNotification: promptRepeater.setSuspended(.inactiveSession, true)
+        case NSWorkspace.sessionDidBecomeActiveNotification: promptRepeater.setSuspended(.inactiveSession, false)
+        default: break
+        }
     }
 
     @objc private func showPromptRepeater() {
