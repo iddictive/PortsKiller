@@ -16,6 +16,7 @@ final class QuickAppsFocus: ObservableObject {
 struct QuickAppsView: View {
     @ObservedObject var model: AppModel
     let onOpenWorkspace: () -> Void
+    let onOpenPrompts: () -> Void
     let onClose: () -> Void
     let onSizeChange: (CGSize) -> Void
     let maximumBodyHeight: CGFloat
@@ -68,12 +69,13 @@ struct QuickAppsView: View {
 
     init(model: AppModel, focusRequest: QuickAppsFocus, maximumBodyHeight: CGFloat,
          onSizeChange: @escaping (CGSize) -> Void, onOpenWorkspace: @escaping () -> Void,
-         onClose: @escaping () -> Void) {
+         onOpenPrompts: @escaping () -> Void = {}, onClose: @escaping () -> Void) {
         self.model = model
         self.focusRequest = focusRequest
         self.maximumBodyHeight = maximumBodyHeight
         self.onSizeChange = onSizeChange
         self.onOpenWorkspace = onOpenWorkspace
+        self.onOpenPrompts = onOpenPrompts
         self.onClose = onClose
         _apps = QuickAppsState(initialValue: Self.snapshot())
     }
@@ -116,18 +118,27 @@ struct QuickAppsView: View {
             }
 
             WorkspaceSeparator()
-            Button(action: onOpenWorkspace) {
-                HStack {
-                    Text("Open PortsKiller")
-                    Spacer()
-                    Image(systemName: "arrow.up.right").font(.caption.weight(.medium))
+            HStack(spacing: 6) {
+                Button(action: onOpenWorkspace) {
+                    HStack {
+                        Text("Open PortsKiller")
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(.caption.weight(.medium))
+                    }
+                    .font(.callout.weight(.medium))
+                    .frame(minHeight: 28)
+                    .padding(.horizontal, 8)
                 }
-                .font(.callout.weight(.medium))
-                .frame(minHeight: 28)
-                .padding(.horizontal, 8)
+                .buttonStyle(WorkspaceButton())
+                .accessibilityIdentifier("quick-apps.workspace")
+                Button(action: onOpenPrompts) {
+                    Image(systemName: "repeat").frame(width: 30, height: 28)
+                }
+                .buttonStyle(WorkspaceButton())
+                .help("Repeat Prompts")
+                .accessibilityLabel("Repeat Prompts")
+                .accessibilityIdentifier("quick-apps.repeat-prompts")
             }
-            .buttonStyle(WorkspaceButton())
-            .accessibilityIdentifier("quick-apps.workspace")
         }
         .padding(10)
         .frame(width: Self.width)

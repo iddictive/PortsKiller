@@ -74,6 +74,7 @@ struct MenuBarIcon: View {
     let metric: MenuBarMetric
     let hasWarning: Bool
     let recovery: SessionRecoverySnapshot
+    var repeatingPrompts = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 5) {
@@ -81,12 +82,15 @@ struct MenuBarIcon: View {
                 .font(.system(size: 13, weight: .semibold))
 
             statusText
+            if repeatingPrompts {
+                Image(systemName: "repeat").accessibilityLabel("Repeating prompts")
+            }
         }
         .font(.system(size: 9, weight: .semibold, design: .monospaced))
         .monospacedDigit()
         .fixedSize()
         .help(statusHelp)
-        .accessibilityLabel(presentation.accessibilityLabel(hasWarning: hasWarning))
+        .accessibilityLabel(presentation.accessibilityLabel(hasWarning: hasWarning) + (repeatingPrompts ? ", repeating prompts" : ""))
     }
 
     private var statusText: Text {

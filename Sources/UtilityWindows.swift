@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     let model = AppModel()
+    private let promptRepeater = PromptRepeater()
+    private var promptWindow: NSWindow?
     private let showAgentsAtLaunch: Bool
     private var statusItem: NSStatusItem?
     private var statusView: StatusLabel?
@@ -29,10 +31,16 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         item.button?.target = self
         item.button?.action = #selector(statusItemClicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        promptRepeater.onChange = { [weak self] in self?.updateStatus() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(stopRepeaterForSessionChange), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(stopRepeaterForSessionChange), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         updateStatus()
         let menu = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        let prompts = appMenu.addItem(withTitle: "Repeat Prompts…", action: #selector(showPromptRepeater), keyEquivalent: "")
+        prompts.target = self
         appMenu.addItem(withTitle: "Quit PortsKiller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         menu.addItem(appItem)
@@ -46,7 +54,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private func updateStatus() {
         guard let button = statusItem?.button else { return }
         let root = MenuBarIcon(resources: model.systemResources, metric: model.menuBarMetric,
-                               hasWarning: model.unknownProcessCount > 0, recovery: model.sessionRecoverySnapshot)
+                               hasWarning: model.unknownProcessCount > 0, recovery: model.sessionRecoverySnapshot,
+                               repeatingPrompts: promptRepeater.active)
         let label = statusView ?? StatusLabel(rootView: root)
         label.rootView = root
         if statusView == nil { button.addSubview(label); statusView = label }
@@ -54,7 +63,9 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let width = max(NSStatusBar.system.thickness, contentWidth + 8)
         statusItem?.length = width
         label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
-        button.toolTip = "PortsKiller · Right-click for apps and processes"
+        button.toolTip = promptRepeater.active
+            ? "PortsKiller · Repeating prompts · Escape to stop"
+            : "PortsKiller · Right-click for apps and processes"
     }
 
     @objc private func statusItemClicked() {
@@ -96,6 +107,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
                 self.updateQuickAppsSize(panel, to: size)
             },
             onOpenWorkspace: { [weak self] in self?.showProcesses() },
+            onOpenPrompts: { [weak self] in self?.showPromptRepeater() },
             onClose: { [weak self] in self?.dismissQuickApps(restoreFocus: true) }
         ))
         // The SwiftUI view owns its intrinsic size; AppKit owns screen placement.
@@ -215,6 +227,29 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         reveal(projectWindow!)
     }
 
+    @objc private func stopRepeaterForSessionChange() {
+        if promptRepeater.active { promptRepeater.stop("Stopped when the Mac session became inactive.") }
+    }
+
+    @objc private func showPromptRepeater() {
+        dismissQuickApps(restoreFocus: false)
+        if let promptWindow {
+            reveal(promptWindow)
+            return
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 410, height: 245),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "Repeat Prompts"
+        window.delegate = self
+        window.contentView = NSHostingView(rootView: PromptRepeaterView(repeater: promptRepeater) { [weak self, weak window] in
+            if self?.promptRepeater.arm() == true { window?.close() }
+        })
+        window.center()
+        promptWindow = window
+        reveal(window)
+    }
+
     private func makeWindow<Content: View>(_ title: String, role: UtilityPanelSize, content: Content) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: role.initialSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -274,7 +309,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
-        let remaining = [mainWindow, projectWindow].compactMap { $0 }.contains {
+        let remaining = [mainWindow, projectWindow, promptWindow].compactMap { $0 }.contains {
             $0 !== closing && ($0.isVisible || $0.isMiniaturized)
         }
         if !remaining { NSApp.setActivationPolicy(.accessory) }
