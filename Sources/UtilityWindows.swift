@@ -19,6 +19,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var closingQuickApps = false
     private var quickAppsHandoff: (() -> Void)?
     private weak var lastUsedWindow: NSWindow?
+    private var trackingWindowChooser = false
     private var subscription: AnyCancellable?
     private var promptStatusSubscription: AnyCancellable?
     private var mainWindow: NSWindow?
@@ -81,17 +82,50 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
         button.toolTip = promptRepeater.active
             ? "PortsKiller · \(promptRepeater.status) · Escape to stop"
-            : "PortsKiller · Right-click for apps and processes"
+            : "PortsKiller · Click to return to an open window · Right-click for tools"
     }
 
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp
-            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
+        let wantsChooser = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+        if wantsChooser || quickAppsPopover?.isShown == true {
             showQuickApps()
+        } else if let window = preferredWindow() {
+            afterQuickAppsClose { [weak self, weak window] in
+                if let window { self?.reveal(window, fromStatusItem: true) }
+            }
         } else {
-            showProcesses()
+            showWindowChooser()
         }
+    }
+
+    private func showWindowChooser() {
+        guard !trackingWindowChooser, let button = statusItem?.button else { return }
+        trackingWindowChooser = true
+        defer { trackingWindowChooser = false }
+        // The system tracks this menu without needing an active app or a key
+        // window. Reuse the existing tools, rather than opening Activity as a
+        // side effect of trying to get to Repeat Prompts.
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Activity", action: #selector(showProcessesFromStatusMenu), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Repeat Prompts", action: #selector(showPromptsFromStatusMenu), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Apps and Processes…", action: #selector(showQuickAppsFromStatusMenu), keyEquivalent: "").target = self
+        let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)
+    }
+
+    @objc private func showProcessesFromStatusMenu() {
+        DispatchQueue.main.async { [weak self] in self?.revealProcesses(fromStatusItem: true) }
+    }
+
+    @objc private func showPromptsFromStatusMenu() {
+        DispatchQueue.main.async { [weak self] in self?.revealPromptRepeater(fromStatusItem: true) }
+    }
+
+    @objc private func showQuickAppsFromStatusMenu() {
+        DispatchQueue.main.async { [weak self] in self?.showQuickApps() }
     }
 
     private func showQuickApps() {
@@ -234,16 +268,16 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         afterQuickAppsClose { [weak self] in self?.revealProcesses() }
     }
 
-    private func revealProcesses() {
+    private func revealProcesses(fromStatusItem: Bool = false) {
         if let mainWindow {
-            reveal(mainWindow)
+            reveal(mainWindow, fromStatusItem: fromStatusItem)
             return
         }
         let content = MenuContentView(addProjectAction: { [weak self] process in self?.showProject(process) })
             .environmentObject(model)
         let window = makeWindow("Activity", role: .processes, frameName: "PortsKiller.PortsKiller", content: content)
         mainWindow = window
-        reveal(window)
+        reveal(window, fromStatusItem: fromStatusItem)
         // A fresh workspace opens for viewing, not editing. Native Tab and
         // explicit shortcuts still focus real controls; reopening keeps focus.
         window.makeFirstResponder(nil)
@@ -268,16 +302,16 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         afterQuickAppsClose { [weak self] in self?.revealPromptRepeater() }
     }
 
-    private func revealPromptRepeater() {
+    private func revealPromptRepeater(fromStatusItem: Bool = false) {
         if let promptWindow {
-            reveal(promptWindow)
+            reveal(promptWindow, fromStatusItem: fromStatusItem)
             return
         }
         let window = makeWindow("Repeat Prompts", role: .prompts, content: PromptRepeaterView(repeater: promptRepeater) { [weak self] in
             if self?.promptRepeater.arm() == true { self?.promptWindow?.close() }
         })
         promptWindow = window
-        reveal(window)
+        reveal(window, fromStatusItem: fromStatusItem)
     }
 
     private func makeWindow<Content: View>(_ title: String, role: UtilityPanelSize, frameName: String? = nil, content: Content) -> NSWindow {
@@ -330,24 +364,40 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         [mainWindow, projectWindow, promptWindow].compactMap { $0 }
     }
 
-    private func reveal(_ window: NSWindow) {
+    private func preferredWindow() -> NSWindow? {
+        let available = managedWindows.filter { $0.isVisible || $0.isMiniaturized }
+        if let lastUsedWindow, available.contains(where: { $0 === lastUsedWindow }) { return lastUsedWindow }
+        return NSApp.orderedWindows.first { candidate in available.contains { $0 === candidate } }
+            ?? available.first
+    }
+
+    private func reveal(_ window: NSWindow, fromStatusItem: Bool = false) {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        lastUsedWindow = window
+        if fromStatusItem && !NSApp.isActive {
+            // System reopening supplies AppKit's cooperative activation
+            // context for a deliberate click while another app is in front.
+            // The reopen delegate retains the same window, not Activity.
+            window.makeKeyAndOrderFront(nil)
+            let request = NSWorkspace.OpenConfiguration()
+            request.activates = true
+            request.createsNewApplicationInstance = false
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: request)
+            return
+        }
         if !NSApp.isActive {
             if #available(macOS 14.0, *) { NSApp.activate() }
             else { NSApp.activate(ignoringOtherApps: true) }
         }
-        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        lastUsedWindow = window
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if let window = lastUsedWindow, window.isVisible || window.isMiniaturized {
+        if let window = preferredWindow() {
             afterQuickAppsClose { [weak self, weak window] in
                 if let window { self?.reveal(window) }
             }
-        } else {
-            showProcesses()
         }
         return false
     }

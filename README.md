@@ -22,7 +22,7 @@
 
 1. Download the DMG from [GitHub Releases](https://github.com/iddictive/PortsKiller/releases/latest).
 2. Drag PortsKiller to Applications and open it.
-3. **Right-click** the menu bar icon to find a running app and quit it. **Left-click** to open the process window.
+3. **Left-click** the menu bar icon to return to your most recent open window. If no window is open, choose **Activity** or **Repeat Prompts**. **Right-click** to find running apps and processes.
 
 The release DMG is for Apple silicon on macOS 13 or later. The app is ad-hoc signed, not notarized. macOS may ask you to approve the first launch.
 
@@ -71,7 +71,7 @@ swift run PortsKiller --system-stats
 
 PortsKiller живёт в строке меню macOS. Правый клик открывает поиск по запущенным приложениям и кнопку **Quit**. Это обычное завершение: приложение может предложить сохранить изменения, принудительно его никто не закроет.
 
-Левый клик открывает окно процессов. Во вкладке **Agents** видно, какие команды Codex запустил на этом Mac. Список можно искать и сортировать по RAM, а в раскрытой строке посмотреть контекст, время запуска и PID. Рантаймы и служебные процессы вынесены отдельно, останавливать их через **Agents** нельзя. Содержимое чатов и состояние облачных задач здесь не отображаются.
+Левый клик возвращает в последнее открытое окно. Если окон нет, можно выбрать **Activity** или **Repeat Prompts**. Во вкладке **Agents** видно, какие команды Codex запустил на этом Mac. Список можно искать и сортировать по RAM, а в раскрытой строке посмотреть контекст, время запуска и PID. Рантаймы и служебные процессы вынесены отдельно, останавливать их через **Agents** нельзя. Содержимое чатов и состояние облачных задач здесь не отображаются.
 
 **Dev** показывает вероятные серверы разработки, **Ports** — найденные TCP-порты, **Activity** — тяжёлые процессы, симуляторы и эмуляторы. Через **Add Project** можно сохранить папку и команду, чтобы запускать проект из того же окна и видеть его логи.
 
