@@ -18,6 +18,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var restoreFocusAfterQuickApps = false
     private var closingQuickApps = false
     private var subscription: AnyCancellable?
+    private var promptStatusSubscription: AnyCancellable?
     private var mainWindow: NSWindow?
     private var projectWindow: NSWindow?
 
@@ -32,6 +33,9 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         item.button?.action = #selector(statusItemClicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         promptRepeater.onChange = { [weak self] in self?.updateStatus() }
+        promptStatusSubscription = promptRepeater.$status.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.updateStatus() }
+        }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(stopRepeaterForSessionChange), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(stopRepeaterForSessionChange), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
@@ -64,7 +68,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         statusItem?.length = width
         label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
         button.toolTip = promptRepeater.active
-            ? "PortsKiller · Repeating prompts · Escape to stop"
+            ? "PortsKiller · \(promptRepeater.status) · Escape to stop"
             : "PortsKiller · Right-click for apps and processes"
     }
 

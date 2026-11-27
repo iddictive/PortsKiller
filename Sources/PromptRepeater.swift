@@ -15,7 +15,7 @@ final class PromptRepeater: ObservableObject {
         let app: NSRunningApplication
         let window: AXUIElement
         let field: AXUIElement
-        let windowTitle: String
+        let windowTitle: String?
         let documentURL: URL?
     }
 
@@ -26,6 +26,7 @@ final class PromptRepeater: ObservableObject {
     private var globalEscape: Any?
     private var localEscape: Any?
     private var scheduled: Task<Void, Never>?
+    private var captureTimeout: Task<Void, Never>?
     private var pool: [String] = []
     private var last: String?
 
@@ -75,7 +76,7 @@ final class PromptRepeater: ObservableObject {
         status = "Click an empty message field. Escape cancels."
         onChange?()
         // Do not leave a capture armed for an unrelated click minutes later.
-        scheduled = Task { [weak self] in
+        captureTimeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             if self?.choosing == true { self?.stop("Field selection timed out.") }
         }
@@ -86,6 +87,8 @@ final class PromptRepeater: ObservableObject {
         generation &+= 1
         scheduled?.cancel()
         scheduled = nil
+        captureTimeout?.cancel()
+        captureTimeout = nil
         for monitor in [mouseMonitor, globalEscape, localEscape].compactMap({ $0 }) {
             NSEvent.removeMonitor(monitor)
         }
@@ -104,26 +107,57 @@ final class PromptRepeater: ObservableObject {
 
     private func pick(at point: CGPoint) {
         guard choosing else { return }
-        choosing = false
-        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
-        mouseMonitor = nil
         scheduled?.cancel()
         let attempt = generation
         scheduled = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-            guard let self, self.active, self.generation == attempt else { return }
-            let system = AXUIElementCreateSystemWide()
-            var hit: AXUIElement?
-            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-                  let hit, let target = self.focusedTarget(),
-                  self.contains(field: target.field, startingAt: hit), self.text(in: target.field) == "" else {
-                self.stop("That field is not an empty, supported text field. Nothing was sent.")
+            // Browser accessibility can settle a few run loops after mouse-up.
+            for _ in 0..<4 {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                guard let self, self.choosing, self.generation == attempt else { return }
+                guard let target = self.targetAtClick(point) else { continue }
+                guard self.text(in: target.field) == "" else {
+                    self.status = "Empty the field and click it again. Escape cancels."
+                    return
+                }
+                self.choosing = false
+                self.captureTimeout?.cancel()
+                self.captureTimeout = nil
+                if let monitor = self.mouseMonitor { NSEvent.removeMonitor(monitor) }
+                self.mouseMonitor = nil
+                self.target = target
+                self.status = target.app.localizedName ?? "Selected app"
+                self.schedule()
                 return
             }
-            self.target = target
-            self.status = target.app.localizedName ?? "Selected app"
-            self.schedule()
+            self?.status = "No editable field found. Click inside the message box again."
         }
+    }
+
+    private func targetAtClick(_ point: CGPoint) -> Target? {
+        guard let context = frontContext() else { return nil }
+        let system = AXUIElementCreateSystemWide()
+        var hit: AXUIElement?
+        if AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) != .success {
+            hit = nil
+        }
+        if let hit, pid(of: hit) != context.app.processIdentifier { return nil }
+        let focus = focusedElement(in: context.ax, pid: context.app.processIdentifier)
+        if let focus, isTextField(focus),
+           (hit.map { contains(field: focus, startingAt: $0) } == true || frame(of: focus)?.contains(point) == true) {
+            return target(context, field: focus)
+        }
+        // WebKit/Electron can report the web area as app focus while the actual
+        // composer underneath reports AXFocused. Walk only the clicked branch.
+        var candidate = hit
+        for _ in 0..<12 {
+            guard let current = candidate else { break }
+            if isTextField(current), attribute(current, kAXFocusedAttribute) as? Bool == true,
+               let focus, contains(field: focus, startingAt: current) {
+                return target(context, field: current)
+            }
+            candidate = element(current, kAXParentAttribute)
+        }
+        return nil
     }
 
     private func schedule() {
@@ -154,11 +188,47 @@ final class PromptRepeater: ObservableObject {
             stop("Could not prepare the message.")
             return
         }
-        guard AXUIElementSetAttributeValue(target.field, kAXValueAttribute as CFString, prompt as CFString) == .success,
-              matches(target), text(in: target.field) == prompt, !IsSecureEventInputEnabled() else {
-            stop("Stopped before Return. Check the selected field for an unsent draft.")
-            return
+        if isWritable(target.field, kAXValueAttribute) {
+            guard AXUIElementSetAttributeValue(target.field, kAXValueAttribute as CFString, prompt as CFString) == .success else {
+                stop("The app rejected the text. No Return was sent.")
+                return
+            }
+        } else if isWritable(target.field, kAXSelectedTextAttribute) {
+            guard AXUIElementSetAttributeValue(target.field, kAXSelectedTextAttribute as CFString, prompt as CFString) == .success else {
+                stop("The app rejected the text. No Return was sent.")
+                return
+            }
+        } else {
+            guard let insert = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let end = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false),
+                  matches(target), text(in: target.field) == "", !IsSecureEventInputEnabled() else {
+                stop("Stopped before typing because the field changed.")
+                return
+            }
+            let units = Array(prompt.utf16)
+            units.withUnsafeBufferPointer {
+                insert.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                end.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+            }
+            insert.flags = []
+            end.flags = []
+            insert.postToPid(target.app.processIdentifier)
+            end.postToPid(target.app.processIdentifier)
         }
+        let attempt = generation
+        scheduled = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard let self, self.active, self.generation == attempt else { return }
+            guard self.matches(target), self.text(in: target.field) == prompt,
+                  !IsSecureEventInputEnabled(), CGPreflightPostEventAccess() else {
+                self.stop("Stopped before Return. Check the selected field for an unsent draft.")
+                return
+            }
+            self.submit(prompt, name: name, target: target, keyDown: keyDown, keyUp: keyUp)
+        }
+    }
+
+    private func submit(_ prompt: String, name: String, target: Target, keyDown: CGEvent, keyUp: CGEvent) {
         // Send to the selected process only, never to the session-wide keyboard.
         keyDown.flags = []
         keyUp.flags = []
@@ -178,29 +248,65 @@ final class PromptRepeater: ObservableObject {
         }
     }
 
+    private typealias Context = (app: NSRunningApplication, ax: AXUIElement, window: AXUIElement)
+
     private func matches(_ target: Target) -> Bool {
-        guard let current = focusedTarget(), current.app == target.app else { return false }
-        return CFEqual(current.window, target.window) && CFEqual(current.field, target.field)
-            && current.windowTitle == target.windowTitle && current.documentURL == target.documentURL
+        guard let context = frontContext(), context.app == target.app, CFEqual(context.window, target.window),
+              isTextField(target.field), let focus = focusedElement(in: context.ax, pid: context.app.processIdentifier) else { return false }
+        let rootedFocus = CFEqual(focus, target.field)
+            || (attribute(target.field, kAXFocusedAttribute) as? Bool == true && contains(field: focus, startingAt: target.field))
+        return rootedFocus && (attribute(context.window, kAXTitleAttribute) as? String) == target.windowTitle
+            && documentURL(above: target.field) == target.documentURL
     }
 
-    private func focusedTarget() -> Target? {
+    private func frontContext() -> Context? {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != NSRunningApplication.current.processIdentifier,
               app.activationPolicy == .regular else { return nil }
-        let accessibilityApp = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(accessibilityApp, 0.2)
-        guard let field = element(accessibilityApp, kAXFocusedUIElementAttribute),
-              let window = element(accessibilityApp, kAXFocusedWindowAttribute),
-              let role = attribute(field, kAXRoleAttribute) as? String,
-              role == kAXTextFieldRole || role == kAXTextAreaRole,
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.2)
+        guard let window = element(ax, kAXFocusedWindowAttribute) else { return nil }
+        return (app, ax, window)
+    }
+
+    private func focusedElement(in app: AXUIElement, pid applicationPID: pid_t) -> AXUIElement? {
+        if let systemFocus = element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute),
+           pid(of: systemFocus) == applicationPID, isTextField(systemFocus) { return systemFocus }
+        return element(app, kAXFocusedUIElementAttribute)
+    }
+
+    private func target(_ context: Context, field: AXUIElement) -> Target? {
+        guard pid(of: field) == context.app.processIdentifier else { return nil }
+        return Target(app: context.app, window: context.window, field: field,
+                      windowTitle: attribute(context.window, kAXTitleAttribute) as? String,
+                      documentURL: documentURL(above: field))
+    }
+
+    private func isTextField(_ field: AXUIElement) -> Bool {
+        guard let role = attribute(field, kAXRoleAttribute) as? String, role == kAXTextFieldRole || role == kAXTextAreaRole,
               !((attribute(field, kAXSubroleAttribute) as? String)?.localizedCaseInsensitiveContains("secure") ?? false),
-              (attribute(field, kAXEnabledAttribute) as? Bool) != false else { return nil }
+              (attribute(field, kAXEnabledAttribute) as? Bool) != false else { return false }
+        return true
+    }
+
+    private func isWritable(_ field: AXUIElement, _ name: String) -> Bool {
         var writable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &writable) == .success,
-              writable.boolValue else { return nil }
-        guard let title = attribute(window, kAXTitleAttribute) as? String else { return nil }
-        return Target(app: app, window: window, field: field, windowTitle: title, documentURL: documentURL(above: field))
+        return AXUIElementIsAttributeSettable(field, name as CFString, &writable) == .success && writable.boolValue
+    }
+
+    private func pid(of field: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(field, &pid) == .success ? pid : nil
+    }
+
+    private func frame(of field: AXUIElement) -> CGRect? {
+        guard let position = attribute(field, kAXPositionAttribute), let size = attribute(field, kAXSizeAttribute),
+              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+        return CGRect(origin: origin, size: dimensions)
     }
 
     private func documentURL(above field: AXUIElement) -> URL? {
@@ -224,7 +330,10 @@ final class PromptRepeater: ObservableObject {
     }
 
     private func text(in field: AXUIElement) -> String? {
-        attribute(field, kAXValueAttribute) as? String
+        let value = attribute(field, kAXValueAttribute)
+        if let text = value as? String { return text }
+        if let text = value as? NSAttributedString { return text.string }
+        return (attribute(field, kAXNumberOfCharactersAttribute) as? Int) == 0 ? "" : nil
     }
 
     private func attribute(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
