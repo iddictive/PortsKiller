@@ -5,7 +5,45 @@ import SwiftUI
 
 @MainActor
 final class PromptRepeater: ObservableObject {
-    @Published var messages = "Continue working on the current task.\nTake the next unfinished step."
+    @Published var messages = PromptRepeater.defaultMessages
+    private static let defaultMessages = """
+    Продолжай работу по текущей задаче.
+    Возьми следующий незакрытый шаг и сделай его.
+    Продолжи с того места, где остановился.
+    Доведи начатую правку до рабочего результата.
+    Если решение уже понятно, внеси правку.
+    Не пересказывай план. Сделай следующий шаг.
+    Проверь, что осталось открытым по текущей задаче, и продолжай.
+    Закрой ближайший блокер, если это можно сделать без меня.
+    Если этот шаг заблокирован, продолжи независимую часть задачи.
+    Доработай то, что пока работает только частично.
+    Продолжай в текущем объёме, без расширения задачи.
+    Если проблема ещё воспроизводится, исправь её у владельца поведения.
+    Продолжи в существующем проекте и сохрани чужие правки.
+    Возьми ближайшую правку, которую уже можно довести до результата.
+    Если работа ещё не закончена, не останавливайся на описании.
+    Убери причину сбоя, не подменяй её обходным путём.
+    Доведи до состояния, в котором результатом можно пользоваться.
+    Если есть уже готовая часть, аккуратно интегрируй её.
+    Продолжай по согласованному приоритету.
+    Если нашёл причину, переходи к исправлению.
+    Заверши текущий кусок, прежде чем брать новый.
+    Сделай минимальную правку, которая решает весь сценарий.
+    Продолжай по бэклогу с ближайшего готового пункта.
+    Если можно продвинуть задачу без дополнительных действий от меня, двигайся дальше.
+    Если изменение уже внесено, проверь его там, где им пользуются.
+    Продолжай без новых веток и без лишних проверок.
+    Если есть параллельная работа, не перетирай её, а возьми следующий независимый шаг.
+    Исправь то, что мешает основному действию пользователя.
+    Если остался незакрытый крайний случай, добей его.
+    Возьми следующий шаг, от которого зависит готовность задачи.
+    Если проверка показала сбой, исправь его, а не просто запиши.
+    Не закрывай задачу, пока результатом нельзя воспользоваться.
+    Продолжай с текущей правки и закончи её в этом же проекте.
+    Если всё готово в исходниках, доведи до согласованного места доставки.
+    Если задача уже выполнена, не начинай её заново.
+    Продолжай работу, пока остаётся конкретный шаг в согласованном объёме.
+    """
     @Published private(set) var status = "Off"
     @Published private(set) var active = false
     @Published private(set) var nextSend: Date?
@@ -188,24 +226,60 @@ final class PromptRepeater: ObservableObject {
             stop("Could not prepare the message.")
             return
         }
+        let mode: TextInsertion
         if isWritable(target.field, kAXValueAttribute) {
-            guard AXUIElementSetAttributeValue(target.field, kAXValueAttribute as CFString, prompt as CFString) == .success else {
-                stop("The app rejected the text. No Return was sent.")
-                return
-            }
+            mode = .value
         } else if isWritable(target.field, kAXSelectedTextAttribute) {
-            guard AXUIElementSetAttributeValue(target.field, kAXSelectedTextAttribute as CFString, prompt as CFString) == .success else {
-                stop("The app rejected the text. No Return was sent.")
-                return
-            }
+            mode = .selection
         } else {
-            guard let insert = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let end = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false),
-                  matches(target), text(in: target.field) == "", !IsSecureEventInputEnabled() else {
-                stop("Stopped before typing because the field changed.")
+            mode = .keyboard
+        }
+        let attempt = generation
+        scheduled = Task { [weak self] in
+            var written = ""
+            var remainder = prompt[...]
+            while !remainder.isEmpty {
+                guard !Task.isCancelled, let self, self.active, self.generation == attempt else { return }
+                guard self.canContinueTyping(target, expecting: written) else {
+                    self.stop("The field changed. Nothing was sent.")
+                    return
+                }
+                let chunk = String(remainder.prefix(4))
+                remainder = remainder.dropFirst(chunk.count)
+                let expected = written + chunk
+                guard self.insert(chunk, fullText: expected, mode: mode, at: target) else {
+                    self.stop("The app rejected the text. No Return was sent.")
+                    return
+                }
+                written = expected
+                do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
+            }
+            guard !Task.isCancelled, let self, self.active, self.generation == attempt else { return }
+            guard self.canContinueTyping(target, expecting: prompt) else {
+                self.stop("Stopped before Return. Check the selected field for an unsent draft.")
                 return
             }
-            let units = Array(prompt.utf16)
+            self.submit(prompt, name: name, target: target, keyDown: keyDown, keyUp: keyUp)
+        }
+    }
+
+    private enum TextInsertion { case value, selection, keyboard }
+
+    private func canContinueTyping(_ target: Target, expecting text: String) -> Bool {
+        !IsSecureEventInputEnabled() && CGPreflightListenEventAccess() && CGPreflightPostEventAccess()
+            && matches(target) && self.text(in: target.field) == text
+    }
+
+    private func insert(_ chunk: String, fullText: String, mode: TextInsertion, at target: Target) -> Bool {
+        switch mode {
+        case .value:
+            return AXUIElementSetAttributeValue(target.field, kAXValueAttribute as CFString, fullText as CFString) == .success
+        case .selection:
+            return AXUIElementSetAttributeValue(target.field, kAXSelectedTextAttribute as CFString, chunk as CFString) == .success
+        case .keyboard:
+            guard let insert = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let end = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return false }
+            let units = Array(chunk.utf16)
             units.withUnsafeBufferPointer {
                 insert.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
                 end.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
@@ -214,17 +288,7 @@ final class PromptRepeater: ObservableObject {
             end.flags = []
             insert.postToPid(target.app.processIdentifier)
             end.postToPid(target.app.processIdentifier)
-        }
-        let attempt = generation
-        scheduled = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            guard let self, self.active, self.generation == attempt else { return }
-            guard self.matches(target), self.text(in: target.field) == prompt,
-                  !IsSecureEventInputEnabled(), CGPreflightPostEventAccess() else {
-                self.stop("Stopped before Return. Check the selected field for an unsent draft.")
-                return
-            }
-            self.submit(prompt, name: name, target: target, keyDown: keyDown, keyUp: keyUp)
+            return true
         }
     }
 
