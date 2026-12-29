@@ -11,7 +11,7 @@ final class GitHubUpdater: ObservableObject {
     private let automaticChecksKey = "GitHubUpdater.automaticallyChecksForUpdates"
     private let automaticDownloadsKey = "GitHubUpdater.automaticallyDownloadsUpdates"
 
-    let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.0"
+    let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.0"
     let isAvailable = GitHubUpdater.isAvailable(bundleIdentifier: Bundle.main.bundleIdentifier, bundleURL: Bundle.main.bundleURL)
     private var manualFeedbackRequested = false
     private var releaseNotes: [String] = []

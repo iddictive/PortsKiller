@@ -1,4 +1,6 @@
 import Foundation
+import LocalAuthentication
+import Security
 
 enum OperationsCostProvider: String, CaseIterable, Codable, Identifiable, Sendable {
     case digitalOcean, openAI
@@ -8,9 +10,75 @@ enum OperationsCostProvider: String, CaseIterable, Codable, Identifiable, Sendab
     var credentialHint: String {
         self == .digitalOcean ? "Billing read token" : "Organization admin API key"
     }
+    var tokenPortalURL: URL {
+        switch self {
+        case .digitalOcean: URL(string: "https://cloud.digitalocean.com/account/api/tokens")!
+        case .openAI: URL(string: "https://platform.openai.com/settings/organization/admin-keys")!
+        }
+    }
 
     fileprivate var environmentKeys: [String] {
         self == .digitalOcean ? ["DIGITALOCEAN_ACCESS_TOKEN", "DIGITALOCEAN_TOKEN"] : ["OPENAI_ADMIN_KEY"]
+    }
+}
+
+enum OperationsKeychain {
+    private static let service = "com.md.PortsKiller.operations"
+
+    static func hasSavedToken(for provider: OperationsCostProvider) -> Bool {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: provider.rawValue,
+            kSecReturnAttributes: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+            kSecUseAuthenticationContext: context,
+        ]
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
+    }
+
+    static func readToken(for provider: OperationsCostProvider) -> String? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: provider.rawValue,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let token = String(data: data, encoding: .utf8),
+              !token.isEmpty else { return nil }
+        return token
+    }
+
+    @discardableResult
+    static func saveToken(_ token: String, for provider: OperationsCostProvider) -> Bool {
+        deleteToken(for: provider)
+        guard let data = token.data(using: .utf8), !data.isEmpty else { return false }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: provider.rawValue,
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleWhenUnlocked,
+        ]
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    @discardableResult
+    static func deleteToken(for provider: OperationsCostProvider) -> Bool {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: provider.rawValue,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
@@ -44,7 +112,7 @@ enum OperationsProviderCosts {
     }
 
     static func configured(_ provider: OperationsCostProvider) -> Bool {
-        environmentToken(provider) != nil
+        environmentToken(provider) != nil || OperationsKeychain.hasSavedToken(for: provider)
     }
 
     private static func environmentToken(_ provider: OperationsCostProvider) -> String? {
@@ -53,7 +121,7 @@ enum OperationsProviderCosts {
     }
 
     static func fetch(_ provider: OperationsCostProvider, token: String? = nil) async throws -> OperationsProviderCostSnapshot {
-        guard let credential = token ?? environmentToken(provider),
+        guard let credential = token ?? environmentToken(provider) ?? OperationsKeychain.readToken(for: provider),
               !credential.isEmpty, credential.utf8.count <= 4_096,
               credential.utf8.allSatisfy({ (33...126).contains($0) }) else { throw Failure.missingCredential }
 

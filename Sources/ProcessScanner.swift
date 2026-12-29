@@ -204,7 +204,8 @@ final class ProcessScanner {
                     targetPIDs: [snapshot.pid],
                     identity: identity,
                     canStop: identity != nil,
-                    projectContext: context
+                    projectContext: context,
+                    executablePath: executable
                 )
             }
             .sorted(by: resourceSort)

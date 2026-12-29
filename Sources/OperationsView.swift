@@ -105,6 +105,15 @@ final class OperationsModel: ObservableObject {
         perform { self.cloudProjects = try await OperationsCloudSource.connectedProjects() }
     }
 
+    func autoCheckCloudIfNeeded() {
+        guard cloudProjects == nil, !busy else { return }
+        Task {
+            if let projects = try? await OperationsCloudSource.connectedProjects() {
+                self.cloudProjects = projects
+            }
+        }
+    }
+
     func refreshExport(_ table: String) {
         perform {
             self.store(try await OperationsCloudSource.queryExport(table), fromExport: true)
@@ -175,6 +184,8 @@ struct OperationsView: View {
     var openRuntimeSection: (ProcessViewMode) -> Void
     @OperationsState private var providerToConnect: OperationsCostProvider?
     @OperationsState private var providerToken = ""
+    @OperationsState private var saveProviderToken = true
+    @OperationsState private var didAutoCheckCloud = false
     @AppStorage("operations.billingExportTable") private var exportTable = ""
     @AppStorage("operations.excludeGemini") private var excludeGemini = false
     @AppStorage("operations.monthlyBudget") private var budget = ""
@@ -208,6 +219,16 @@ struct OperationsView: View {
         .onAppear {
             model.loadSaved()
             autoRestoreWorkspaceIfNeeded()
+            if section == .spending && !didAutoCheckCloud {
+                didAutoCheckCloud = true
+                model.autoCheckCloudIfNeeded()
+            }
+        }
+        .onChange(of: section) { next in
+            if next == .spending && !didAutoCheckCloud {
+                didAutoCheckCloud = true
+                model.autoCheckCloudIfNeeded()
+            }
         }
         .onChange(of: model.workspace?.root) { root in
             if let path = root?.path, !path.isEmpty {
@@ -216,22 +237,46 @@ struct OperationsView: View {
         }
         .sheet(item: $providerToConnect, onDismiss: { providerToken = "" }) { provider in
             VStack(alignment: .leading, spacing: 12) {
-                Text(provider.title).font(.headline)
-                SecureField(provider.credentialHint, text: $providerToken).textFieldStyle(.roundedBorder)
-                Text("Used once to read this provider’s costs. Not saved.")
-                    .font(.callout).foregroundStyle(WorkspaceStyle.mutedInk)
                 HStack {
+                    Text(provider.title).font(.headline)
+                    Spacer()
+                    Link(destination: provider.tokenPortalURL) {
+                        HStack(spacing: 4) {
+                            Text("Get token")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                    }
+                }
+                SecureField(provider.credentialHint, text: $providerToken).textFieldStyle(.roundedBorder)
+                Toggle("Save token in macOS Keychain", isOn: $saveProviderToken)
+                    .font(.callout)
+                Text(saveProviderToken
+                     ? "Stored locally in your macOS Login Keychain for future refreshes."
+                     : "Used once to read this provider’s costs. Not saved.")
+                    .font(.caption).foregroundStyle(WorkspaceStyle.mutedInk)
+                HStack {
+                    if OperationsKeychain.hasSavedToken(for: provider) {
+                        Button("Remove saved", role: .destructive) {
+                            OperationsKeychain.deleteToken(for: provider)
+                            providerToConnect = nil
+                        }
+                    }
                     Spacer()
                     Button("Cancel") { providerToConnect = nil }.keyboardShortcut(.cancelAction)
                     Button("Read costs") {
                         let token = providerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if saveProviderToken {
+                            OperationsKeychain.saveToken(token, for: provider)
+                        }
                         providerToken = ""
                         providerToConnect = nil
                         model.refreshProvider(provider, token: token)
                     }.keyboardShortcut(.defaultAction)
                         .disabled(providerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-            }.padding(WorkspaceStyle.gutter).frame(width: 365)
+            }.padding(WorkspaceStyle.gutter).frame(width: 390)
         }
     }
 
@@ -314,13 +359,16 @@ struct OperationsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(
-            WorkspaceStyle.surfaceWell,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
-        )
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
+    }
+
+    private var verticalMetricDivider: some View {
+        Rectangle()
+            .fill(WorkspaceStyle.hairline)
+            .frame(width: 0.5)
+            .padding(.vertical, 4)
+            .accessibilityHidden(true)
     }
 
     // MARK: - Spending
@@ -343,9 +391,9 @@ struct OperationsView: View {
                             .foregroundStyle(WorkspaceStyle.ink)
                             .accessibilityAddTraits(.isHeader)
                         if let projects = model.cloudProjects {
-                            Text("\(projects.count) \(projects.count == 1 ? "project" : "projects")")
+                            Text("\(projects.count) \(projects.count == 1 ? "project" : "projects") connected")
                                 .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                                .foregroundStyle(WorkspaceStyle.positive)
                                 .accessibilityLabel("Google CLI signed in, \(projects.count) visible projects")
                         }
                     }
@@ -394,16 +442,35 @@ struct OperationsView: View {
             if let snapshot = model.billing {
                 report(snapshot)
             } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("No spending data yet")
-                        .font(.system(size: 14, weight: .medium))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(model.cloudProjects != nil ? "Google Cloud CLI connected" : "No spending data yet")
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(WorkspaceStyle.ink)
-                    Text("Import a Billing Reports CSV grouped by SKU, or connect an existing BigQuery billing export.")
+                    Text("Import a Billing Reports CSV grouped by SKU, or point to an existing BigQuery billing export.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        actionButton("BigQuery export…", "cylinder") { showConnection = true }
+                        Link(destination: URL(string: "https://console.cloud.google.com/billing")!) {
+                            HStack(spacing: 4) {
+                                Text("Billing console")
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(
+                                WorkspaceStyle.control,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                        }
+                    }
+                    .padding(.top, 2)
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
             }
         }
         .sheet(isPresented: $showConnection) {
@@ -445,18 +512,21 @@ struct OperationsView: View {
         let showsBudget = snapshot.currency != nil && isCurrentMonthlyExport(snapshot)
 
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+            WorkspaceSeparator()
+            HStack(spacing: 16) {
                 kpiWell(
                     label: "Before credits",
                     value: money(gross, currency: snapshot.currency),
                     detail: cleanPeriodLabel(snapshot.periodLabel) ?? "Period not supplied"
                 )
+                verticalMetricDivider
                 kpiWell(
                     label: "After credits",
                     value: money(net, currency: snapshot.currency),
                     detail: model.lastRefreshWasExport ? "Billing export" : "Local snapshot"
                 )
                 if savings != .zero {
+                    verticalMetricDivider
                     kpiWell(
                         label: "Credits",
                         value: money(savings, currency: snapshot.currency),
@@ -465,6 +535,8 @@ struct OperationsView: View {
                     )
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            WorkspaceSeparator()
 
             if snapshot.currency == nil {
                 Text("Source did not specify currency.")
@@ -596,15 +668,24 @@ struct OperationsView: View {
 
     private func providerCard(_ provider: OperationsCostProvider) -> some View {
         let report = model.providerReports[provider]
+        let hasSaved = OperationsProviderCosts.configured(provider)
         return card(padding: 16) {
             HStack(spacing: 8) {
-                Text(provider.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.ink)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(provider.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.ink)
+                    if hasSaved && report == nil {
+                        Text("Token saved")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(WorkspaceStyle.positive)
+                    }
+                }
                 Spacer(minLength: 6)
-                actionButton(report == nil ? "Read costs" : "Refresh", "arrow.clockwise") {
-                    if OperationsProviderCosts.configured(provider) { model.refreshProvider(provider) }
-                    else { providerToConnect = provider }
+                if hasSaved {
+                    actionButton("Refresh", "arrow.clockwise") { model.refreshProvider(provider) }
+                } else {
+                    actionButton("Connect", "key") { providerToConnect = provider }
                 }
             }
             if let report {
@@ -619,14 +700,23 @@ struct OperationsView: View {
                         .lineLimit(1)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("—")
-                        .font(.system(size: 22, weight: .medium).monospacedDigit())
-                        .foregroundStyle(WorkspaceStyle.subtleInk)
-                    Text("Not loaded")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                HStack(spacing: 8) {
+                    Text(provider.credentialHint)
+                        .font(.system(size: 12))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Link(destination: provider.tokenPortalURL) {
+                        HStack(spacing: 3) {
+                            Text("Get token")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    }
                 }
+                .padding(.top, 2)
             }
         }
     }
@@ -659,10 +749,14 @@ struct OperationsView: View {
             }
             if let report = model.focusBilling {
                 let style = Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: TimeZone(secondsFromGMT: 0)!)
-                HStack(spacing: 10) {
+                WorkspaceSeparator()
+                HStack(spacing: 16) {
                     kpiWell(label: "Billed in file", value: money(report.billedCost, currency: report.currency), size: 20)
+                    verticalMetricDivider
                     kpiWell(label: "Effective in file", value: money(report.effectiveCost, currency: report.currency), size: 20)
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                WorkspaceSeparator()
                 HStack(spacing: 12) {
                     Text("\(report.periodStart.formatted(style)) – \(report.periodEnd.formatted(style)) UTC (end exclusive)")
                         .foregroundStyle(WorkspaceStyle.subtleInk)
@@ -796,15 +890,17 @@ struct OperationsView: View {
                 }
             }
 
+            WorkspaceSeparator()
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
+                HStack(spacing: 16) {
                     kpiWell(
                         label: "Local changes",
                         value: localTotal == 0 ? "Clean" : "\(localTotal) files",
                         detail: localDetail,
                         size: 21,
-                        tone: localTotal == 0 ? WorkspaceStyle.positive : WorkspaceStyle.ink
+                        tone: localTotal == 0 ? WorkspaceStyle.positive : WorkspaceStyle.caution
                     )
+                    verticalMetricDivider
                     kpiWell(
                         label: "Upstream",
                         value: upstreamValue,
@@ -813,6 +909,7 @@ struct OperationsView: View {
                         tone: state.upstream == nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.ink
                     )
                     if state.conflicted > 0 {
+                        verticalMetricDivider
                         kpiWell(
                             label: "Conflicts",
                             value: String(state.conflicted),
@@ -822,14 +919,16 @@ struct OperationsView: View {
                         )
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 10) {
                     kpiWell(
                         label: "Local changes",
                         value: localTotal == 0 ? "Clean" : "\(localTotal) files",
                         detail: localDetail,
                         size: 21,
-                        tone: localTotal == 0 ? WorkspaceStyle.positive : WorkspaceStyle.ink
+                        tone: localTotal == 0 ? WorkspaceStyle.positive : WorkspaceStyle.caution
                     )
+                    WorkspaceSeparator()
                     kpiWell(
                         label: "Upstream",
                         value: upstreamValue,
@@ -838,6 +937,7 @@ struct OperationsView: View {
                         tone: state.upstream == nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.ink
                     )
                     if state.conflicted > 0 {
+                        WorkspaceSeparator()
                         kpiWell(
                             label: "Conflicts",
                             value: String(state.conflicted),
@@ -1009,7 +1109,7 @@ struct OperationsView: View {
                             Spacer(minLength: 8)
                             Text(verbatim: ":\(listener.port)")
                                 .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
-                                .foregroundStyle(WorkspaceStyle.ink)
+                                .foregroundStyle(WorkspaceStyle.portAccent)
                             Text(verbatim: "PID \(listener.pid)")
                                 .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(WorkspaceStyle.subtleInk)
@@ -1033,14 +1133,8 @@ struct OperationsView: View {
                                 .lineLimit(1)
                             if let provider = agent.provider {
                                 Text(provider.title)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(WorkspaceStyle.mutedInk)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        WorkspaceStyle.surfaceWell,
-                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    )
                             }
                             Spacer(minLength: 8)
                             Text(verbatim: "PID \(agent.pid)")

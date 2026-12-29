@@ -5,6 +5,10 @@ import SwiftUI
 // State macro can omit its plug-in from Command Line Tools installations.
 private typealias ViewState<Value> = SwiftUI.State<Value>
 
+private enum AgentSortKey: Equatable { case name, ram, pid }
+private enum ProcessSortKey: Equatable { case name, port, cpu, ram }
+private enum ActivitySortKey: Equatable { case name, cpu, ram }
+
 struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
     @ViewState private var showingSettings: Bool
@@ -14,7 +18,12 @@ struct MenuContentView: View {
     @ViewState private var searchByMode: [ProcessViewMode: String] = [:]
     @ViewState private var interruptTarget: AgentActivity?
     @ViewState private var confirmingInterrupt = false
-    @ViewState private var ramSort: Bool? = nil
+    @ViewState private var agentSortKey: AgentSortKey = .ram
+    @ViewState private var agentSortAscending = false
+    @ViewState private var processSortKey: ProcessSortKey = .ram
+    @ViewState private var processSortAscending = false
+    @ViewState private var activitySortKey: ActivitySortKey = .ram
+    @ViewState private var activitySortAscending = false
     @ViewState private var showAgentPIDColumn = false
     @FocusState private var searchFocused: Bool
     var addProjectAction: ((DevProcess?) -> Void)?
@@ -480,69 +489,166 @@ struct MenuContentView: View {
         }
     }
 
+    private func toggleProcessSort(_ key: ProcessSortKey) {
+        if processSortKey == key {
+            processSortAscending.toggle()
+        } else {
+            processSortKey = key
+            processSortAscending = (key == .name || key == .port)
+        }
+    }
+
+    private func sortedProcesses(_ items: [DevProcess]) -> [DevProcess] {
+        items.sorted { lhs, rhs in
+            let asc = processSortAscending
+            switch processSortKey {
+            case .name:
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                if cmp != .orderedSame { return asc ? cmp == .orderedAscending : cmp == .orderedDescending }
+                return lhs.port < rhs.port
+            case .port:
+                if lhs.port != rhs.port { return asc ? lhs.port < rhs.port : lhs.port > rhs.port }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .cpu:
+                if lhs.resources.cpuPercent != rhs.resources.cpuPercent {
+                    return asc ? lhs.resources.cpuPercent < rhs.resources.cpuPercent : lhs.resources.cpuPercent > rhs.resources.cpuPercent
+                }
+                return lhs.resources.memoryBytes > rhs.resources.memoryBytes
+            case .ram:
+                if lhs.resources.memoryBytes != rhs.resources.memoryBytes {
+                    return asc ? lhs.resources.memoryBytes < rhs.resources.memoryBytes : lhs.resources.memoryBytes > rhs.resources.memoryBytes
+                }
+                return lhs.port < rhs.port
+            }
+        }
+    }
+
     private func processTable(_ items: [DevProcess], title: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let sorted = sortedProcesses(items)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: ProcessRow.columnSpacing) {
-                Text(title)
+                WorkspaceSortHeaderButton(
+                    title: title,
+                    active: processSortKey == .name,
+                    ascending: processSortAscending,
+                    alignment: .leading
+                ) { toggleProcessSort(.name) }
                 Spacer(minLength: 0)
-                Text("Port")
-                    .frame(width: ProcessRow.portWidth, alignment: .trailing)
-                Text("CPU")
-                    .frame(width: ProcessRow.cpuWidth, alignment: .trailing)
-                Text("RAM")
-                    .frame(width: ProcessRow.ramWidth, alignment: .trailing)
+                WorkspaceSortHeaderButton(
+                    title: "Port",
+                    active: processSortKey == .port,
+                    ascending: processSortAscending
+                ) { toggleProcessSort(.port) }
+                .frame(width: ProcessRow.portWidth, alignment: .trailing)
+                WorkspaceSortHeaderButton(
+                    title: "CPU",
+                    active: processSortKey == .cpu,
+                    ascending: processSortAscending
+                ) { toggleProcessSort(.cpu) }
+                .frame(width: ProcessRow.cpuWidth, alignment: .trailing)
+                WorkspaceSortHeaderButton(
+                    title: "RAM",
+                    active: processSortKey == .ram,
+                    ascending: processSortAscending
+                ) { toggleProcessSort(.ram) }
+                .frame(width: ProcessRow.ramWidth, alignment: .trailing)
                 Text("Actions")
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
                     .frame(width: WorkspaceRowActionMetrics.width, alignment: .center)
             }
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(WorkspaceStyle.subtleInk)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 2)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
 
-            VStack(spacing: 2) {
-                ForEach(items) { process in
+            WorkspaceSeparator()
+
+            VStack(spacing: 0) {
+                ForEach(Array(sorted.enumerated()), id: \.element.id) { index, process in
                     ProcessRow(
                         process: process,
                         usesDirectActions: true,
                         configureRestart: { addProjectAction?($0) }
                     )
+                    if index + 1 < sorted.count {
+                        WorkspaceSeparator().padding(.leading, 44)
+                    }
                 }
             }
-            .padding(6)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-            )
+        }
+    }
+
+    private func toggleActivitySort(_ key: ActivitySortKey) {
+        if activitySortKey == key {
+            activitySortAscending.toggle()
+        } else {
+            activitySortKey = key
+            activitySortAscending = (key == .name)
+        }
+    }
+
+    private func sortedActivity(_ items: [ActivityProcess]) -> [ActivityProcess] {
+        items.sorted { lhs, rhs in
+            let asc = activitySortAscending
+            switch activitySortKey {
+            case .name:
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                if cmp != .orderedSame { return asc ? cmp == .orderedAscending : cmp == .orderedDescending }
+                return lhs.resources.memoryBytes > rhs.resources.memoryBytes
+            case .cpu:
+                if lhs.resources.cpuPercent != rhs.resources.cpuPercent {
+                    return asc ? lhs.resources.cpuPercent < rhs.resources.cpuPercent : lhs.resources.cpuPercent > rhs.resources.cpuPercent
+                }
+                return lhs.resources.memoryBytes > rhs.resources.memoryBytes
+            case .ram:
+                if lhs.resources.memoryBytes != rhs.resources.memoryBytes {
+                    return asc ? lhs.resources.memoryBytes < rhs.resources.memoryBytes : lhs.resources.memoryBytes > rhs.resources.memoryBytes
+                }
+                return lhs.resources.cpuPercent > rhs.resources.cpuPercent
+            }
         }
     }
 
     private func activityTable(_ items: [ActivityProcess]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let sorted = sortedActivity(items)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: ActivityProcessRow.columnSpacing) {
-                Text("Process")
+                WorkspaceSortHeaderButton(
+                    title: "Process",
+                    active: activitySortKey == .name,
+                    ascending: activitySortAscending,
+                    alignment: .leading
+                ) { toggleActivitySort(.name) }
                 Spacer(minLength: 0)
-                Text("CPU")
-                    .frame(width: ActivityProcessRow.cpuWidth, alignment: .trailing)
-                Text("Memory")
-                    .frame(width: ActivityProcessRow.ramWidth, alignment: .trailing)
+                WorkspaceSortHeaderButton(
+                    title: "CPU",
+                    active: activitySortKey == .cpu,
+                    ascending: activitySortAscending
+                ) { toggleActivitySort(.cpu) }
+                .frame(width: ActivityProcessRow.cpuWidth, alignment: .trailing)
+                WorkspaceSortHeaderButton(
+                    title: "RAM",
+                    active: activitySortKey == .ram,
+                    ascending: activitySortAscending
+                ) { toggleActivitySort(.ram) }
+                .frame(width: ActivityProcessRow.ramWidth, alignment: .trailing)
                 Text("Action")
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
                     .frame(width: ActivityProcessRow.actionWidth, alignment: .center)
             }
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(WorkspaceStyle.subtleInk)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 2)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
 
-            VStack(spacing: 2) {
-                ForEach(items) { item in
+            WorkspaceSeparator()
+
+            VStack(spacing: 0) {
+                ForEach(Array(sorted.enumerated()), id: \.element.id) { index, item in
                     ActivityProcessRow(process: item)
+                    if index + 1 < sorted.count {
+                        WorkspaceSeparator().padding(.leading, 44)
+                    }
                 }
             }
-            .padding(6)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-            )
         }
     }
 
@@ -606,47 +712,63 @@ struct MenuContentView: View {
         )
     }
 
+    private func toggleAgentSort(_ key: AgentSortKey) {
+        if agentSortKey == key {
+            agentSortAscending.toggle()
+        } else {
+            agentSortKey = key
+            agentSortAscending = (key == .name)
+        }
+    }
+
     private func agentSection(_ title: String, rows: [AgentActivity], showColumns: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let sorted = sortedAgents(rows)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: AgentObservationRow.columnSpacing) {
-                Text(title)
+                if showColumns {
+                    WorkspaceSortHeaderButton(
+                        title: title,
+                        active: agentSortKey == .name,
+                        ascending: agentSortAscending,
+                        alignment: .leading
+                    ) { toggleAgentSort(.name) }
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
                     .accessibilityAddTraits(.isHeader)
+                } else {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 Spacer(minLength: 0)
                 if showColumns {
-                    Button {
-                        ramSort = ramSort.map { !$0 } ?? true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("RAM")
-                            if let ramSort {
-                                Image(systemName: ramSort ? "arrow.down" : "arrow.up")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                            }
-                        }
-                        .frame(width: AgentObservationRow.ramWidth, alignment: .trailing)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Sort by memory")
-                    .accessibilityValue(ramSort.map { $0 ? "Highest first" : "Lowest first" } ?? "Default order")
-                    .help("Sort by memory")
+                    WorkspaceSortHeaderButton(
+                        title: "RAM",
+                        active: agentSortKey == .ram,
+                        ascending: agentSortAscending
+                    ) { toggleAgentSort(.ram) }
+                    .frame(width: AgentObservationRow.ramWidth, alignment: .trailing)
                     if showAgentPIDColumn {
-                        Text("PID")
-                            .frame(width: AgentObservationRow.pidWidth, alignment: .trailing)
+                        WorkspaceSortHeaderButton(
+                            title: "PID",
+                            active: agentSortKey == .pid,
+                            ascending: agentSortAscending
+                        ) { toggleAgentSort(.pid) }
+                        .frame(width: AgentObservationRow.pidWidth, alignment: .trailing)
                     }
                     Text("Actions")
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
                         .frame(width: WorkspaceRowActionMetrics.width)
                 }
             }
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(WorkspaceStyle.subtleInk)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 2)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
 
-            VStack(spacing: 2) {
-                ForEach(sortedByMemory(rows)) { item in
+            WorkspaceSeparator()
+
+            VStack(spacing: 0) {
+                ForEach(Array(sorted.enumerated()), id: \.element.id) { index, item in
                     let interrupting = model.stoppingAgentIDs.contains(item.id)
                     AgentObservationRow(
                         item: item,
@@ -656,27 +778,42 @@ struct MenuContentView: View {
                         interruptTarget = item
                         confirmingInterrupt = true
                     }
+                    if index + 1 < sorted.count {
+                        WorkspaceSeparator().padding(.leading, 44)
+                    }
                 }
             }
-            .padding(6)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-            )
         }
     }
 
-    private func sortedByMemory(_ rows: [AgentActivity]) -> [AgentActivity] {
-        guard let ramSort else { return rows }
-        return rows.enumerated().sorted { left, right in
-            switch (left.element.memoryBytes, right.element.memoryBytes) {
-            case let (leftBytes?, rightBytes?) where leftBytes != rightBytes:
-                return ramSort ? leftBytes > rightBytes : leftBytes < rightBytes
-            case (_?, nil): return true
-            case (nil, _?): return false
-            default: return left.offset < right.offset
+    private func sortedAgents(_ rows: [AgentActivity]) -> [AgentActivity] {
+        rows.sorted { lhs, rhs in
+            let asc = agentSortAscending
+            switch agentSortKey {
+            case .name:
+                let cmp = lhs.title.localizedStandardCompare(rhs.title)
+                if cmp != .orderedSame { return asc ? cmp == .orderedAscending : cmp == .orderedDescending }
+                return (lhs.memoryBytes ?? 0) > (rhs.memoryBytes ?? 0)
+            case .ram:
+                switch (lhs.memoryBytes, rhs.memoryBytes) {
+                case let (l?, r?) where l != r:
+                    return asc ? l < r : l > r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                }
+            case .pid:
+                switch (lhs.pid, rhs.pid) {
+                case let (l?, r?) where l != r:
+                    return asc ? l < r : l > r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                }
             }
-        }.map(\.element)
+        }
     }
 
     private var noMatches: some View {
@@ -913,12 +1050,27 @@ private struct AgentObservationRow: View {
     }
 
     private var rowLabel: some View {
-        HStack(spacing: Self.columnSpacing) {
-            WorkspaceIconSlot(
-                symbol: symbol,
-                size: 30,
-                iconSize: 13,
-                tint: item.kind == .work ? WorkspaceStyle.inkPrimary : WorkspaceStyle.mutedInk
+        let resolvedIcon = ProcessIconResolver.appIcon(
+            executablePath: nil,
+            pid: item.kind == .work ? nil : item.pid,
+            provider: item.kind == .work ? nil : item.provider,
+            fallbackName: item.kind == .work ? nil : item.title
+        )
+        let semantic = ProcessIconResolver.semanticFallback(
+            for: item.title + " " + (item.toolContext ?? ""),
+            defaultSymbol: symbol
+        )
+        let memoryMB = item.memoryBytes.map { Double($0) / 1_048_576 } ?? 0
+        let ramColor: Color = item.memoryBytes != nil
+            ? WorkspaceStyle.memoryHeatColor(megabytes: memoryMB)
+            : WorkspaceStyle.subtleInk
+
+        return HStack(spacing: Self.columnSpacing) {
+            ProcessIconView(
+                icon: resolvedIcon,
+                fallbackSymbol: semantic.symbol,
+                fallbackTint: semantic.tint,
+                size: 24
             )
 
             VStack(alignment: .leading, spacing: 3) {
@@ -942,8 +1094,8 @@ private struct AgentObservationRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(verbatim: memory ?? "—")
-                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(memory != nil ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
+                .font(.system(size: 12.5, weight: memoryMB >= 2048 ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(ramColor)
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(width: Self.ramWidth, alignment: .trailing)
 
@@ -1235,9 +1387,7 @@ private struct ActivityProcessRow: View {
     }
 
     private var cpuColor: Color {
-        if process.resources.cpuPercent >= 80 { return WorkspaceStyle.negative }
-        if process.resources.cpuPercent >= 35 { return WorkspaceStyle.caution }
-        return WorkspaceStyle.inkPrimary
+        WorkspaceStyle.cpuHeatColor(percent: process.resources.cpuPercent)
     }
 
     private var memoryText: String {
@@ -1245,8 +1395,24 @@ private struct ActivityProcessRow: View {
     }
 
     var body: some View {
+        let resolvedIcon = ProcessIconResolver.appIcon(
+            executablePath: process.executablePath,
+            pid: process.primaryPID,
+            fallbackName: process.name
+        )
+        let semantic = ProcessIconResolver.semanticFallback(
+            for: process.name + " " + process.command,
+            defaultSymbol: symbol
+        )
+        let ramColor = WorkspaceStyle.memoryHeatColor(megabytes: process.resources.memoryMegabytes)
+
         HStack(spacing: Self.columnSpacing) {
-            WorkspaceIconSlot(symbol: symbol, size: 30, iconSize: 13)
+            ProcessIconView(
+                icon: resolvedIcon,
+                fallbackSymbol: semantic.symbol,
+                fallbackTint: semantic.tint,
+                size: 24
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: process.name)
@@ -1269,8 +1435,8 @@ private struct ActivityProcessRow: View {
                 .frame(width: Self.cpuWidth, alignment: .trailing)
 
             Text(verbatim: memoryText)
-                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .font(.system(size: 12.5, weight: process.resources.memoryMegabytes >= 2048 ? .semibold : .medium).monospacedDigit())
+                .foregroundStyle(ramColor)
                 .frame(width: Self.ramWidth, alignment: .trailing)
 
             Group {
@@ -1368,9 +1534,7 @@ private struct ProcessRow: View {
     }
 
     private var cpuColor: Color {
-        if process.resources.cpuPercent >= 80 { return WorkspaceStyle.negative }
-        if process.resources.cpuPercent >= 35 { return WorkspaceStyle.caution }
-        return WorkspaceStyle.inkPrimary
+        WorkspaceStyle.cpuHeatColor(percent: process.resources.cpuPercent)
     }
 
     private var memoryText: String {
@@ -1392,12 +1556,28 @@ private struct ProcessRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let resolvedIcon = ProcessIconResolver.appIcon(
+            executablePath: process.executable,
+            pid: process.pid,
+            fallbackName: process.name
+        )
+        let semantic = ProcessIconResolver.semanticFallback(
+            for: process.framework + " " + process.name + " " + process.executable,
+            defaultSymbol: symbol
+        )
+        let ramColor = WorkspaceStyle.memoryHeatColor(megabytes: process.resources.memoryMegabytes)
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: Self.columnSpacing) {
-                WorkspaceIconSlot(symbol: symbol, size: 30, iconSize: 13, tint: iconTint)
+                ProcessIconView(
+                    icon: resolvedIcon,
+                    fallbackSymbol: semantic.symbol,
+                    fallbackTint: process.kind == .unknown ? WorkspaceStyle.caution : semantic.tint,
+                    size: 24
+                )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if process.name.hasPrefix("@"), let package = process.name.split(separator: "/").last {
                             ViewThatFits(in: .horizontal) {
                                 Text(verbatim: process.name).fixedSize(horizontal: true, vertical: false)
@@ -1417,14 +1597,8 @@ private struct ProcessRow: View {
 
                         if let frameworkTag {
                             Text(verbatim: frameworkTag)
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    WorkspaceStyle.surfaceWell,
-                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                )
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
@@ -1438,7 +1612,7 @@ private struct ProcessRow: View {
                     Button { model.open(process) } label: {
                         Text(verbatim: ":\(process.port)")
                             .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.ink)
+                            .foregroundStyle(WorkspaceStyle.portAccent)
                             .frame(width: Self.portWidth, alignment: .trailing)
                     }
                     .buttonStyle(.plain)
@@ -1452,10 +1626,8 @@ private struct ProcessRow: View {
                         .help("Uptime \(process.resources.uptime.trimmingCharacters(in: .whitespacesAndNewlines))")
 
                     Text(verbatim: memoryText)
-                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(
-                            process.resources.memoryMegabytes >= 1536 ? WorkspaceStyle.caution : WorkspaceStyle.inkPrimary
-                        )
+                        .font(.system(size: 12.5, weight: process.resources.memoryMegabytes >= 2048 ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(ramColor)
                         .frame(width: Self.ramWidth, alignment: .trailing)
 
                     directActions

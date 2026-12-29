@@ -4,41 +4,58 @@ import SwiftUI
 private typealias WorkspaceState<Value> = SwiftUI.State<Value>
 
 enum WorkspaceStyle {
-    // Pure achromatic neutral obsidian/charcoal darkroom & porcelain lightroom (R == G == B).
-    static let surfaceL0 = adaptiveGray(dark: 0.067, light: 0.961)        // #111111 / #F5F5F5
-    static let surfaceRail = adaptiveGray(dark: 0.047, light: 0.925)      // #0C0C0C / #ECECEC
-    static let surfaceL2 = adaptiveGray(dark: 0.098, light: 1.000)        // #191919 / #FFFFFF
-    static let surfaceWell = adaptiveGray(dark: 0.071, light: 0.953)      // #121212 / #F3F3F3 (L-1 inside L2)
-    static let surfaceInput = adaptiveGray(dark: 0.106, light: 0.918)     // #1B1B1B / #EAEAEA (input on L0)
-    static let surfacePopover = adaptiveGray(dark: 0.078, light: 0.965)   // #141414 / #F6F6F6
+    // True translucent native macOS vibrancy surfaces (zero muddy opaque grey slabs or nested boxes-in-boxes).
+    // Reserve opaque fallbacks strictly for Accessibility Reduce Transparency / Increased Contrast.
+    static let surfaceL0 = adaptiveGray(dark: 0.067, light: 0.961)
+    static let surfaceRail = adaptiveRGBA(dark: (0.0, 0.0, 0.0, 0.26), light: (0.0, 0.0, 0.0, 0.045))
+    static let surfaceL2 = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.045), light: (0.0, 0.0, 0.0, 0.035))
+    static let surfaceWell = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.055), light: (0.0, 0.0, 0.0, 0.045))
+    static let surfaceInput = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.055))
+    static let surfacePopover = adaptiveRGBA(dark: (0.055, 0.055, 0.062, 0.42), light: (0.98, 0.98, 0.99, 0.56))
 
-    static let ink = adaptiveGray(dark: 0.949, light: 0.078)              // #F2F2F2 / #141414 (peak)
-    static let inkPrimary = adaptiveGray(dark: 0.847, light: 0.149)       // #D8D8D8 / #262626
-    static let mutedInk = adaptiveGray(dark: 0.565, light: 0.380)         // #909090 / #616161
-    static let subtleInk = adaptiveGray(dark: 0.400, light: 0.540)        // #666666 / #8A8A8A
-    static let disabledInk = adaptiveGray(dark: 0.255, light: 0.720)      // #414141 / #B8B8B8
+    static let ink = adaptiveGray(dark: 0.960, light: 0.078)              // peak
+    static let inkPrimary = adaptiveGray(dark: 0.865, light: 0.149)       // primary
+    static let mutedInk = adaptiveGray(dark: 0.595, light: 0.380)         // secondary
+    static let subtleInk = adaptiveGray(dark: 0.435, light: 0.540)        // tertiary
+    static let disabledInk = adaptiveGray(dark: 0.295, light: 0.720)      // disabled
 
-    // Restrained semantic colors — strictly for real status or metric thresholds.
+    // Restrained semantic colors — strictly for real status, heat thresholds, and live ports.
     static let positive = adaptive(dark: (0.204, 0.827, 0.600), light: (0.082, 0.502, 0.239))
-    static let caution = adaptive(dark: (0.898, 0.643, 0.271), light: (0.706, 0.325, 0.035))
-    static let negative = adaptive(dark: (0.941, 0.392, 0.345), light: (0.776, 0.157, 0.157))
+    static let portAccent = adaptive(dark: (0.290, 0.865, 0.710), light: (0.060, 0.510, 0.380))
+    static let caution = adaptive(dark: (0.935, 0.675, 0.275), light: (0.725, 0.340, 0.035))
+    static let negative = adaptive(dark: (0.955, 0.405, 0.355), light: (0.785, 0.155, 0.155))
+    static let accentBlue = adaptive(dark: (0.390, 0.695, 0.985), light: (0.110, 0.420, 0.820))
+    static let accentViolet = adaptive(dark: (0.695, 0.545, 0.980), light: (0.430, 0.260, 0.780))
 
-    // The real backdrop comes from the AppKit window, not a simulated gradient.
-    // Reserve opaque paint for Accessibility's transparency/contrast settings.
-    static func canvas(solid: Bool) -> Color { solid ? surfaceL0 : surfaceL0.opacity(0.86) }
+    // Let native NSVisualEffectView (.hudWindow) vibrancy shine through smoked obsidian glass.
+    static func canvas(solid: Bool) -> Color {
+        solid ? surfaceL0 : adaptiveRGBA(dark: (0.035, 0.035, 0.042, 0.54), light: (0.97, 0.97, 0.98, 0.70))
+    }
 
-    static let hairline = Color.primary.opacity(0.06)
+    static func memoryHeatColor(megabytes: Double) -> Color {
+        if megabytes >= 2048 { return negative }
+        if megabytes >= 500 { return caution }
+        return inkPrimary
+    }
+
+    static func cpuHeatColor(percent: Double) -> Color {
+        if percent >= 80 { return negative }
+        if percent >= 25 { return caution }
+        return inkPrimary
+    }
+
+    static let hairline = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.070))
     static let group = surfaceL2
-    static let control = adaptiveGray(dark: 0.133, light: 0.902)          // #222222 / #E6E6E6
+    static let control = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.060))
     static let selectionEdge = Color.primary.opacity(0.16)
-    static let selected = adaptiveGray(dark: 0.141, light: 0.886)         // #242424 / #E2E2E2
-    static let selectedHovered = adaptiveGray(dark: 0.169, light: 0.847)  // #2B2B2B / #D8D8D8
-    static let hovered = adaptiveGray(dark: 0.122, light: 0.937)          // #1F1F1F / #EFEFEF
-    static let rowHovered = adaptiveGray(dark: 0.129, light: 0.965)       // #212121 / #F6F6F6
-    static let controlHovered = adaptiveGray(dark: 0.169, light: 0.863)   // #2B2B2B / #DCDCDC
-    static let pressed = adaptiveGray(dark: 0.192, light: 0.824)          // #313131 / #D2D2D2
-    static let track = adaptiveGray(dark: 0.071, light: 0.910)            // #121212 / #E8E8E8
-    static let barFill = adaptiveGray(dark: 0.340, light: 0.360)          // #575757 / #5C5C5C
+    static let selected = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.120), light: (0.0, 0.0, 0.0, 0.095))
+    static let selectedHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.160), light: (0.0, 0.0, 0.0, 0.125))
+    static let hovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.045))
+    static let rowHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.045))
+    static let controlHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.125), light: (0.0, 0.0, 0.0, 0.095))
+    static let pressed = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.175), light: (0.0, 0.0, 0.0, 0.140))
+    static let track = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.080))
+    static let barFill = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.340), light: (0.0, 0.0, 0.0, 0.350))
 
     static let gutter: CGFloat = 24
     static let controlRadius: CGFloat = 9
@@ -62,6 +79,17 @@ enum WorkspaceStyle {
         })
     }
 
+    static func adaptiveRGBA(
+        dark: (CGFloat, CGFloat, CGFloat, CGFloat),
+        light: (CGFloat, CGFloat, CGFloat, CGFloat)
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let rgba = isDark ? dark : light
+            return NSColor(srgbRed: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
+        })
+    }
+
     private static func adaptiveGray(dark: CGFloat, light: CGFloat) -> Color {
         adaptive(dark: (dark, dark, dark), light: (light, light, light))
     }
@@ -69,8 +97,15 @@ enum WorkspaceStyle {
 
 struct WorkspaceRail: ViewModifier {
     func body(content: Content) -> some View {
-        // Distinct tonal rail with zero vertical border line.
-        content.background(WorkspaceStyle.surfaceRail)
+        // Translucent sidebar rail with ultra-subtle hairline edge separating from main glass canvas.
+        content
+            .background(WorkspaceStyle.surfaceRail)
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(WorkspaceStyle.hairline)
+                    .frame(width: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -85,11 +120,11 @@ struct WorkspaceSeparator: View {
 
 struct WorkspaceIconSlot: View {
     let symbol: String
-    var size: CGFloat = 30
-    var iconSize: CGFloat = 13
+    var size: CGFloat = 26
+    var iconSize: CGFloat = 14
     var tint: Color = WorkspaceStyle.mutedInk
-    var background: Color = WorkspaceStyle.surfaceWell
-    var cornerRadius: CGFloat = 8
+    var background: Color = .clear
+    var cornerRadius: CGFloat = 7
 
     var body: some View {
         Image(systemName: symbol)
@@ -110,13 +145,43 @@ struct WorkspaceInlineMeta: View {
     var body: some View {
         HStack(spacing: spacing) {
             ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                let isPort = part.hasPrefix(":") && part.dropFirst().allSatisfy(\.isNumber)
                 Text(verbatim: part)
-                    .foregroundStyle(index == 0 ? color : WorkspaceStyle.subtleInk)
+                    .font(isPort ? .system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit() : font)
+                    .foregroundStyle(isPort ? WorkspaceStyle.portAccent : (index == 0 ? color : WorkspaceStyle.subtleInk))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
         }
         .font(font)
+    }
+}
+
+struct WorkspaceSortHeaderButton: View {
+    let title: String
+    let active: Bool
+    let ascending: Bool
+    var alignment: Alignment = .trailing
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if alignment == .trailing { Spacer(minLength: 0) }
+                Text(title)
+                if active {
+                    Image(systemName: ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                }
+                if alignment == .leading { Spacer(minLength: 0) }
+            }
+            .foregroundStyle(active ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityValue(active ? (ascending ? "Ascending" : "Descending") : "Not sorted")
+        .help("Sort by \(title)")
     }
 }
 

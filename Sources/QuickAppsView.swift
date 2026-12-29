@@ -27,6 +27,7 @@ struct QuickAppsView: View {
     @QuickAppsState private var appQuery = ""
     @QuickAppsState private var processQuery = ""
     @QuickAppsState private var processKind: ActivityProcessKind?
+    @QuickAppsState private var processSort: QuickSort = .ram
     @QuickAppsState private var confirmStop: ActivityProcess?
     @QuickAppsState private var pending: Set<Entry.ID> = []
     @QuickAppsState private var warnings: [Entry.ID: String] = [:]
@@ -35,6 +36,13 @@ struct QuickAppsView: View {
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+
+    private enum QuickSort: String, CaseIterable, Identifiable {
+        case ram = "RAM"
+        case cpu = "CPU"
+        case name = "Name"
+        var id: Self { self }
+    }
 
     private enum Mode: String, CaseIterable, Identifiable {
         case apps = "Apps"
@@ -95,7 +103,7 @@ struct QuickAppsView: View {
     }
 
     private var matchedProcesses: [ActivityProcess] {
-        model.quickActivityProcesses.filter { row in
+        let filtered = model.quickActivityProcesses.filter { row in
             guard processKind == nil || processKind == row.kind else { return false }
             return processTerms.allSatisfy { term in
                 let text = String(term)
@@ -103,14 +111,33 @@ struct QuickAppsView: View {
                 return [row.name, row.kind.title, row.detail].contains { $0.localizedStandardContains(text) }
             }
         }
+        return filtered.sorted { lhs, rhs in
+            switch processSort {
+            case .ram:
+                if lhs.resources.memoryBytes != rhs.resources.memoryBytes {
+                    return lhs.resources.memoryBytes > rhs.resources.memoryBytes
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .cpu:
+                if lhs.resources.cpuPercent != rhs.resources.cpuPercent {
+                    return lhs.resources.cpuPercent > rhs.resources.cpuPercent
+                }
+                return lhs.resources.memoryBytes > rhs.resources.memoryBytes
+            case .name:
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             categoryPicker
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 search
-                if mode == .processes { processTypePicker }
+                if mode == .processes {
+                    processSortPicker
+                    processTypePicker
+                }
             }
 
             if mode == .apps {
@@ -160,11 +187,11 @@ struct QuickAppsView: View {
         .foregroundStyle(WorkspaceStyle.ink)
         .background {
             if reduceTransparency || contrast == .increased {
-                WorkspaceStyle.surfacePopover
+                WorkspaceStyle.surfaceL0
             } else {
                 ZStack {
                     Rectangle().fill(.thinMaterial)
-                    WorkspaceStyle.surfacePopover.opacity(0.88)
+                    WorkspaceStyle.surfacePopover
                 }
             }
         }
@@ -228,12 +255,43 @@ struct QuickAppsView: View {
         WorkspaceFilterField(
             query: mode == .apps ? $appQuery : $processQuery,
             focus: $searchFocused,
-            prompt: mode == .apps ? "Filter apps" : "Name, project, PID",
+            prompt: mode == .apps ? "Filter apps" : "Filter…",
             label: mode == .apps ? "Filter running apps" : "Filter local processes by name, project, or PID",
             identifier: "quick-apps.search",
-            height: 32,
-            fillColor: WorkspaceStyle.surfaceL2
+            height: 30,
+            fillColor: WorkspaceStyle.surfaceInput
         )
+    }
+
+    private var processSortPicker: some View {
+        Menu {
+            Picker("Sort by", selection: $processSort) {
+                ForEach(QuickSort.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(processSort.rawValue)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                Image(systemName: processSort == .name ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background(
+                WorkspaceStyle.surfaceInput,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Sort processes")
+        .help("Sort by \(processSort.rawValue)")
     }
 
     private var processTypePicker: some View {
@@ -245,19 +303,19 @@ struct QuickAppsView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Text(processKind?.title ?? "All types")
-                    .font(.system(size: 11.5, weight: .medium))
+            HStack(spacing: 4) {
+                Text(processKind?.title ?? "All")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
             .background(
-                WorkspaceStyle.surfaceL2,
+                WorkspaceStyle.surfaceInput,
                 in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
             )
         }
@@ -277,16 +335,16 @@ struct QuickAppsView: View {
             emptyLabel(appTerms.isEmpty ? "No apps available to quit" : "No matching apps")
         } else {
             ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(entries) { appRow($0) }
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        appRow(entry)
+                        if index + 1 < entries.count {
+                            WorkspaceSeparator().padding(.leading, 40)
+                        }
+                    }
                 }
-                .padding(5)
             }
-            .frame(height: listHeight(entries) + 10)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .frame(height: listHeight(entries))
             .id(appQuery)
         }
     }
@@ -308,30 +366,24 @@ struct QuickAppsView: View {
             }
             .font(.callout)
             .foregroundStyle(WorkspaceStyle.mutedInk)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .padding(.horizontal, 12)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .padding(.horizontal, 8)
         } else if entries.isEmpty {
             emptyLabel(processTerms.isEmpty && processKind == nil ? "No local activity detected" : "No matching processes")
         } else {
             let contentHeight = Self.rowHeight * CGFloat(entries.count)
-                + CGFloat(max(0, entries.count - 1) * 2)
                 + (entries.contains(where: isConfirming) ? Self.confirmationHeight : 0)
-                + 10
             ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(entries) { row in processRow(row) }
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, row in
+                        processRow(row)
+                        if index + 1 < entries.count {
+                            WorkspaceSeparator().padding(.leading, 40)
+                        }
+                    }
                 }
-                .padding(5)
             }
             .frame(height: min(maximumBodyHeight, contentHeight))
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
             .id(processQuery)
         }
     }
@@ -340,12 +392,8 @@ struct QuickAppsView: View {
         Text(title)
             .font(.system(size: 12.5))
             .foregroundStyle(WorkspaceStyle.mutedInk)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .padding(.horizontal, 12)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .padding(.horizontal, 8)
     }
 
     private func listHeight(_ entries: [Entry]) -> CGFloat {
@@ -448,14 +496,23 @@ struct QuickAppsView: View {
         let hovered = hoveredProcessID == process.id
         let subtitleParts = WorkspaceStyle.cleanSegments(process.projectContext ?? process.detail)
 
+        let resolvedIcon = ProcessIconResolver.appIcon(
+            executablePath: process.executablePath,
+            pid: pid,
+            fallbackName: process.name
+        )
+        let semantic = ProcessIconResolver.semanticFallback(
+            for: process.name + " " + process.command,
+            defaultSymbol: processSymbol(process.kind)
+        )
+
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                WorkspaceIconSlot(
-                    symbol: processSymbol(process.kind),
-                    size: 28,
-                    iconSize: 12,
-                    tint: process.canStop ? WorkspaceStyle.inkPrimary : WorkspaceStyle.mutedInk,
-                    cornerRadius: 7
+                ProcessIconView(
+                    icon: resolvedIcon,
+                    fallbackSymbol: semantic.symbol,
+                    fallbackTint: semantic.tint,
+                    size: 24
                 )
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -481,15 +538,15 @@ struct QuickAppsView: View {
                 Spacer(minLength: 6)
 
                 if process.resources.memoryBytes > 0 {
+                    let heatColor = WorkspaceStyle.memoryHeatColor(megabytes: process.resources.memoryMegabytes)
                     Text(verbatim: ByteCountFormatter.string(
                         fromByteCount: Int64(clamping: process.resources.memoryBytes), countStyle: .memory
                     ))
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(
-                        process.resources.memoryMegabytes >= 1536 ? WorkspaceStyle.caution : WorkspaceStyle.inkPrimary
-                    )
+                    .font(.system(size: 12, weight: process.resources.memoryMegabytes >= 2048 ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(heatColor)
                     .lineLimit(1)
-                    .frame(width: 58, alignment: .trailing)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: 68, alignment: .trailing)
                     .help("Resident memory")
                 }
 
