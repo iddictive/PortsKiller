@@ -1,5 +1,21 @@
 # PortsKiller tasks
 
+## Smart Process Manager & Menu Bar Overhaul
+
+Upgrade PortsKiller from a flat process/port table into an intelligent native macOS process, dependency, and workspace manager — without adding visual clutter or opaque card-in-card slabs (`check_macos_ui_slop.py` 0 findings):
+
+- **Real process ancestry & nesting (parent ↔ child ↔ workspace graph):**
+  - Build a unified live process graph from `PPID`/process-group/cwd/bundle ownership so apps, editors, AI agents, helper pools, dev servers, and listening ports connect into real expandable trees (e.g., expanding an IDE or agent shows its language servers, MCP bridges, child dev servers, and exact listening ports indented cleanly underneath with rolled-up total RAM/CPU and per-child attribution).
+  - Cross-link every entity: clicking a port jumps to its owning process/workspace; clicking a workspace surfaces its live dev servers, agents, listening ports, and Git state in one connected view; support safe cascade-stop (stop parent + verified child dev servers) and orphan/zombie listener cleanup with clear preview of what will stop.
+  - Surface concise, actionable smart signals (runaway RAM growth, duplicate dev servers on the same project, orphan listeners holding ports, high swap pressure) instead of passive raw rows.
+- **Solid native macOS menu bar presence (replace cryptic `[>_] 30% • 🔴` dots):**
+  - Remove the ambiguous white swap dot (`●`) and red warning dot (`🔴`) in `MenuBarIcon`.
+  - Design a crisp, dignified native macOS menu bar status item (custom template icon + clean metric or subtle compact dual-bar / semantic tint when memory/swap pressure or listener warnings occur, with clear hover tooltip & zero mystery dots).
+  - Upgrade the LKM quick popover into a smart command center: expandable app/process groups with real macOS app icons (`NSWorkspace.shared.icon`), live RAM/CPU heat, port badges, quick safe-kill / reclaim-memory actions, and instant jump into the owning tab in the main window.
+- **Delivery & verification:**
+  - Respect all native macOS vibrancy glass rules (zero opaque grey slabs on translucent windows, max 1 card depth, clickable metric sorting defaulting to `RAM ↓`, `check_macos_ui_slop.py` 0 findings, `check_macos_runtime_safety.py` 0 findings).
+  - Build signed Release `.app` via `scripts/build-app.sh`, install into `/Applications/PortsKiller.app`, verify live on real running Mac processes (menu bar item, LKM popover, expandable parent→child trees, cross-links), and push clean code-only commits to public `origin/main` (zero private paths, repo names, secrets, or bills).
+
 ## Operations: cloud costs and workspace status
 
 Owner asked for one macOS app for ports, local work and cloud costs. Keep the public PortsKiller workspace and its existing verified process controls. Reproduce only read-only cloud and Git workflows without transferring private code or configuration. Offer Google spend before and after credits, scoped Gemini filtering, report provenance, local cache with no credentials, and a selected workspace’s actual Git state. No cloud resources are created and no query runs in the background.
@@ -77,74 +93,4 @@ available and resume refreshes immediately. The menu-bar system meter is separat
 
 ## Repeat configured prompts into one selected field
 
-Owner request: opt-in PortsKiller
-mode, pick a field with one click, rotate a configured pool every random
-5–30 minutes, stop with Escape. Use visible local automation, not a hidden
-background item. Never change focus, overwrite an existing draft, or send into
-a different window or field. Acceptance: exact-field send and Escape before the
-next tick in an unlocked GUI, plus a focus-change/no-write scenario.
-
-Local source checkpoint `5d2cfa3`: Swift 6 typecheck and linked executable
-passed, and the separate ad-hoc-signed preview bundle passed signature
-verification. This shell saw zero displays; actual AX selection, sending
-on Return and Escape in another app still need an unlocked receiving test.
-The installed app and public release were not replaced.
-
-Owner requested installation.
-Installed signed local build `2026112701` in Applications and verified the
-running app from that path. Retained the previous bundle for rollback. Prompt
-repetition was not armed and the public release did not change.
-
-Owner retry: selecting the
-ChatGPT message field turns the mode off. Keep selection open through
-unrecognized clicks and resolve the real editable field inside AX wrappers.
-Require concrete focus and emptiness before any write or Return; verify the
-actual ChatGPT composer with no automatic send to the user's chat.
-
-Follow-up local build `2026112702` is installed and running. Capture now
-stays armed after an unsupported click and can resolve a focused field inside
-an accessibility wrapper. The native GUI probe confirmed an AX wrapper is
-possible; successful selection and send in the user's exact ChatGPT field
-have not yet been observed. No live chat message was sent for verification.
-
-Owner follow-up: provide dozens of ready-to-edit
-continuation messages and gradual, interruptible input. Do not send a partial
-message if Escape is pressed, the user edits the field, or the target changes.
-
-Local build `2026112703` is installed and running: 36 distinct editable
-defaults, gradual chunked input with prefix/focus revalidation, and no Return
-after cancellation or divergence. Compilation, signature and installed process
-verified. Did not auto-send a message into the user's ChatGPT session.
-
-Owner report: Activity and Repeat
-Prompts should switch like normal separate macOS windows. Keep a single native
-lifecycle owner, preserve the most recently used window on app reopen, and
-settle the transient status popover before focusing the requested window.
-
-Installed build `2026112704`. Native macOS Window-menu smoke opened Activity
-and Repeat Prompts, confirmed one window of each type, and verified normal app
-reopen returned to Repeat Prompts and then to Activity after switching. Did not
-arm prompt repetition or test any external window manager.
-
-Owner actual status-item feedback:
-left-click must restore the most recent open utility window (including Repeat
-Prompts when Activity closed), or show the chooser if none are open. Right-click
-opens the chooser. Verify through the status item, not only the Window menu.
-
-Build `2026112708` installed and running. Verified with a mouse click on
-the actual menu-bar item: cold click opens the system chooser, choosing
-Repeat Prompts does not create Activity, and after explicitly opening and
-closing Activity, clicking the item restores Repeat Prompts over another
-foreground app. No prompt was armed or sent during the window test.
-
-Owner sleep/lock report: preserve
-the selected field across a temporary display/system sleep or inactive session
-and cancel in-flight input. Recheck the same unlocked, foreground, empty
-field before resuming the normal interval. Never input into the lock screen.
-
-Installed build `2026112709`; ad-hoc-signed local executable verified and
-running. Bound workspace sleep/wake and inactive/active notifications plus a
-secure-input/console check to prompt cancellation and resume. On this Mac
-CoreGraphics reports `kCGSSessionOnConsoleKey`. Current in-flight lock test
-is still open: do not lock the live user session remotely or arm an
-unidentified ChatGPT conversation.
+Opt-in PortsKiller mode: pick an editable AX field with one click, rotate an editable prompt pool on a randomized 5–30 minute interval, and stop immediately on Escape. Never steal focus, overwrite an existing draft, send into a different window/field, or write while locked/asleep/in secure input. Keep Repeat Prompts and Activity as separate native macOS windows with clean sleep/wake cancellation and resume revalidation.
