@@ -413,6 +413,13 @@ struct QuickAppsView: View {
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { hoveredAppID = $0 ? entry.id : (hoveredAppID == entry.id ? nil : hoveredAppID) }
+        .contextMenu {
+            Button("Quit \(entry.name)") { quit(entry) }
+                .disabled(waiting)
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([entry.bundleURL])
+            }
+        }
     }
 
     private func isConfirming(_ process: ActivityProcess) -> Bool {
@@ -424,6 +431,11 @@ struct QuickAppsView: View {
         if name.hasPrefix("Claude Helper ("), let role = name.split(separator: "(").last {
             return "Claude " + role.trimmingCharacters(in: CharacterSet(charactersIn: ")"))
         }
+        if name.hasPrefix("Antigravity Helper ("), let role = name.split(separator: "(").last {
+            return "Antigravity " + role.trimmingCharacters(in: CharacterSet(charactersIn: ")"))
+        }
+        if name == "language_server" || name == "Antigravity Language Server" { return "Antigravity Server" }
+        if name.hasPrefix("next-server") { return "Next.js server" }
         if name == "Codex (Aperitif Renderer)" { return "Codex Renderer" }
         if name.hasPrefix("com.apple.WebKit.") { return String(name.dropFirst("com.apple.".count)) }
         return name
@@ -544,6 +556,21 @@ struct QuickAppsView: View {
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { hoveredProcessID = $0 ? process.id : (hoveredProcessID == process.id ? nil : hoveredProcessID) }
+        .contextMenu {
+            if let pid {
+                Button("Copy PID \(pid)") {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    board.setString(String(pid), forType: .string)
+                }
+            }
+            if process.canStop, pid != nil {
+                Divider()
+                Button("Stop \(compactProcessName(process.name))…", role: .destructive) {
+                    confirmStop = process
+                }
+            }
+        }
         .accessibilityIdentifier("quick-processes.row.\(process.id)")
     }
 

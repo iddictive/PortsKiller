@@ -4,17 +4,19 @@ import Foundation
 /// A local process observation, not a guessed Codex conversation or a remote job.
 struct AgentActivity: Identifiable, Equatable, Sendable {
     enum Provider: String, Hashable, Sendable {
-        case codex, claudeCode, claudeDesktop
+        case codex, claudeCode, claudeDesktop, antigravity, antigravityDesktop
 
         var title: String {
             switch self {
             case .codex: "Codex"
             case .claudeCode: "Claude Code"
             case .claudeDesktop: "Claude Desktop"
+            case .antigravity: "Antigravity"
+            case .antigravityDesktop: "Antigravity Desktop"
             }
         }
 
-        var canOwnCommands: Bool { self != .claudeDesktop }
+        var canOwnCommands: Bool { self != .claudeDesktop && self != .antigravityDesktop }
     }
 
     enum Kind: Int, Equatable, Sendable {
@@ -50,6 +52,20 @@ struct AgentActivity: Identifiable, Equatable, Sendable {
     var parentPID: Int32? = nil
     var parentName: String? = nil
     var projectFolder: String? = nil
+    var listeningPorts: [Int] = []
+
+    static func attachingPorts(_ portsByPID: [Int32: [Int]], to rows: [AgentActivity]) -> [AgentActivity] {
+        guard !portsByPID.isEmpty else { return rows }
+        return rows.map { row in
+            guard row.kind == .work else { return row }
+            let pids = Set(row.memberPIDs + (row.pid.map { [$0] } ?? []))
+            let ports = Array(Set(pids.flatMap { portsByPID[$0] ?? [] })).sorted()
+            guard !ports.isEmpty else { return row }
+            var updated = row
+            updated.listeningPorts = ports
+            return updated
+        }
+    }
     var rowSubtitle: String {
         guard kind == .work else { return detail }
         let count = groupedProcessCount.flatMap { $0 > 1 ? "\($0) processes" : nil }
@@ -88,6 +104,8 @@ struct AgentActivityScanner {
                    parts[namespace + 2] == "vendor" { return .codex }
             }
             if applicationPath == "/Applications/Claude.app/Contents/MacOS/Claude" { return .claudeDesktop }
+            if applicationPath == "/Applications/Antigravity.app/Contents/Resources/bin/language_server" { return .antigravity }
+            if applicationPath == "/Applications/Antigravity.app/Contents/MacOS/Antigravity" { return .antigravityDesktop }
             if name == "claude" {
                 let desktopPrefix = home + "/Library/Application Support/Claude/claude-code/"
                 if executable.hasPrefix(desktopPrefix) {
@@ -112,7 +130,7 @@ struct AgentActivityScanner {
         }
 
         var possiblyRuntime: Bool {
-            runtimeProvider != nil || (!executable.contains("/") && ["codex", "claude", "claude-code"].contains(name.lowercased()))
+            runtimeProvider != nil || (!executable.contains("/") && ["codex", "claude", "claude-code", "language_server"].contains(name.lowercased()))
         }
 
         func resolving(to path: String) -> Sample {
@@ -138,6 +156,9 @@ struct AgentActivityScanner {
             }
             if executable.hasPrefix("/Applications/Claude.app/Contents/") {
                 return "Claude app helpers"
+            }
+            if executable.hasPrefix("/Applications/Antigravity.app/Contents/Frameworks/") {
+                return "Antigravity helpers"
             }
             return nil
         }
@@ -238,7 +259,8 @@ struct AgentActivityScanner {
             // The snapshot may already be stale. Do not attribute a recycled PID.
             guard !verify || root != nil else { return }
             if let service = node.service ?? root?.service ?? serviceParent {
-                services[ServiceKey(title: service, provider: provider), default: []].append(node)
+                let normalizedProvider: AgentActivity.Provider = provider == .antigravityDesktop ? .antigravity : provider
+                services[ServiceKey(title: service, provider: normalizedProvider), default: []].append(node)
                 for child in byParent[node.pid] ?? [] { consume(child, provider: provider, serviceParent: service) }
                 return
             }
@@ -271,7 +293,7 @@ struct AgentActivityScanner {
                       value.rank > (appearance?.rank ?? 0) else { continue }
                 representative = candidate
                 appearance = value
-                if value.rank >= 3 { break }
+                if value.rank >= 4 { break }
             }
             let folder = appearance?.location ?? metadata(representative)?.location ?? root?.location
             let cwd = folder?.lastPathComponent
@@ -292,7 +314,9 @@ struct AgentActivityScanner {
         }
         for sample in samples {
             guard let provider = runtimes[sample.pid] else { continue }
-            for child in byParent[sample.pid] ?? [] where provider.canOwnCommands || child.service == "Claude Code launcher" {
+            for child in byParent[sample.pid] ?? [] where provider.canOwnCommands
+                || child.service == "Claude Code launcher"
+                || child.service == "Antigravity helpers" {
                 consume(child, provider: provider)
             }
         }
@@ -382,6 +406,7 @@ struct AgentActivityScanner {
         if reported.executable == path { return true }
         guard !reported.executable.contains("/") else { return false }
         let actual = reported.resolving(to: path)
+        if reported.executable.hasPrefix("next-server"), actual.name == "node" { return true }
         return reported.name == actual.name || (reported.possiblyRuntime && actual.runtimeProvider != nil)
     }
 
@@ -398,7 +423,7 @@ struct AgentActivityScanner {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(sample.pid, RUSAGE_INFO_V2, $0) }
         }
         let service = provider == nil ? sample.service ?? interpretedService(sample) : nil
-        let cwd = provider != .claudeDesktop && service == nil ? workingDirectory(sample.pid) : nil
+        let cwd = provider != .claudeDesktop && provider != .antigravityDesktop && service == nil ? workingDirectory(sample.pid) : nil
         guard let latest = processRecord(sample.pid), latest.identity == record.identity, latest.parent == record.parent,
               processPath(sample.pid) == path else { return nil }
         return Observation(identity: record.identity, memory: usageStatus == 0 ? usage.ri_phys_footprint : nil,
@@ -489,7 +514,7 @@ struct AgentActivityScanner {
     private static func interpretedService(_ sample: Sample) -> String? {
         guard let tool = Tool(sample), tool == .python || tool == .node else { return nil }
         if tool == .node {
-            return withArgv(sample) { arguments in
+            return withArgv(sample) { _, arguments in
                 var args = arguments
                 guard let operand = args.next(), let script = operand.projectPathCandidate(),
                       verifiedMCPEntry(script) else { return nil }
@@ -498,7 +523,7 @@ struct AgentActivityScanner {
         }
         let script = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/bin/codex-safari-native").path
-        return withArgv(sample) { arguments in
+        return withArgv(sample) { _, arguments in
             var args = arguments
             guard args.remaining == 1, let operand = args.next(), operand.matches(any: [script]),
                   let value = try? FileManager.default.attributesOfItem(atPath: script)[.type] as? FileAttributeType,
@@ -508,7 +533,11 @@ struct AgentActivityScanner {
     }
 
     static func verifiedMCPEntry(_ script: String) -> Bool {
-        let supportRoots = [home + "/.codex/mcp/", home + "/.claude/mcp/"]
+        let supportRoots = [
+            home + "/.codex/mcp/",
+            home + "/.claude/mcp/",
+            home + "/.gemini/config/plugins/",
+        ]
         guard let root = supportRoots.first(where: { script.hasPrefix($0) }) else { return false }
         let candidate = URL(fileURLWithPath: script)
         let resolved = candidate.resolvingSymlinksInPath()
@@ -523,12 +552,18 @@ struct AgentActivityScanner {
         if ["xcodebuild", "clang", "clang++", "swiftc", "swift-frontend", "make", "cmake", "ninja", "cargo", "rustc"].contains(sample.name) {
             return Appearance(title: sample.name, context: "Build tool", rank: 2)
         }
+        if sample.name.hasPrefix("next-server") {
+            return Appearance(title: "Next.js dev server", context: "Next.js", rank: 4)
+        }
         guard let tool = Tool(sample), processRecord(sample.pid)?.identity == data.identity else { return nil }
         let fallback = Appearance(title: tool.label, context: sample.name == tool.label ? "Interpreter" : sample.name, rank: 1)
         if tool == .swift, ["swift-build", "swift-run", "swift-test", "swift-package"].contains(sample.name) {
             return Appearance(title: sample.name.replacingOccurrences(of: "-", with: " "), context: tool.label, rank: 2)
         }
-        let projected = withArgv(sample) { arguments -> Appearance? in
+        let projected = withArgv(sample) { program, arguments -> Appearance? in
+            if tool == .node, program.hasPrefix("next-server") {
+                return Appearance(title: "Next.js dev server", context: "Next.js", rank: 4)
+            }
             var args = arguments
             guard var operand = args.next() else { return nil }
             switch tool {
@@ -550,19 +585,57 @@ struct AgentActivityScanner {
                 if operand.matches(any: ["-e", "--eval", "-p", "--print"]) {
                     return Appearance(title: "Inline Node.js", context: tool.label, rank: 2)
                 }
+                if let candidate = operand.projectPathCandidate() {
+                    if candidate.hasSuffix("/next/dist/bin/next") || candidate.hasSuffix("/node_modules/.bin/next") {
+                        return Appearance(title: "Next.js dev server", context: "Next.js", rank: 4)
+                    }
+                    if candidate.hasSuffix("/vite/bin/vite.js") || candidate.hasSuffix("/node_modules/.bin/vite") {
+                        return Appearance(title: "Vite dev server", context: "Vite", rank: 4)
+                    }
+                }
             case .git:
                 if let command = operand.allowed(in: ["status", "fetch", "push", "pull", "clone", "log", "diff", "merge", "rebase", "commit", "worktree"]) {
                     return Appearance(title: "git " + command, context: tool.label, rank: 2)
                 }
                 return nil
             }
-            guard let path = operand.projectPathCandidate(),
-                  let script = verifiedScript(path, extensions: tool.scriptExtensions, cwd: data.cwd, location: data.location) else { return nil }
-            return Appearance(title: script.name, context: tool.label, rank: 3, location: script.location)
+            guard let path = operand.projectPathCandidate() else { return nil }
+            if let script = verifiedScript(path, extensions: tool.scriptExtensions, cwd: data.cwd, location: data.location) {
+                return Appearance(title: script.name, context: tool.label, rank: 3, location: script.location)
+            }
+            if data.location == nil,
+               let standalone = verifiedStandaloneScript(path, extensions: tool.scriptExtensions, cwd: data.cwd) {
+                return Appearance(title: standalone.name, context: tool.label, rank: 3, location: standalone.location)
+            }
+            return nil
         }
         // Do not associate the projected label with a reused PID.
         guard processRecord(sample.pid)?.identity == data.identity, processPath(sample.pid) == sample.executable else { return nil }
         return projected ?? fallback
+    }
+
+    private static func verifiedStandaloneScript(_ path: String, extensions: Set<String>, cwd: URL?) -> (name: String, location: URL)? {
+        let candidate: URL
+        if path.hasPrefix("/") {
+            candidate = URL(fileURLWithPath: path).standardizedFileURL
+        } else {
+            guard let cwd else { return nil }
+            candidate = cwd.appendingPathComponent(path).standardizedFileURL
+        }
+        guard candidate.path.hasPrefix(home + "/"),
+              extensions.contains(candidate.pathExtension.lowercased()),
+              safeLabel(candidate.lastPathComponent) else { return nil }
+        let parts = candidate.path.dropFirst(home.count + 1).split(separator: "/")
+        guard let first = parts.first,
+              !["Library", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music"].contains(String(first)) else { return nil }
+        let parent = candidate.deletingLastPathComponent()
+        guard safeLabel(parent.lastPathComponent) else { return nil }
+        let resolved = candidate.resolvingSymlinksInPath()
+        guard resolved.deletingLastPathComponent() == parent.resolvingSymlinksInPath(),
+              resolved.lastPathComponent == candidate.lastPathComponent,
+              let type = try? FileManager.default.attributesOfItem(atPath: resolved.path)[.type] as? FileAttributeType,
+              type == .typeRegular else { return nil }
+        return (candidate.lastPathComponent, parent)
     }
 
     private static func safeLabel(_ value: String) -> Bool {
@@ -595,7 +668,7 @@ struct AgentActivityScanner {
     // KERN_PROCARGS2 returns argc, executable path, argv, then environment. Only
     // the few leading argv operands are accessed; never read/copy the env tail,
     // inline code, prompts, or arbitrary flags. Nothing raw escapes this scope.
-    private static func withArgv<Value>(_ sample: Sample, project: (Arguments) -> Value?) -> Value? {
+    private static func withArgv<Value>(_ sample: Sample, project: (Argument, Arguments) -> Value?) -> Value? {
         let capacity = sysconf(_SC_ARG_MAX)
         guard capacity > 0, capacity <= 1_048_576 else { return nil }
         var bytes = [UInt8](repeating: 0, count: capacity)
@@ -607,13 +680,13 @@ struct AgentActivityScanner {
                   length > MemoryLayout<Int32>.size else { return nil }
             let raw = UnsafeRawBufferPointer(rebasing: buffer.prefix(length))
             let argc = Int(raw.loadUnaligned(as: Int32.self))
-            guard argc >= 2, argc <= 16_384 else { return nil }
+            guard argc >= 1, argc <= 16_384 else { return nil }
             var index = MemoryLayout<Int32>.size
             while index < raw.count, raw[index] != 0 { index += 1 } // kernel executable path
             while index < raw.count, raw[index] == 0 { index += 1 } // padding
             var args = Arguments(bytes: raw, index: index, remaining: argc)
             guard let program = args.next(), program.matchesProgram(sample.name) else { return nil }
-            return project(args)
+            return project(program, args)
         }
     }
 
@@ -646,10 +719,16 @@ struct AgentActivityScanner {
 
         func matches(any choices: [String]) -> Bool { allowed(in: choices) != nil }
 
+        func hasPrefix(_ prefix: String) -> Bool {
+            let basename = bytes.suffix(from: bytes.lastIndex(of: 47).map { $0 + 1 } ?? bytes.startIndex)
+            return String(decoding: basename, as: UTF8.self).hasPrefix(prefix)
+        }
+
         func matchesProgram(_ executableName: String) -> Bool {
             guard !bytes.contains(61) else { return false } // never interpret an environment token
             let basename = bytes.suffix(from: bytes.lastIndex(of: 47).map { $0 + 1 } ?? bytes.startIndex)
             if basename.elementsEqual(executableName.utf8) { return true }
+            if executableName == "node", String(decoding: basename, as: UTF8.self).hasPrefix("next-server") { return true }
             let names = executableName.lowercased().hasPrefix("python") ? ["python", "python3"] :
                 executableName.hasPrefix("swift") ? ["swift", "swiftc"] : []
             return names.contains { basename.elementsEqual($0.utf8) }

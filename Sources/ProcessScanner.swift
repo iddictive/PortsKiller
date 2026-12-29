@@ -454,6 +454,9 @@ final class ProcessScanner {
 
     static func activityRuntimeTitle(executable: String, command: String) -> String? {
         let sample = AgentActivityScanner.Sample(pid: 0, parent: 0, executable: executable, cpu: nil)
+        if executable == "/Applications/Antigravity.app/Contents/Resources/bin/language_server" {
+            return "Antigravity Language Server"
+        }
         if let provider = sample.runtimeProvider { return provider.title }
         if let service = sample.service,
            ["Computer use", "Codex hooks", "Codex artifact runtime"].contains(service) { return service }
@@ -465,6 +468,10 @@ final class ProcessScanner {
         if let script = words.dropFirst().first, script.hasSuffix("/next/dist/bin/next"),
            let mode = words.dropFirst(2).first, mode == "dev" || mode == "start" {
             return "Next.js server"
+        }
+        if let script = words.dropFirst().first,
+           script.hasSuffix("/vite/bin/vite.js") || script.hasSuffix("/.bin/vite") || script == "vite" {
+            return "Vite dev server"
         }
         return "Node.js"
     }

@@ -84,40 +84,73 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         statusItem?.length = width
         label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
         button.toolTip = promptRepeater.active
-            ? "PortsKiller · \(promptRepeater.status) · Escape to stop"
-            : "PortsKiller · Click to return to an open window · Right-click for tools"
+            ? "PortsKiller — \(promptRepeater.status) — Escape to stop"
+            : "PortsKiller — Click for quick panel, right-click for menu"
     }
 
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
-        let wantsChooser = event?.type == .rightMouseUp
+        let wantsContextMenu = event?.type == .rightMouseUp
             || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
-        if wantsChooser || quickAppsPopover?.isShown == true {
-            showQuickApps()
-        } else if let window = preferredWindow() {
-            afterQuickAppsClose { [weak self, weak window] in
-                if let window { self?.reveal(window, fromStatusItem: true) }
+        if wantsContextMenu {
+            if quickAppsPopover?.isShown == true {
+                dismissQuickApps(restoreFocus: false)
             }
+            showStatusContextMenu()
         } else {
-            showWindowChooser()
+            showQuickApps()
         }
     }
 
-    private func showWindowChooser() {
+    private func showStatusContextMenu() {
         guard !trackingWindowChooser, let button = statusItem?.button else { return }
         trackingWindowChooser = true
         defer { trackingWindowChooser = false }
-        // The system tracks this menu without needing an active app or a key
-        // window. Reuse the existing tools, rather than opening Activity as a
-        // side effect of trying to get to Repeat Prompts.
         let menu = NSMenu()
-        menu.addItem(withTitle: "Activity", action: #selector(showProcessesFromStatusMenu), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Repeat Prompts", action: #selector(showPromptsFromStatusMenu), keyEquivalent: "").target = self
+        menu.appearance = NSAppearance(named: .darkAqua)
+
+        let openItem = menu.addItem(withTitle: "Open PortsKiller", action: #selector(showProcessesFromStatusMenu), keyEquivalent: "")
+        openItem.target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Apps and Processes…", action: #selector(showQuickAppsFromStatusMenu), keyEquivalent: "").target = self
+
+        let routes: [(String, Selector, String)] = [
+            ("Agents", #selector(openAgentsFromStatusMenu), "1"),
+            ("Dev", #selector(openDevFromStatusMenu), "2"),
+            ("Ports", #selector(openPortsFromStatusMenu), "3"),
+            ("Activity", #selector(openActivityFromStatusMenu), "4"),
+            ("Operations", #selector(openOperationsFromStatusMenu), "5"),
+        ]
+        for (title, selector, key) in routes {
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
+            item.target = self
+        }
+
+        menu.addItem(.separator())
+        let promptsItem = menu.addItem(withTitle: "Repeat Prompts…", action: #selector(showPromptsFromStatusMenu), keyEquivalent: "")
+        promptsItem.target = self
+        let settingsItem = menu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromStatusMenu), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit PortsKiller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
         let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
         menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)
     }
+
+    private func openDestinationFromStatusMenu(_ destination: WorkspaceDestination) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.model.navigate(to: destination)
+            self.revealProcesses(fromStatusItem: true)
+        }
+    }
+
+    @objc private func openAgentsFromStatusMenu() { openDestinationFromStatusMenu(.agents) }
+    @objc private func openDevFromStatusMenu() { openDestinationFromStatusMenu(.dev) }
+    @objc private func openPortsFromStatusMenu() { openDestinationFromStatusMenu(.ports) }
+    @objc private func openActivityFromStatusMenu() { openDestinationFromStatusMenu(.activity) }
+    @objc private func openOperationsFromStatusMenu() { openDestinationFromStatusMenu(.operations) }
+    @objc private func openSettingsFromStatusMenu() { openDestinationFromStatusMenu(.settings) }
 
     @objc private func showProcessesFromStatusMenu() {
         DispatchQueue.main.async { [weak self] in self?.revealProcesses(fromStatusItem: true) }
@@ -125,10 +158,6 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     @objc private func showPromptsFromStatusMenu() {
         DispatchQueue.main.async { [weak self] in self?.revealPromptRepeater(fromStatusItem: true) }
-    }
-
-    @objc private func showQuickAppsFromStatusMenu() {
-        DispatchQueue.main.async { [weak self] in self?.showQuickApps() }
     }
 
     private func showQuickApps() {
@@ -151,6 +180,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let maxBodyHeight = min(QuickAppsView.maxBodyHeight, max(52, (visibleHeight ?? 700) - QuickAppsView.maxChromeHeight))
         panel.delegate = self
         panel.behavior = .transient
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let host = NSHostingController(rootView: QuickAppsView(
             model: model,
@@ -330,6 +360,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = title
+        window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
         window.delegate = self
         let host = NSHostingView(rootView: content)

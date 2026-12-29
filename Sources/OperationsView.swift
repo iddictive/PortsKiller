@@ -111,7 +111,7 @@ final class OperationsModel: ObservableObject {
         }
     }
 
-    func inspectRepository(_ url: URL) {
+    func inspectRepository(_ url: URL, loadGitHub: Bool = false) {
         perform {
             let current = try await OperationsWorkspaceSource.read(at: url)
             let details = try await OperationsRepositorySource.read(at: current.root)
@@ -120,6 +120,9 @@ final class OperationsModel: ObservableObject {
             }
             self.workspace = current
             self.repository = details
+            if loadGitHub, let remote = details.remote, remote.provider == .github {
+                self.github = try? await OperationsGitHubSource.read(for: remote)
+            }
         }
     }
 
@@ -175,6 +178,7 @@ struct OperationsView: View {
     @AppStorage("operations.billingExportTable") private var exportTable = ""
     @AppStorage("operations.excludeGemini") private var excludeGemini = false
     @AppStorage("operations.monthlyBudget") private var budget = ""
+    @AppStorage("operations.selectedWorkspacePath") private var selectedWorkspacePath = ""
     @OperationsState private var showConnection = false
 
     init(
@@ -201,7 +205,15 @@ struct OperationsView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("workspace.operations")
-        .onAppear { model.loadSaved() }
+        .onAppear {
+            model.loadSaved()
+            autoRestoreWorkspaceIfNeeded()
+        }
+        .onChange(of: model.workspace?.root) { root in
+            if let path = root?.path, !path.isEmpty {
+                selectedWorkspacePath = path
+            }
+        }
         .sheet(item: $providerToConnect, onDismiss: { providerToken = "" }) { provider in
             VStack(alignment: .leading, spacing: 12) {
                 Text(provider.title).font(.headline)
@@ -367,7 +379,8 @@ struct OperationsView: View {
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                             .frame(width: 28, height: 28)
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .background(
@@ -633,7 +646,8 @@ struct OperationsView: View {
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                             .frame(width: 28, height: 28)
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .background(
@@ -837,13 +851,61 @@ struct OperationsView: View {
         }
     }
 
-    private func repositoryTitleMenu(_ title: String) -> some View {
-        Menu {
-            ForEach(appModel.projects) { project in
-                Button(project.name) { model.inspectRepository(URL(fileURLWithPath: project.cwd)) }
+    private var discoveredRepositories: [(name: String, url: URL)] {
+        var seen = Set<String>()
+        var results: [(name: String, url: URL)] = []
+        for project in appModel.projects {
+            let url = URL(fileURLWithPath: project.cwd, isDirectory: true).standardizedFileURL
+            if seen.insert(url.path).inserted {
+                results.append((project.name, url))
             }
-            if !appModel.projects.isEmpty { Divider() }
-            Button("Choose folder…") { pick(folder: true, then: model.inspectRepository) }
+        }
+        let anchorPath = model.workspace?.root.path ?? selectedWorkspacePath
+        if !anchorPath.isEmpty {
+            let parent = URL(fileURLWithPath: anchorPath, isDirectory: true).deletingLastPathComponent()
+            let fm = FileManager.default
+            if let children = try? fm.contentsOfDirectory(
+                at: parent,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                let repos = children
+                    .filter { fm.fileExists(atPath: $0.appendingPathComponent(".git").path) }
+                    .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                for repo in repos.prefix(24) {
+                    let standardized = repo.standardizedFileURL
+                    if seen.insert(standardized.path).inserted {
+                        results.append((standardized.lastPathComponent, standardized))
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private func autoRestoreWorkspaceIfNeeded() {
+        if model.workspace == nil {
+            let candidate = !selectedWorkspacePath.isEmpty ? selectedWorkspacePath : (appModel.projects.first?.cwd ?? "")
+            if !candidate.isEmpty {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue {
+                    model.inspectRepository(URL(fileURLWithPath: candidate, isDirectory: true), loadGitHub: true)
+                }
+            }
+        }
+        if appModel.operationsListenerObservation == nil, !appModel.isOperationsRuntimeRefreshing {
+            appModel.refreshOperationsRuntime()
+        }
+    }
+
+    private func repositoryTitleMenu(_ title: String) -> some View {
+        let repos = discoveredRepositories
+        return Menu {
+            ForEach(repos, id: \.url.path) { repo in
+                Button(repo.name) { model.inspectRepository(repo.url, loadGitHub: true) }
+            }
+            if !repos.isEmpty { Divider() }
+            Button("Choose folder…") { pick(folder: true) { model.inspectRepository($0, loadGitHub: true) } }
         } label: {
             HStack(spacing: 6) {
                 Text(verbatim: title)
@@ -866,12 +928,13 @@ struct OperationsView: View {
     }
 
     private func projectMenu(label: String) -> some View {
-        Menu {
-            ForEach(appModel.projects) { project in
-                Button(project.name) { model.inspectRepository(URL(fileURLWithPath: project.cwd)) }
+        let repos = discoveredRepositories
+        return Menu {
+            ForEach(repos, id: \.url.path) { repo in
+                Button(repo.name) { model.inspectRepository(repo.url, loadGitHub: true) }
             }
-            if !appModel.projects.isEmpty { Divider() }
-            Button("Choose folder…") { pick(folder: true, then: model.inspectRepository) }
+            if !repos.isEmpty { Divider() }
+            Button("Choose folder…") { pick(folder: true) { model.inspectRepository($0, loadGitHub: true) } }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "folder")

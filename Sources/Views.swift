@@ -111,6 +111,27 @@ struct MenuContentView: View {
             }
         }
         .screenBoundedPanel(.processes)
+        .onAppear { applyRequestedDestination(model.requestedDestination) }
+        .onChange(of: model.requestedDestination) { destination in
+            applyRequestedDestination(destination)
+        }
+    }
+
+    private func applyRequestedDestination(_ destination: WorkspaceDestination?) {
+        guard let destination else { return }
+        searchFocused = false
+        switch destination {
+        case .agents, .dev, .ports, .activity:
+            showingSettings = false
+            showingOperations = false
+        case .operations:
+            showingSettings = false
+            showingOperations = true
+        case .settings:
+            showingOperations = false
+            showingSettings = true
+        }
+        model.requestedDestination = nil
     }
 
     private var headerBar: some View {
@@ -801,8 +822,8 @@ private struct AgentObservationRow: View {
         let context = item.toolContext.flatMap {
             item.title.localizedStandardContains($0) ? nil : $0
         }
-        let values = [item.project, item.provider?.title, context]
-            .compactMap { $0 }
+        let portLabels = item.listeningPorts.prefix(2).map { ":\($0)" }
+        let values = ([item.project, item.provider?.title, context].compactMap { $0 } + portLabels)
             .filter { $0.localizedCaseInsensitiveCompare(primary) != .orderedSame }
         if !values.isEmpty { return values }
         if let started = item.startedAt {
@@ -862,6 +883,27 @@ private struct AgentObservationRow: View {
             in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
         )
         .onHover { hovered = $0 }
+        .contextMenu {
+            if let path = item.projectFolder {
+                Button("Reveal Project in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
+                }
+            }
+            if !copyablePIDs.isEmpty {
+                Button(copyablePIDs.count > 1 ? "Copy \(copyablePIDs.count) PIDs" : "Copy PID") {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    if board.setString(copyablePIDs.map(String.init).joined(separator: "\n"), forType: .string) {
+                        copied = true
+                    }
+                }
+            }
+            Button("Process Details") { showingDetails.toggle() }
+            if stopUnavailableReason == nil {
+                Divider()
+                Button("Stop \(primary)…", role: .destructive) { onInterrupt() }
+            }
+        }
         .id(item.id)
         .task(id: copied) {
             guard copied else { return }
@@ -945,6 +987,9 @@ private struct AgentObservationRow: View {
                 if memory != nil || cpu != nil {
                     inspectorPair(("RAM", memory), ("CPU", cpu))
                 }
+            }
+            if !item.listeningPorts.isEmpty {
+                inspectorFact("Listening ports", item.listeningPorts.map { ":\($0)" }.joined(separator: ", "))
             }
             if let folder = item.projectFolder {
                 inspectorFact("Project folder", folder)
@@ -1204,26 +1249,14 @@ private struct ActivityProcessRow: View {
             WorkspaceIconSlot(symbol: symbol, size: 30, iconSize: 13)
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(verbatim: process.name)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Text(process.kind.title)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            WorkspaceStyle.surfaceWell,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
-                }
+                Text(verbatim: process.name)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 WorkspaceInlineMeta(
-                    parts: WorkspaceStyle.cleanSegments(process.detail),
+                    parts: [process.kind.title] + WorkspaceStyle.cleanSegments(process.detail),
                     spacing: 8,
                     font: .system(size: 12)
                 )
@@ -1279,6 +1312,19 @@ private struct ActivityProcessRow: View {
             in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
         )
         .onHover { hovered = $0 }
+        .contextMenu {
+            if let pid = process.primaryPID {
+                Button("Copy PID \(pid)") {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    board.setString(String(pid), forType: .string)
+                }
+            }
+            if process.canStop, process.primaryPID != nil {
+                Divider()
+                Button("Stop \(process.name)…", role: .destructive) { confirmingStop = true }
+            }
+        }
         .help("Uptime \(process.resources.uptime.trimmingCharacters(in: .whitespacesAndNewlines))")
     }
 }
@@ -1441,6 +1487,27 @@ private struct ProcessRow: View {
             in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
         )
         .onHover { hovered = $0 }
+        .contextMenu {
+            Button("Open in Browser") { model.open(process) }
+            Button("Copy URL") {
+                model.copyURL(process)
+                copiedURL = true
+            }
+            if process.cwd != nil {
+                Button("Reveal in Finder") { model.revealProjectFolder(process) }
+            }
+            Divider()
+            if process.canRestart {
+                Button("Restart…") { requestAction(restart: true) }
+                    .disabled(!process.canStop || pending != nil)
+            } else {
+                Button("Set up restart…") { configureRestart(process) }
+            }
+            if process.canStop {
+                Button("Stop…", role: .destructive) { requestAction(restart: false) }
+                    .disabled(pending != nil)
+            }
+        }
         .task(id: copiedURL) {
             guard copiedURL else { return }
             try? await Task.sleep(for: .seconds(1.4))
@@ -1528,7 +1595,8 @@ private struct ProcessRow: View {
                    height: usesDirectActions ? WorkspaceRowActionMetrics.size : 22)
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("Actions for \(process.name) on port \(process.port)")

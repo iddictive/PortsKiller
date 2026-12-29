@@ -17,6 +17,10 @@ private enum SessionRecoveryPreference {
     }
 }
 
+enum WorkspaceDestination: Equatable, Sendable {
+    case agents, dev, ports, activity, operations, settings
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     private enum ScanResult: Sendable {
@@ -52,6 +56,18 @@ final class AppModel: ObservableObject {
     @Published private(set) var isOperationsRuntimeRefreshing = false
     @Published var processViewMode: ProcessViewMode = .agents {
         didSet { if processViewMode != oldValue { refreshAutomatically() } }
+    }
+    @Published var requestedDestination: WorkspaceDestination?
+
+    func navigate(to destination: WorkspaceDestination) {
+        requestedDestination = destination
+        switch destination {
+        case .agents: processViewMode = .agents
+        case .dev: processViewMode = .dev
+        case .ports: processViewMode = .all
+        case .activity: processViewMode = .activity
+        case .operations, .settings: break
+        }
     }
 
     var quickActivityActionMessage: String? { activityActionMessage }
@@ -191,11 +207,28 @@ final class AppModel: ObservableObject {
                         modes.append(additional)
                     }
                 }
+                let listenerRows: [DevProcess]? = modes.contains(.agents) || modes.contains(.all) || modes.contains(.dev)
+                    ? scanner.scan(manualProjects: capturedProjects, mode: .all)
+                    : nil
+                var portsByPID: [Int32: [Int]] = [:]
+                if let listenerRows {
+                    for row in listenerRows {
+                        portsByPID[row.pid, default: []].append(row.port)
+                    }
+                    for (pid, ports) in portsByPID {
+                        portsByPID[pid] = Array(Set(ports)).sorted()
+                    }
+                }
                 return modes.map { viewMode -> (ProcessViewMode, ScanResult) in
                     let result: ScanResult = switch viewMode {
-                    case .agents: .agents(AgentActivityScanner().scan())
-                    case .activity: .activity(scanner.scanActivity())
-                    case .dev, .all: .listeners(scanner.scan(manualProjects: capturedProjects, mode: viewMode))
+                    case .agents:
+                        .agents(AgentActivity.attachingPorts(portsByPID, to: AgentActivityScanner().scan()))
+                    case .activity:
+                        .activity(scanner.scanActivity())
+                    case .dev:
+                        .listeners((listenerRows ?? []).filter { $0.kind == .dev || $0.projectID != nil })
+                    case .all:
+                        .listeners(listenerRows ?? scanner.scan(manualProjects: capturedProjects, mode: .all))
                     }
                     return (viewMode, result)
                 }

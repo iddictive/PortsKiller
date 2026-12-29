@@ -18,9 +18,18 @@ enum PortsKillerMain {
         }
 
         if CommandLine.arguments.contains("--scan-agents") {
-            for item in AgentActivityScanner().scan() {
+            let listeners = ProcessScanner().scan(manualProjects: ProjectStore().load(), mode: .all)
+            var portsByPID: [Int32: [Int]] = [:]
+            for row in listeners {
+                portsByPID[row.pid, default: []].append(row.port)
+            }
+            for (pid, ports) in portsByPID {
+                portsByPID[pid] = Array(Set(ports)).sorted()
+            }
+            for item in AgentActivity.attachingPorts(portsByPID, to: AgentActivityScanner().scan()) {
                 let pid = item.pid.map(String.init) ?? "-"
-                print("\(item.kind.title)\t\(item.title)\tpid=\(pid)\t\(item.detail)")
+                let ports = item.listeningPorts.isEmpty ? "" : "\tports=" + item.listeningPorts.map { ":\($0)" }.joined(separator: ",")
+                print("\(item.kind.title)\t\(item.title)\tpid=\(pid)\t\(item.detail)\(ports)")
             }
             exit(0)
         }
