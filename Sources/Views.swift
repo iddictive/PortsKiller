@@ -8,27 +8,42 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
     @ViewState private var showingSettings = false
+    @ViewState private var showingOperations: Bool
+    @StateObject private var operationsModel: OperationsModel
+    private let initialOperationsSection: OperationsView.Section
     @ViewState private var searchByMode: [ProcessViewMode: String] = [:]
     @ViewState private var interruptTarget: AgentActivity?
     @ViewState private var confirmingInterrupt = false
     @ViewState private var ramSort: Bool? = nil
     @ViewState private var showAgentPIDColumn = false
     @FocusState private var searchFocused: Bool
-    var addProjectAction: ((DevProcess?) -> Void)? = nil
+    var addProjectAction: ((DevProcess?) -> Void)?
+
+    init(
+        addProjectAction: ((DevProcess?) -> Void)? = nil,
+        initialShowingOperations: Bool = false,
+        initialOperationsSection: OperationsView.Section = .workspace,
+        operationsModel: OperationsModel? = nil
+    ) {
+        self.addProjectAction = addProjectAction
+        self.initialOperationsSection = initialOperationsSection
+        _showingOperations = ViewState(initialValue: initialShowingOperations)
+        _operationsModel = StateObject(wrappedValue: operationsModel ?? OperationsModel())
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             navigation
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    Text(showingSettings ? "Settings" : workspaceTitle)
+                    Text(showingSettings ? "Settings" : showingOperations ? "Operations" : workspaceTitle)
                         .font(.system(size: 22, weight: .semibold))
                         .tracking(-0.35)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
-                    if !showingSettings {
+                    if !showingSettings && !showingOperations {
                         filterField
                         refreshButton
                     }
@@ -38,6 +53,20 @@ struct MenuContentView: View {
                 .padding(.bottom, 12)
                 if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
+                } else if showingOperations {
+                    WorkspaceSeparator().padding(.horizontal, WorkspaceStyle.gutter)
+                    ScrollView {
+                        OperationsView(model: operationsModel, initialSection: initialOperationsSection, openRuntimeSection: { mode in
+                            showingOperations = false
+                            if model.processViewMode == mode { model.refresh() }
+                            else { model.processViewMode = mode }
+                        })
+                            .environmentObject(model)
+                            .padding(.horizontal, WorkspaceStyle.gutter)
+                            .padding(.top, 8)
+                            .padding(.bottom, 16)
+                    }
+                    .workspaceScrollEdges()
                 } else {
                     WorkspaceSeparator().padding(.horizontal, WorkspaceStyle.gutter)
                     ScrollView {
@@ -119,11 +148,12 @@ struct MenuContentView: View {
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(ProcessViewMode.allCases) { mode in
-                let selected = !showingSettings && model.processViewMode == mode
+                let selected = !showingSettings && !showingOperations && model.processViewMode == mode
                 let route = navigationRoute(for: mode)
                 Button {
                     searchFocused = false
                     showingSettings = false
+                    showingOperations = false
                     if model.processViewMode != mode { model.processViewMode = mode }
                 } label: {
                     navLabel(mode.title, symbol: route.symbol, shortcut: route.hint)
@@ -133,6 +163,17 @@ struct MenuContentView: View {
                 .help("\(mode.title) (\(route.hint))")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
+            Button {
+                searchFocused = false
+                showingSettings = false
+                showingOperations = true
+            } label: {
+                navLabel("Operations", symbol: "chart.bar.xaxis", shortcut: "⌘5")
+            }
+            .buttonStyle(WorkspaceButton(selected: showingOperations))
+            .keyboardShortcut("5", modifiers: .command)
+            .accessibilityAddTraits(showingOperations ? .isSelected : [])
+            .accessibilityIdentifier("workspace.operations-tab")
             Spacer(minLength: 8)
             if addProjectAction != nil {
                 Button { addProjectAction?(nil) } label: {
@@ -142,6 +183,7 @@ struct MenuContentView: View {
             }
             Button {
                 searchFocused = false
+                showingOperations = false
                 showingSettings.toggle()
             } label: {
                 navLabel("Settings", symbol: showingSettings ? "gearshape.fill" : "gearshape", shortcut: "⌘,")

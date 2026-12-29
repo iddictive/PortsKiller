@@ -40,6 +40,16 @@ Open **Add Project**, pick a folder, and choose a launch command. For projects w
 
 If PortsKiller can’t infer a restart command for an existing listener, open project setup from its row to add one. **Settings** is where you manage saved projects, menu bar metrics, and updates. Updates for the copy in Applications show release notes and ask before installing.
 
+## Operations
+
+Open the process window and choose **Operations** (`⌘5`). **Workspace** shows Git status, recent commits, a safe origin link, and the project’s local ports and agent processes from the app’s existing scans. Choose a saved project or a Git folder. Local inspection does not fetch, push, or modify your repository. Open **Ports** or **Agents** for their existing process controls.
+
+**Spending** shows Google Cloud spend before and after credits and the largest services. Import an English Billing Reports CSV grouped by SKU to distinguish Gemini from other Vertex AI charges. The latest snapshot stays on this Mac; **Forget local snapshot** removes it.
+
+With Google Cloud CLI installed, sign in with `gcloud auth login`, then use **Check Google sign-in**. If you already have a standard BigQuery billing export, enter its `project.dataset.table` under **Existing BigQuery export**. Reads are on demand and capped at 256 MiB per query; they may count toward BigQuery usage. The app does not provision resources, run background billing jobs, or save Google access tokens itself.
+
+DigitalOcean and OpenAI costs refresh on request with billing credentials. DigitalOcean shows month-to-date usage; OpenAI needs an organization admin key and reports API costs for the current month (UTC). These amounts are not invoices. The app accepts a credential for one refresh without saving it. CLI-launched instances can alternatively read `DIGITALOCEAN_ACCESS_TOKEN` and `OPENAI_ADMIN_KEY` from their environment. It never sends tokens to another host or includes them in reports. For providers that supply FOCUS data, import a FOCUS-format CSV covering one billing period and currency to see billed and effective costs separately. This import is offline; it is not an automatic Cloudflare or Vercel connection. The tab also reads GitHub workflow/deployment status on request using the existing GitHub CLI sign-in.
+
 ## Build from source
 
 Use macOS 13 or later, Xcode Command Line Tools, and Swift 6:

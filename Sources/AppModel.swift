@@ -49,6 +49,7 @@ final class AppModel: ObservableObject {
         didSet { menuBarMetricPreferences.save(menuBarMetric) }
     }
     @Published private(set) var isWorkspaceScanPaused = false
+    @Published private(set) var isOperationsRuntimeRefreshing = false
     @Published var processViewMode: ProcessViewMode = .agents {
         didSet { if processViewMode != oldValue { refreshAutomatically() } }
     }
@@ -65,6 +66,13 @@ final class AppModel: ObservableObject {
 
     var processes: [DevProcess] {
         guard case let .listeners(rows)? = scans[processViewMode]?.result else { return [] }
+        return rows
+    }
+
+    var operationsListenerObservation: [DevProcess]? {
+        let candidates = [scans[.all], scans[.dev]].compactMap { $0 }
+        guard let latest = candidates.max(by: { $0.completedAt < $1.completedAt }),
+              case let .listeners(rows) = latest.result else { return nil }
         return rows
     }
 
@@ -93,7 +101,11 @@ final class AppModel: ObservableObject {
     private var quickActivityRefreshPending = false
     private var refreshGeneration = 0
     private var refreshPending = false
+    private var operationsRefreshPending = false
     private var cancellables: Set<AnyCancellable> = []
+    #if DEBUG
+    private var blockAutoScansForTesting = false
+    #endif
 
     init() {
         menuBarMetric = menuBarMetricPreferences.load()
@@ -156,31 +168,47 @@ final class AppModel: ObservableObject {
         startRefresh()
     }
 
+    func refreshOperationsRuntime() {
+        guard !isOperationsRuntimeRefreshing else { return }
+        isOperationsRuntimeRefreshing = true
+        operationsRefreshPending = true
+        refresh()
+    }
+
     private func startRefresh() {
         let generation = refreshGeneration
         let mode = processViewMode
         let capturedProjects = projects
+        let readOperations = operationsRefreshPending
+        operationsRefreshPending = false
 
         refreshTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
+            let results = await Task.detached(priority: .utility) {
                 let scanner = ProcessScanner()
-                return switch mode {
-                case .agents:
-                    ScanResult.agents(AgentActivityScanner().scan())
-                case .activity:
-                    ScanResult.activity(scanner.scanActivity())
-                case .dev, .all:
-                    ScanResult.listeners(scanner.scan(manualProjects: capturedProjects, mode: mode))
+                var modes = [mode]
+                if readOperations {
+                    for additional in [ProcessViewMode.all, .agents] where !modes.contains(additional) {
+                        modes.append(additional)
+                    }
+                }
+                return modes.map { viewMode -> (ProcessViewMode, ScanResult) in
+                    let result: ScanResult = switch viewMode {
+                    case .agents: .agents(AgentActivityScanner().scan())
+                    case .activity: .activity(scanner.scanActivity())
+                    case .dev, .all: .listeners(scanner.scan(manualProjects: capturedProjects, mode: viewMode))
+                    }
+                    return (viewMode, result)
                 }
             }.value
 
             guard let self else { return }
             self.refreshTask = nil
-
-            if generation == self.refreshGeneration,
-               mode == self.processViewMode,
-               capturedProjects == self.projects {
-                self.scans[mode] = ScanSnapshot(result: result, completedAt: Date())
+            if readOperations { self.isOperationsRuntimeRefreshing = false }
+            if generation == self.refreshGeneration, capturedProjects == self.projects {
+                let completedAt = Date()
+                for (viewMode, result) in results where readOperations || viewMode == self.processViewMode {
+                    self.scans[viewMode] = ScanSnapshot(result: result, completedAt: completedAt)
+                }
             }
 
             if self.refreshPending {
@@ -192,6 +220,9 @@ final class AppModel: ObservableObject {
     }
 
     func refreshQuickActivity() {
+        #if DEBUG
+        if blockAutoScansForTesting { return }
+        #endif
         guard quickActivityTask == nil else {
             quickActivityRefreshPending = true
             return
@@ -469,4 +500,41 @@ final class AppModel: ObservableObject {
             }
         }
     }
+
+    #if DEBUG
+    func seedForTesting(
+        mode: ProcessViewMode,
+        listeners: [DevProcess] = [],
+        agents: [AgentActivity] = [],
+        activity: [ActivityProcess] = [],
+        quickActivity: [ActivityProcess] = [],
+        systemResources: SystemResourceUsage = .unavailable,
+        projects: [ManualProject] = [],
+        completedAt: Date = Date()
+    ) {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        resourceTimer?.invalidate()
+        resourceTimer = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        quickActivityTask?.cancel()
+        quickActivityTask = nil
+        refreshGeneration &+= 1
+        refreshPending = false
+        operationsRefreshPending = false
+        blockAutoScansForTesting = true
+        isWorkspaceScanPaused = true
+        isOperationsRuntimeRefreshing = false
+        self.projects = projects
+        self.systemResources = systemResources
+        self.processViewMode = mode
+        scans[.all] = ScanSnapshot(result: .listeners(listeners), completedAt: completedAt)
+        scans[.dev] = ScanSnapshot(result: .listeners(listeners.filter { $0.kind == .dev }), completedAt: completedAt)
+        scans[.agents] = ScanSnapshot(result: .agents(agents), completedAt: completedAt)
+        scans[.activity] = ScanSnapshot(result: .activity(activity), completedAt: completedAt)
+        quickActivityProcesses = quickActivity
+        activityScanCompletedAt = completedAt
+    }
+    #endif
 }
