@@ -5,6 +5,26 @@ import SwiftUI
 @main
 enum PortsKillerMain {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--run-self-tests") {
+            SelfTests.runAllAndExit()
+        }
+
+        if CommandLine.arguments.contains("--scan-graph") {
+            let listeners = ProcessScanner().scan(manualProjects: ProjectStore().load(), mode: .all)
+            let resources = SystemResourceMonitor().sample()
+            let (snapshot, _) = ProcessGraphScanner().scan(listeners: listeners, swapUsage: resources.swap)
+            print("roots=\(snapshot.roots.count)\ttracked=\(snapshot.totalTrackedProcesses)\tports=\(snapshot.allPortsCount)\tworkspaces=\(snapshot.workspaces.count)\tanomalies=\(snapshot.anomalyCount)")
+            for anomaly in snapshot.anomalies.prefix(8) {
+                print("ANOMALY\t\(anomaly.severity)\t\(anomaly.kind.rawValue)\t\(anomaly.title)\t\(anomaly.detail)")
+            }
+            for root in snapshot.roots.prefix(12) {
+                let mem = formatCompactMemory(root.rolledMemoryBytes)
+                let ports = root.rolledPorts.map { ":\($0)" }.joined(separator: ",")
+                print("ROOT\tpid=\(root.pid)\trole=\(root.role.rawValue)\t\(root.name)\tram=\(mem)\tchildren=\(root.descendantCount)\tports=\(ports)")
+            }
+            exit(0)
+        }
+
         if CommandLine.arguments.contains("--scan-once") || CommandLine.arguments.contains("--scan-all") {
             let projects = ProjectStore().load()
             let mode: ProcessViewMode = CommandLine.arguments.contains("--scan-all") ? .all : .dev
@@ -84,50 +104,98 @@ struct MenuBarIcon: View {
     let hasWarning: Bool
     let recovery: SessionRecoverySnapshot
     var repeatingPrompts = false
+    var anomalyCount = 0
+    var activePortCount = 0
+    var hasCriticalAnomaly = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 5) {
-            Image(systemName: "terminal")
-                .font(.system(size: 13, weight: .semibold))
+        HStack(alignment: .center, spacing: 4.5) {
+            Image(nsImage: MenuBarStatusGlyph.image)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 15.5, height: 15.5)
+                .foregroundStyle(.primary)
 
-            statusText
+            statusContent
+
             if repeatingPrompts {
-                Image(systemName: "repeat").accessibilityLabel("Repeating prompts")
+                Image(systemName: "repeat")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.accentBlue)
+                    .accessibilityLabel("Repeating prompts")
             }
         }
-        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-        .monospacedDigit()
         .fixedSize()
         .help(statusHelp)
-        .accessibilityLabel(presentation.accessibilityLabel(hasWarning: hasWarning) + (repeatingPrompts ? ", repeating prompts" : ""))
+        .accessibilityLabel(accessibilitySummary)
     }
 
-    private var statusText: Text {
+    @ViewBuilder
+    private var statusContent: some View {
         switch presentation.content(isRecovering: FeatureFlags.sessionRecovery && recovery.isRecovering) {
         case .recovering:
-            return appendingWarning(
-                to: Text("⟳")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
-            )
-        case let .metric(metricLabel, showsSwapIndicator):
-            var label = Text(metricLabel ?? "")
-            if showsSwapIndicator {
-                let indicator = Text("●")
-                    .font(.system(size: 6, weight: .regular))
-                    .foregroundColor(.primary)
-                label = Text("\(label) \(indicator)")
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.primary)
+        case let .metric(metricLabel, _):
+            if let metricLabel {
+                Text(verbatim: metricLabel)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(metricTint)
             }
-            return appendingWarning(to: label)
+            if showsPressureBar {
+                MenuBarLoadBar(level: pressureLevel, tint: pressureBarTint)
+            }
         }
     }
 
-    private func appendingWarning(to label: Text) -> Text {
-        guard hasWarning else { return label }
-        let indicator = Text("●")
-            .font(.system(size: 7, weight: .bold))
-            .foregroundColor(.red)
-        return Text("\(label) \(indicator)")
+    private var swapRatio: Double {
+        guard let swap = resources.swap, swap.totalBytes > 0 else { return 0 }
+        return min(max(Double(swap.usedBytes) / Double(swap.totalBytes), 0), 1)
+    }
+
+    private var isSwapElevated: Bool {
+        guard let swap = resources.swap, swap.isActive else { return false }
+        return swapRatio >= 0.60 || swap.usedBytes >= 2 * 1_073_741_824
+    }
+
+    private var isSwapCritical: Bool {
+        guard let swap = resources.swap, swap.isActive else { return false }
+        return swapRatio >= 0.85 || swap.usedBytes >= 3_584 * 1_048_576
+    }
+
+    private var showsPressureBar: Bool {
+        metric != .iconOnly || isSwapElevated || hasCriticalAnomaly || hasWarning
+    }
+
+    private var pressureLevel: Double {
+        switch metric {
+        case .cpu:
+            let cpu = (resources.cpuPercent ?? 0) / 100
+            return max(cpu, isSwapElevated ? swapRatio : 0)
+        case .ram:
+            return max(resources.memoryPercent / 100, isSwapElevated ? swapRatio : 0)
+        case .iconOnly:
+            return max(resources.memoryPercent / 100, swapRatio)
+        }
+    }
+
+    private var metricTint: Color {
+        if hasCriticalAnomaly || isSwapCritical || resources.memoryPercent >= 92 {
+            return WorkspaceStyle.negative
+        }
+        return .primary
+    }
+
+    private var pressureBarTint: Color {
+        if hasCriticalAnomaly || isSwapCritical || resources.memoryPercent >= 92 {
+            return WorkspaceStyle.negative
+        }
+        if isSwapElevated || resources.memoryPercent >= 80 || anomalyCount > 0 || hasWarning {
+            return WorkspaceStyle.caution
+        }
+        return Color.primary.opacity(0.75)
     }
 
     private var presentation: MenuBarStatusPresentation {
@@ -137,20 +205,37 @@ struct MenuBarIcon: View {
         )
     }
 
-    private var swapHelp: String {
-        guard let swap = resources.swap else { return "Swap unavailable" }
-        let used = ByteCountFormatter.string(
-            fromByteCount: Int64(clamping: swap.usedBytes),
-            countStyle: .memory
-        )
-        return "Swap in use: \(used)"
+    private var accessibilitySummary: String {
+        var parts = [presentation.accessibilityLabel(hasWarning: hasWarning)]
+        if anomalyCount > 0 {
+            parts.append("\(anomalyCount) \(anomalyCount == 1 ? "signal" : "signals")")
+        }
+        if repeatingPrompts {
+            parts.append("repeating prompts")
+        }
+        return parts.joined(separator: ", ")
     }
 
     private var statusHelp: String {
-        if FeatureFlags.sessionRecovery {
-            return presentation.showsSwapIndicator ? "\(swapHelp) · \(recovery.statusText)" : recovery.statusText
+        var lines: [String] = []
+        let cpu = resources.cpuPercent.map { String(format: "CPU %.0f%%", $0) } ?? "CPU --"
+        let ramUsed = ByteCountFormatter.string(fromByteCount: Int64(clamping: resources.memoryUsedBytes), countStyle: .memory)
+        let ramTotal = ByteCountFormatter.string(fromByteCount: Int64(clamping: resources.memoryTotalBytes), countStyle: .memory)
+        lines.append("\(cpu)  ·  RAM \(ramUsed) / \(ramTotal)")
+        if let swap = resources.swap, swap.isActive {
+            let swapUsed = ByteCountFormatter.string(fromByteCount: Int64(clamping: swap.usedBytes), countStyle: .memory)
+            let swapTotal = ByteCountFormatter.string(fromByteCount: Int64(clamping: swap.totalBytes), countStyle: .memory)
+            lines.append("Swap \(swapUsed) / \(swapTotal)")
         }
-        return presentation.showsSwapIndicator ? swapHelp : presentation.accessibilityLabel(hasWarning: hasWarning)
+        if activePortCount > 0 {
+            lines.append("\(activePortCount) active listening \(activePortCount == 1 ? "port" : "ports")")
+        }
+        if anomalyCount > 0 {
+            lines.append("\(anomalyCount) attention \(anomalyCount == 1 ? "signal" : "signals")")
+        }
+        if FeatureFlags.sessionRecovery && recovery.isRecovering {
+            lines.append(recovery.statusText)
+        }
+        return lines.joined(separator: "\n")
     }
-
 }

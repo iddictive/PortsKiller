@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0
+
+- Added a unified live process graph (`PPID`, process group, working directory, `.app` bundle, Git workspace, and listening ports) with non-double-counted rolled-up RAM and CPU.
+- Replaced flat process lists in **Activity** and the quick menu bar popover with expandable parent-to-child trees, real macOS app icons, inline clickable port and workspace chips, and a **Tree / Flat** toggle.
+- Added smart anomaly signals (high swap pressure, runaway or growing RAM, orphan port listeners, duplicate dev servers) and a verified cascade-stop preview that isolates protected children before sending `SIGTERM`.
+- Added cross-tab navigation across **Activity**, **Agents**, **Dev**, **Ports**, and **Operations → Workspace**.
+- Replaced the ambiguous white swap dot and red warning dot in the menu bar with a custom monochrome template glyph, crisp tabular readout, compact semantic pressure bar, and detailed tooltip.
+- Improved classification of local helper daemons (such as `codex-hooks-rs` and bundled language servers) so they stop appearing as unknown listeners.
+- Added `--scan-graph` and CLT-safe `--run-self-tests` CLI diagnostics.
+
 ## 0.6.0
 
 - Moved the native window controls into the sidebar and removed the separate title strip.

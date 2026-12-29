@@ -7,7 +7,12 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 
 private enum AgentSortKey: Equatable { case name, ram, pid }
 private enum ProcessSortKey: Equatable { case name, port, cpu, ram }
-private enum ActivitySortKey: Equatable { case name, cpu, ram }
+private enum ActivitySortKey: Equatable { case name, port, cpu, ram }
+private enum ActivityDisplayStyle: String, CaseIterable, Identifiable {
+    case tree = "Tree"
+    case flat = "Flat"
+    var id: Self { self }
+}
 
 struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
@@ -24,6 +29,7 @@ struct MenuContentView: View {
     @ViewState private var processSortAscending = false
     @ViewState private var activitySortKey: ActivitySortKey = .ram
     @ViewState private var activitySortAscending = false
+    @ViewState private var activityDisplayStyle: ActivityDisplayStyle = .tree
     @ViewState private var showAgentPIDColumn = false
     @FocusState private var searchFocused: Bool
     var addProjectAction: ((DevProcess?) -> Void)?
@@ -119,6 +125,13 @@ struct MenuContentView: View {
                 Text("Requests a stop for \(item.title) (PID \(pid)) and its verified child processes. Unsaved output may be lost.")
             }
         }
+        .sheet(item: $model.activeCascadePlan) { plan in
+            CascadeStopSheet(
+                plan: plan,
+                onConfirm: { model.executeCascadeStop(plan) },
+                onCancel: { model.activeCascadePlan = nil }
+            )
+        }
         .screenBoundedPanel(.processes)
         .onAppear { applyRequestedDestination(model.requestedDestination) }
         .onChange(of: model.requestedDestination) { destination in
@@ -184,6 +197,18 @@ struct MenuContentView: View {
                     activeColor: WorkspaceStyle.selected
                 )
             } else if !showingSettings {
+                if !showingOperations && model.processViewMode == .activity {
+                    WorkspaceSegmentedControl(
+                        options: ActivityDisplayStyle.allCases,
+                        selection: $activityDisplayStyle,
+                        title: \.rawValue,
+                        horizontalPadding: 9,
+                        height: 24,
+                        trackColor: WorkspaceStyle.surfaceRail,
+                        activeColor: WorkspaceStyle.selected
+                    )
+                    .fixedSize()
+                }
                 filterField
                 refreshButton
             }
@@ -206,8 +231,10 @@ struct MenuContentView: View {
             let count = model.processes.count
             return count > 0 ? "\(count) listening" : nil
         case .activity:
-            let count = model.activityProcesses.count
-            return count > 0 ? "\(count) active" : nil
+            let count = model.graphSnapshot.totalTrackedProcesses > 0
+                ? model.graphSnapshot.totalTrackedProcesses
+                : model.activityProcesses.count
+            return count > 0 ? "\(count) tracked" : nil
         }
     }
 
@@ -236,6 +263,7 @@ struct MenuContentView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(model.isWorkspaceScanPaused ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
                     .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(WorkspaceButton(selected: model.isWorkspaceScanPaused, restingFill: true, cornerRadius: 7))
             .accessibilityLabel(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan")
@@ -348,6 +376,7 @@ struct MenuContentView: View {
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
                 .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
         }
         .buttonStyle(WorkspaceButton(restingFill: true))
         .keyboardShortcut("r", modifiers: .command)
@@ -471,12 +500,21 @@ struct MenuContentView: View {
             case .agents:
                 agentList
             case .activity:
-                let all = model.activityProcesses
-                let items = filter(all, text: { [$0.name, $0.kind.title, $0.detail] },
-                                   numbers: { $0.targetPIDs.map(Int.init) })
-                if all.isEmpty { EmptyStateView() }
-                else if items.isEmpty { noMatches }
-                else { activityTable(items) }
+                if !model.graphSnapshot.anomalies.isEmpty && filterTokens.isEmpty {
+                    SmartSignalsStrip(anomalies: model.graphSnapshot.anomalies) { anomaly in
+                        model.handleAnomaly(anomaly)
+                    }
+                }
+                if activityDisplayStyle == .tree && !model.graphSnapshot.roots.isEmpty {
+                    processGraphTree
+                } else {
+                    let all = model.activityProcesses
+                    let items = filter(all, text: { [$0.name, $0.kind.title, $0.detail] },
+                                       numbers: { $0.targetPIDs.map(Int.init) })
+                    if all.isEmpty { EmptyStateView() }
+                    else if items.isEmpty { noMatches }
+                    else { activityTable(items) }
+                }
             case .dev, .all:
                 let all = model.processes
                 let items = filter(all, text: { row in
@@ -577,12 +615,130 @@ struct MenuContentView: View {
         }
     }
 
+    private var activityTreeOrder: ProcessTreeSortOrder {
+        switch activitySortKey {
+        case .name: .name
+        case .port: .ports
+        case .cpu: .cpu
+        case .ram: .ram
+        }
+    }
+
+    private struct FlattenedTreeItem: Identifiable {
+        var id: Int32 { node.pid }
+        let node: ProcessNode
+        let depth: Int
+    }
+
+    private func flattenedGraphRows() -> [FlattenedTreeItem] {
+        let tokens = filterTokens
+        let order = activityTreeOrder
+        let roots = model.graphSnapshot.sortedRoots(by: order, ascending: activitySortAscending)
+
+        func matches(_ node: ProcessNode) -> Bool {
+            guard !tokens.isEmpty else { return true }
+            return tokens.allSatisfy { token in
+                let text = String(token)
+                if let num = Int(text) {
+                    return node.pid == num || node.listeningPorts.contains(where: { $0.port == num })
+                }
+                return [node.name, node.role.title, node.workspaceName ?? "", node.framework ?? ""].contains {
+                    $0.localizedStandardContains(text)
+                }
+            }
+        }
+
+        func subtreeMatches(_ node: ProcessNode) -> Bool {
+            matches(node) || node.children.contains(where: subtreeMatches)
+        }
+
+        var rows: [FlattenedTreeItem] = []
+        func walk(_ node: ProcessNode, depth: Int) {
+            if !tokens.isEmpty && !subtreeMatches(node) { return }
+            rows.append(FlattenedTreeItem(node: node, depth: depth))
+            let autoExpand = !tokens.isEmpty && node.children.contains(where: subtreeMatches)
+            if autoExpand || model.expandedPIDs.contains(node.pid) {
+                for child in node.sortedChildren(by: order, ascending: activitySortAscending) {
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+        for root in roots { walk(root, depth: 0) }
+        return rows
+    }
+
+    @ViewBuilder private var processGraphTree: some View {
+        let rows = flattenedGraphRows()
+        if rows.isEmpty {
+            noMatches
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: ProcessTreeRowView.columnSpacing) {
+                    WorkspaceSortHeaderButton(
+                        title: "Process tree",
+                        active: activitySortKey == .name,
+                        ascending: activitySortAscending,
+                        alignment: .leading
+                    ) { toggleActivitySort(.name) }
+                    Spacer(minLength: 0)
+                    WorkspaceSortHeaderButton(
+                        title: "Ports",
+                        active: activitySortKey == .port,
+                        ascending: activitySortAscending
+                    ) { toggleActivitySort(.port) }
+                    .frame(width: ProcessTreeRowView.portsWidth, alignment: .trailing)
+                    WorkspaceSortHeaderButton(
+                        title: "CPU",
+                        active: activitySortKey == .cpu,
+                        ascending: activitySortAscending
+                    ) { toggleActivitySort(.cpu) }
+                    .frame(width: ProcessTreeRowView.cpuWidth, alignment: .trailing)
+                    WorkspaceSortHeaderButton(
+                        title: "RAM",
+                        active: activitySortKey == .ram,
+                        ascending: activitySortAscending
+                    ) { toggleActivitySort(.ram) }
+                    .frame(width: ProcessTreeRowView.ramWidth, alignment: .trailing)
+                    Text("Action")
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .frame(width: ProcessTreeRowView.actionWidth, alignment: .center)
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+
+                WorkspaceSeparator()
+
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+                        let isExpanded = model.expandedPIDs.contains(item.node.pid)
+                            || (!filterTokens.isEmpty && item.node.hasChildren)
+                        ProcessTreeRowView(
+                            node: item.node,
+                            depth: item.depth,
+                            isExpanded: isExpanded,
+                            isHighlighted: model.highlightedPID == item.node.pid,
+                            pendingAction: model.pendingLocalActions[item.node.pid],
+                            onToggleExpand: { model.toggleExpanded(pid: item.node.pid) },
+                            onPortClick: { port in model.navigateToPort(port) },
+                            onWorkspaceClick: { path in model.navigateToWorkspace(path: path) },
+                            onRequestStop: { node in model.requestCascadeStop(pid: node.pid) }
+                        )
+                        if index + 1 < rows.count {
+                            WorkspaceSeparator().padding(.leading, item.depth == 0 ? 52 : 68)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func toggleActivitySort(_ key: ActivitySortKey) {
         if activitySortKey == key {
             activitySortAscending.toggle()
         } else {
             activitySortKey = key
-            activitySortAscending = (key == .name)
+            activitySortAscending = (key == .name || key == .port)
         }
     }
 
@@ -593,6 +749,8 @@ struct MenuContentView: View {
             case .name:
                 let cmp = lhs.name.localizedStandardCompare(rhs.name)
                 if cmp != .orderedSame { return asc ? cmp == .orderedAscending : cmp == .orderedDescending }
+                return lhs.resources.memoryBytes > rhs.resources.memoryBytes
+            case .port:
                 return lhs.resources.memoryBytes > rhs.resources.memoryBytes
             case .cpu:
                 if lhs.resources.cpuPercent != rhs.resources.cpuPercent {
@@ -927,6 +1085,7 @@ private struct AgentObservationRow: View {
     static let columnSpacing: CGFloat = 12
     static let ramWidth: CGFloat = 72
     static let pidWidth: CGFloat = 54
+    @EnvironmentObject private var model: AppModel
     let item: AgentActivity
     let interrupting: Bool
     let showPIDColumn: Bool
@@ -1021,7 +1180,11 @@ private struct AgentObservationRow: View {
         )
         .onHover { hovered = $0 }
         .contextMenu {
+            if let pid = item.pid {
+                Button("Show in Process Tree") { model.navigateToProcess(pid: pid) }
+            }
             if let path = item.projectFolder {
+                Button("Open Workspace in Operations") { model.navigateToWorkspace(path: path) }
                 Button("Reveal Project in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
                 }
@@ -1088,7 +1251,24 @@ private struct AgentObservationRow: View {
                             .monospacedDigit()
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    WorkspaceInlineMeta(parts: secondaryParts, spacing: 8, font: .system(size: 12))
+                    if let folder = item.projectFolder, let proj = item.project {
+                        WorkspaceJumpChip(name: proj, rootPath: folder) {
+                            model.navigateToWorkspace(path: folder)
+                        }
+                    }
+                    ForEach(item.listeningPorts.prefix(2), id: \.self) { port in
+                        PortJumpChip(port: port) {
+                            model.navigateToPort(port)
+                        }
+                    }
+                    let extraParts = secondaryParts.filter { part in
+                        if part.hasPrefix(":") && part.dropFirst().allSatisfy(\.isNumber) { return false }
+                        if item.projectFolder != nil && part == item.project { return false }
+                        return true
+                    }
+                    if !extraParts.isEmpty {
+                        WorkspaceInlineMeta(parts: extraParts, spacing: 8, font: .system(size: 12))
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1655,12 +1835,18 @@ private struct ProcessRow: View {
         .padding(.vertical, 8)
         .frame(minHeight: 54)
         .background(
-            hovered ? WorkspaceStyle.rowHovered : Color.clear,
+            (model.highlightedPort == process.port || model.highlightedPID == process.pid)
+                ? WorkspaceStyle.accentBlue.opacity(0.14)
+                : (hovered ? WorkspaceStyle.rowHovered : Color.clear),
             in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
         )
         .onHover { hovered = $0 }
         .contextMenu {
             Button("Open in Browser") { model.open(process) }
+            Button("Show in Process Tree") { model.navigateToProcess(pid: process.pid) }
+            if let wsRoot = model.graphSnapshot.nodesByPID[process.pid]?.workspaceRoot {
+                Button("Open Workspace in Operations") { model.navigateToWorkspace(path: wsRoot) }
+            }
             Button("Copy URL") {
                 model.copyURL(process)
                 copiedURL = true
@@ -1688,15 +1874,39 @@ private struct ProcessRow: View {
     }
 
     private var addressLine: some View {
-        HStack(spacing: 10) {
+        let graphNode = model.graphSnapshot.nodesByPID[process.pid]
+        let parentNode = graphNode.flatMap { model.graphSnapshot.nodesByPID[$0.parentPID] }
+        return HStack(spacing: 8) {
             Button(displayAddress) { model.open(process) }
                 .buttonStyle(.plain)
                 .foregroundStyle(WorkspaceStyle.mutedInk)
                 .help("Open \(process.urlString) in browser")
                 .accessibilityLabel("Open \(process.urlString)")
-            Text(verbatim: "PID \(process.pid)")
-                .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
-                .foregroundStyle(WorkspaceStyle.subtleInk)
+            Button {
+                model.navigateToProcess(pid: process.pid)
+            } label: {
+                Text(verbatim: "PID \(process.pid)")
+                    .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+            }
+            .buttonStyle(.plain)
+            .help("Show PID \(process.pid) in process tree")
+            if let wsRoot = graphNode?.workspaceRoot, let wsName = graphNode?.workspaceName {
+                WorkspaceJumpChip(name: wsName, rootPath: wsRoot) {
+                    model.navigateToWorkspace(path: wsRoot)
+                }
+            } else if let parent = parentNode {
+                let compactParent = parent.name.replacingOccurrences(of: " Language Server", with: " LSP")
+                Text(verbatim: "under \(compactParent)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                    .lineLimit(1)
+            }
+            if graphNode?.isOrphanListener == true {
+                Text("Orphan")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.caution)
+            }
         }
         .font(.system(size: 12).monospacedDigit())
         .lineLimit(1)
@@ -1802,6 +2012,10 @@ private struct ProcessRow: View {
 
     private func requestAction(restart: Bool) {
         guard process.canStop, pending == nil else { return }
+        if !restart, let plan = model.graphSnapshot.cascadePlan(for: process.pid), plan.includedProcesses.count > 1 || !plan.skippedProtected.isEmpty {
+            model.activeCascadePlan = plan
+            return
+        }
         confirmingRestart = restart
         confirmingAction = true
     }

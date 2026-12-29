@@ -10,7 +10,9 @@ final class ProcessScanner {
 
     private let desktopAppTokens = [
         "dropbox", "figma", "firefox", "google chrome", "google drive",
-        "linear helper", "spoofdpi", "syncthing"
+        "linear helper", "spoofdpi", "syncthing", "antigravity.app",
+        "cursor.app", "claude.app", "chatgpt.app", "codex.app",
+        "visual studio code.app", "slack.app", "telegram.app", "discord.app"
     ]
 
     private let devTokens = [
@@ -32,7 +34,8 @@ final class ProcessScanner {
 
     private let localServiceTokens = [
         "postgres", "redis", "mysql", "mongod", "nginx", "caddy", "ollama",
-        "python", "uvicorn", "gunicorn", "ruby", "rails", "php", "java"
+        "python", "uvicorn", "gunicorn", "ruby", "rails", "php", "java",
+        "codex-hooks-rs", "language_server"
     ]
 
     private let simulatorTokens = [
@@ -85,6 +88,7 @@ final class ProcessScanner {
             let matchedProject = compatibleProjects.first { $0.port == listener.port } ?? compatibleProjects.first
 
             let projectName = matchedProject?.name
+                ?? (initialCombined.lowercased().contains("codex-hooks-rs") ? "Codex Hooks" : nil)
                 ?? mcpDisplayName(from: "\(initialCombined) \(combined)")
                 ?? packageName(in: cwd)
                 ?? displayName(cwd: cwd, executable: snapshot.executable, listenerExecutable: listener.executable)
@@ -534,15 +538,20 @@ final class ProcessScanner {
         return false
     }
 
+    func classifyForTest(combined: String, cwd: String?) -> ProcessKind {
+        classify(combined: combined, cwd: cwd)
+    }
+
     private func classify(combined: String, cwd: String?) -> ProcessKind {
         let value = " \(combined.lowercased()) "
         if isLikelyDevProcess(combined: combined, cwd: cwd) { return .dev }
-        if desktopAppTokens.contains(where: { value.contains($0) }) { return .desktopApp }
-        if isLikelyMCPProcess(combined: combined) || jsToolTokens.contains(where: { value.contains($0) }) || hasPackageJSON(cwd: cwd) { return .jsTool }
-        if localServiceTokens.contains(where: { value.contains($0) }) { return .localService }
-        if systemTokens.contains(where: { value.contains($0) }) || value.contains("/system/") || value.contains("/usr/libexec/") {
+        if systemTokens.contains(where: { value.contains($0) }) || value.contains("/system/library/") || value.contains("/usr/libexec/") {
             return .system
         }
+        if value.contains("codex-hooks-rs") { return .localService }
+        if isLikelyMCPProcess(combined: combined) || jsToolTokens.contains(where: { value.contains($0) }) || hasPackageJSON(cwd: cwd) { return .jsTool }
+        if localServiceTokens.contains(where: { value.contains($0) }) { return .localService }
+        if desktopAppTokens.contains(where: { value.contains($0) }) || value.contains(".app/contents/") { return .desktopApp }
         return .unknown
     }
 

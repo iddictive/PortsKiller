@@ -42,6 +42,12 @@ final class AppModel: ObservableObject {
     @Published private var activityActionMessage: String?
     @Published private(set) var quickActivityProcesses: [ActivityProcess] = []
     @Published private(set) var activityScanCompletedAt: Date?
+    @Published private(set) var graphSnapshot: ProcessGraphSnapshot = .empty
+    @Published var expandedPIDs: Set<Int32> = []
+    @Published var highlightedPID: Int32?
+    @Published var highlightedPort: Int?
+    @Published var requestedWorkspaceURL: URL?
+    @Published var activeCascadePlan: CascadeStopPlan?
     @Published var systemResources: SystemResourceUsage = .unavailable
     @Published var projects: [ManualProject] = []
     @Published var selectedLogProjectID: UUID?
@@ -67,6 +73,72 @@ final class AppModel: ObservableObject {
         case .ports: processViewMode = .all
         case .activity: processViewMode = .activity
         case .operations, .settings: break
+        }
+    }
+
+    func navigateToProcess(pid: Int32) {
+        let ancestors = graphSnapshot.ancestorChain(of: pid)
+        expandedPIDs.formUnion(ancestors)
+        highlightedPID = pid
+        highlightedPort = nil
+        navigate(to: .activity)
+    }
+
+    func navigateToPort(_ port: Int) {
+        highlightedPort = port
+        if let ownerPID = graphSnapshot.portOwners[port] {
+            highlightedPID = ownerPID
+        }
+        navigate(to: .ports)
+    }
+
+    func navigateToWorkspace(path: String) {
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        requestedWorkspaceURL = url
+        navigate(to: .operations)
+    }
+
+    func requestCascadeStop(pid: Int32) {
+        activeCascadePlan = graphSnapshot.cascadePlan(for: pid)
+    }
+
+    func executeCascadeStop(_ plan: CascadeStopPlan) {
+        let pid = plan.rootPID
+        guard pendingLocalActions[pid] == nil else { return }
+        activeCascadePlan = nil
+        pendingLocalActions[pid] = "Stopping…"
+        let controller = processController
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                await controller.interruptLocalCommand(
+                    rootPID: pid,
+                    expectedIdentity: plan.expectedIdentity,
+                    displayedPIDs: plan.displayedPIDs,
+                    permits: ProcessScanner.permitsActivityAction
+                )
+            }.value
+            guard let self else { return }
+            self.pendingLocalActions[pid] = nil
+            self.activityActionMessage = Self.interruptMessage(result, pid: pid)
+            self.refreshInstalledActivity()
+        }
+    }
+
+    func toggleExpanded(pid: Int32) {
+        if expandedPIDs.contains(pid) {
+            expandedPIDs.remove(pid)
+        } else {
+            expandedPIDs.insert(pid)
+        }
+    }
+
+    func handleAnomaly(_ anomaly: ProcessAnomaly) {
+        if let pid = anomaly.targetPID {
+            navigateToProcess(pid: pid)
+        } else if let port = anomaly.targetPort {
+            navigateToPort(port)
+        } else if let ws = anomaly.workspaceRoot {
+            navigateToWorkspace(path: ws)
         }
     }
 
@@ -110,6 +182,7 @@ final class AppModel: ObservableObject {
     private let loginItemManager = LoginItemManager()
     private let systemResourceMonitor = SystemResourceMonitor()
     private let menuBarMetricPreferences = MenuBarMetricPreferences()
+    private var previousGraphMemory: [ProcessGraphBuilder.MemoryHistoryKey: UInt64] = [:]
     private var refreshTimer: Timer?
     private var resourceTimer: Timer?
     private var refreshTask: Task<Void, Never>?
@@ -196,10 +269,12 @@ final class AppModel: ObservableObject {
         let mode = processViewMode
         let capturedProjects = projects
         let readOperations = operationsRefreshPending
+        let capturedMemory = previousGraphMemory
+        let capturedSwap = systemResources.swap
         operationsRefreshPending = false
 
         refreshTask = Task { [weak self] in
-            let results = await Task.detached(priority: .utility) {
+            let payload = await Task.detached(priority: .utility) {
                 let scanner = ProcessScanner()
                 var modes = [mode]
                 if readOperations {
@@ -207,31 +282,33 @@ final class AppModel: ObservableObject {
                         modes.append(additional)
                     }
                 }
-                let listenerRows: [DevProcess]? = modes.contains(.agents) || modes.contains(.all) || modes.contains(.dev)
-                    ? scanner.scan(manualProjects: capturedProjects, mode: .all)
-                    : nil
+                let listenerRows = scanner.scan(manualProjects: capturedProjects, mode: .all)
                 var portsByPID: [Int32: [Int]] = [:]
-                if let listenerRows {
-                    for row in listenerRows {
-                        portsByPID[row.pid, default: []].append(row.port)
-                    }
-                    for (pid, ports) in portsByPID {
-                        portsByPID[pid] = Array(Set(ports)).sorted()
-                    }
+                for row in listenerRows {
+                    portsByPID[row.pid, default: []].append(row.port)
                 }
-                return modes.map { viewMode -> (ProcessViewMode, ScanResult) in
+                for (pid, ports) in portsByPID {
+                    portsByPID[pid] = Array(Set(ports)).sorted()
+                }
+                let graphResult = ProcessGraphScanner().scan(
+                    listeners: listenerRows,
+                    swapUsage: capturedSwap,
+                    previousMemory: capturedMemory
+                )
+                let results = modes.map { viewMode -> (ProcessViewMode, ScanResult) in
                     let result: ScanResult = switch viewMode {
                     case .agents:
                         .agents(AgentActivity.attachingPorts(portsByPID, to: AgentActivityScanner().scan()))
                     case .activity:
                         .activity(scanner.scanActivity())
                     case .dev:
-                        .listeners((listenerRows ?? []).filter { $0.kind == .dev || $0.projectID != nil })
+                        .listeners(listenerRows.filter { $0.kind == .dev || $0.projectID != nil })
                     case .all:
-                        .listeners(listenerRows ?? scanner.scan(manualProjects: capturedProjects, mode: .all))
+                        .listeners(listenerRows)
                     }
                     return (viewMode, result)
                 }
+                return (results, graphResult.snapshot, graphResult.nextMemory)
             }.value
 
             guard let self else { return }
@@ -239,9 +316,11 @@ final class AppModel: ObservableObject {
             if readOperations { self.isOperationsRuntimeRefreshing = false }
             if generation == self.refreshGeneration, capturedProjects == self.projects {
                 let completedAt = Date()
-                for (viewMode, result) in results where readOperations || viewMode == self.processViewMode {
+                for (viewMode, result) in payload.0 where readOperations || viewMode == self.processViewMode {
                     self.scans[viewMode] = ScanSnapshot(result: result, completedAt: completedAt)
                 }
+                self.graphSnapshot = payload.1
+                self.previousGraphMemory = payload.2
             }
 
             if self.refreshPending {
@@ -260,12 +339,21 @@ final class AppModel: ObservableObject {
             quickActivityRefreshPending = true
             return
         }
+        let capturedMemory = previousGraphMemory
+        let capturedSwap = systemResources.swap
+        let capturedProjects = projects
         quickActivityTask = Task { [weak self] in
-            let rows = await Task.detached(priority: .utility) {
-                ProcessScanner().scanActivity(includingIdle: true)
+            let payload = await Task.detached(priority: .utility) {
+                let scanner = ProcessScanner()
+                let rows = scanner.scanActivity(includingIdle: true)
+                let listeners = scanner.scan(manualProjects: capturedProjects, mode: .all)
+                let graph = ProcessGraphScanner().scan(listeners: listeners, swapUsage: capturedSwap, previousMemory: capturedMemory)
+                return (rows, graph.snapshot, graph.nextMemory)
             }.value
             guard let self else { return }
-            self.quickActivityProcesses = rows
+            self.quickActivityProcesses = payload.0
+            self.graphSnapshot = payload.1
+            self.previousGraphMemory = payload.2
             self.activityScanCompletedAt = Date()
             self.quickActivityTask = nil
             if self.quickActivityRefreshPending {
@@ -541,6 +629,7 @@ final class AppModel: ObservableObject {
         agents: [AgentActivity] = [],
         activity: [ActivityProcess] = [],
         quickActivity: [ActivityProcess] = [],
+        graphSnapshot: ProcessGraphSnapshot? = nil,
         systemResources: SystemResourceUsage = .unavailable,
         projects: [ManualProject] = [],
         completedAt: Date = Date(),
@@ -569,6 +658,9 @@ final class AppModel: ObservableObject {
         scans[.activity] = ScanSnapshot(result: .activity(activity), completedAt: completedAt)
         quickActivityProcesses = quickActivity
         activityScanCompletedAt = completedAt
+        if let graphSnapshot {
+            self.graphSnapshot = graphSnapshot
+        }
     }
     #endif
 }

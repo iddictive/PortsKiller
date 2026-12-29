@@ -73,19 +73,41 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     private func updateStatus() {
         guard let button = statusItem?.button else { return }
-        let root = MenuBarIcon(resources: model.systemResources, metric: model.menuBarMetric,
-                               hasWarning: model.unknownProcessCount > 0, recovery: model.sessionRecoverySnapshot,
-                               repeatingPrompts: promptRepeater.active)
+        let root = MenuBarIcon(
+            resources: model.systemResources,
+            metric: model.menuBarMetric,
+            hasWarning: model.unknownProcessCount > 0,
+            recovery: model.sessionRecoverySnapshot,
+            repeatingPrompts: promptRepeater.active,
+            anomalyCount: model.graphSnapshot.anomalyCount,
+            activePortCount: model.graphSnapshot.allPortsCount,
+            hasCriticalAnomaly: model.graphSnapshot.hasCriticalAnomaly
+        )
         let label = statusView ?? StatusLabel(rootView: root)
         label.rootView = root
         if statusView == nil { button.addSubview(label); statusView = label }
         let contentWidth = ceil(label.fittingSize.width)
-        let width = max(NSStatusBar.system.thickness, contentWidth + 8)
+        let width = max(NSStatusBar.system.thickness, contentWidth + 10)
         statusItem?.length = width
         label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
+        var summary = ["PortsKiller"]
+        if let cpu = model.systemResources.cpuPercent {
+            summary.append(String(format: "CPU %.0f%%", cpu))
+        }
+        summary.append(String(format: "RAM %.0f%%", model.systemResources.memoryPercent))
+        if let swap = model.systemResources.swap, swap.isActive {
+            let used = ByteCountFormatter.string(fromByteCount: Int64(clamping: swap.usedBytes), countStyle: .memory)
+            summary.append("Swap \(used)")
+        }
+        if model.graphSnapshot.allPortsCount > 0 {
+            summary.append("\(model.graphSnapshot.allPortsCount) ports")
+        }
+        if model.graphSnapshot.anomalyCount > 0 {
+            summary.append("\(model.graphSnapshot.anomalyCount) signals")
+        }
         button.toolTip = promptRepeater.active
             ? "PortsKiller — \(promptRepeater.status) — Escape to stop"
-            : "PortsKiller — Click for quick panel, right-click for menu"
+            : summary.joined(separator: "  ·  ")
     }
 
     @objc private func statusItemClicked() {

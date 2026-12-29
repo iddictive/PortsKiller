@@ -218,11 +218,22 @@ struct OperationsView: View {
         .accessibilityIdentifier("workspace.operations")
         .onAppear {
             model.loadSaved()
-            autoRestoreWorkspaceIfNeeded()
+            if let requested = appModel.requestedWorkspaceURL {
+                appModel.requestedWorkspaceURL = nil
+                model.inspectRepository(requested, loadGitHub: true)
+            } else {
+                autoRestoreWorkspaceIfNeeded()
+            }
             if section == .spending && !didAutoCheckCloud {
                 didAutoCheckCloud = true
                 model.autoCheckCloudIfNeeded()
             }
+        }
+        .onChange(of: appModel.requestedWorkspaceURL) { requested in
+            guard let requested else { return }
+            appModel.requestedWorkspaceURL = nil
+            section = .workspace
+            model.inspectRepository(requested, loadGitHub: true)
         }
         .onChange(of: section) { next in
             if next == .spending && !didAutoCheckCloud {
@@ -882,6 +893,7 @@ struct OperationsView: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                             .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
                     .disabled(model.busy)
@@ -954,6 +966,13 @@ struct OperationsView: View {
     private var discoveredRepositories: [(name: String, url: URL)] {
         var seen = Set<String>()
         var results: [(name: String, url: URL)] = []
+        for ws in appModel.graphSnapshot.workspaces {
+            let url = URL(fileURLWithPath: ws.rootPath, isDirectory: true).standardizedFileURL
+            if seen.insert(url.path).inserted {
+                let portSuffix = ws.ports.first.map { " (:\($0))" } ?? ""
+                results.append((ws.name + portSuffix, url))
+            }
+        }
         for project in appModel.projects {
             let url = URL(fileURLWithPath: project.cwd, isDirectory: true).standardizedFileURL
             if seen.insert(url.path).inserted {
@@ -1096,10 +1115,17 @@ struct OperationsView: View {
                                 tint: WorkspaceStyle.positive,
                                 cornerRadius: 7
                             )
-                            Text(verbatim: listener.name)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(WorkspaceStyle.ink)
-                                .lineLimit(1)
+                            Button {
+                                appModel.navigateToProcess(pid: listener.pid)
+                                openRuntimeSection(.activity)
+                            } label: {
+                                Text(verbatim: listener.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.ink)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Show PID \(listener.pid) in process tree")
                             if !listener.framework.isEmpty {
                                 Text(verbatim: listener.framework)
                                     .font(.system(size: 12))
@@ -1107,9 +1133,10 @@ struct OperationsView: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 8)
-                            Text(verbatim: ":\(listener.port)")
-                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
-                                .foregroundStyle(WorkspaceStyle.portAccent)
+                            PortJumpChip(port: listener.port) {
+                                appModel.navigateToPort(listener.port)
+                                openRuntimeSection(.all)
+                            }
                             Text(verbatim: "PID \(listener.pid)")
                                 .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(WorkspaceStyle.subtleInk)
@@ -1127,10 +1154,17 @@ struct OperationsView: View {
                                 tint: WorkspaceStyle.inkPrimary,
                                 cornerRadius: 7
                             )
-                            Text(verbatim: agent.name)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(WorkspaceStyle.ink)
-                                .lineLimit(1)
+                            Button {
+                                appModel.navigateToProcess(pid: agent.pid)
+                                openRuntimeSection(.activity)
+                            } label: {
+                                Text(verbatim: agent.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.ink)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Show PID \(agent.pid) in process tree")
                             if let provider = agent.provider {
                                 Text(provider.title)
                                     .font(.system(size: 11.5, weight: .medium))
