@@ -510,7 +510,8 @@ final class AppModel: ObservableObject {
         quickActivity: [ActivityProcess] = [],
         systemResources: SystemResourceUsage = .unavailable,
         projects: [ManualProject] = [],
-        completedAt: Date = Date()
+        completedAt: Date = Date(),
+        isScanPaused: Bool = true
     ) {
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -524,7 +525,7 @@ final class AppModel: ObservableObject {
         refreshPending = false
         operationsRefreshPending = false
         blockAutoScansForTesting = true
-        isWorkspaceScanPaused = true
+        isWorkspaceScanPaused = isScanPaused
         isOperationsRuntimeRefreshing = false
         self.projects = projects
         self.systemResources = systemResources

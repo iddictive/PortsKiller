@@ -30,6 +30,8 @@ struct QuickAppsView: View {
     @QuickAppsState private var confirmStop: ActivityProcess?
     @QuickAppsState private var pending: Set<Entry.ID> = []
     @QuickAppsState private var warnings: [Entry.ID: String] = [:]
+    @QuickAppsState private var hoveredProcessID: String?
+    @QuickAppsState private var hoveredAppID: Entry.ID?
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -61,11 +63,11 @@ struct QuickAppsView: View {
         "com.apple.notificationcenterui", "com.apple.spotlight", "com.apple.securityagent"
     ]
     private static let coreServicesPath = "/System/Library/CoreServices/"
-    private static let rowHeight: CGFloat = 42
+    private static let rowHeight: CGFloat = 48
     private static let confirmationHeight: CGFloat = 64
-    static let width: CGFloat = 328
-    static let maxBodyHeight: CGFloat = 296
-    static let maxChromeHeight: CGFloat = 182
+    static let width: CGFloat = 352
+    static let maxBodyHeight: CGFloat = 320
+    static let maxChromeHeight: CGFloat = 190
 
     init(model: AppModel, focusRequest: QuickAppsFocus, maximumBodyHeight: CGFloat,
          onSizeChange: @escaping (CGSize) -> Void, onOpenWorkspace: @escaping () -> Void,
@@ -104,9 +106,9 @@ struct QuickAppsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             categoryPicker
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 search
                 if mode == .processes { processTypePicker }
             }
@@ -117,30 +119,37 @@ struct QuickAppsView: View {
                 processesList
             }
 
-            WorkspaceSeparator()
             HStack(spacing: 6) {
                 Button(action: onOpenWorkspace) {
                     HStack {
                         Text("Open PortsKiller")
                         Spacer()
-                        Image(systemName: "arrow.up.right").font(.caption.weight(.medium))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
                     }
-                    .font(.callout.weight(.medium))
-                    .frame(minHeight: 28)
-                    .padding(.horizontal, 8)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .frame(minHeight: 32)
+                    .padding(.horizontal, 10)
                 }
-                .buttonStyle(WorkspaceButton())
+                .buttonStyle(WorkspaceButton(restingFill: true))
                 .accessibilityIdentifier("quick-apps.workspace")
+
                 Button(action: onOpenPrompts) {
-                    Image(systemName: "repeat").frame(width: 30, height: 28)
+                    Image(systemName: "repeat")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .frame(width: 34, height: 32)
                 }
-                .buttonStyle(WorkspaceButton())
+                .buttonStyle(WorkspaceButton(restingFill: true))
                 .help("Repeat Prompts")
                 .accessibilityLabel("Repeat Prompts")
                 .accessibilityIdentifier("quick-apps.repeat-prompts")
             }
+            .padding(.top, 2)
         }
-        .padding(10)
+        .padding(14)
         .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGSize.self) { proxy in
@@ -151,9 +160,12 @@ struct QuickAppsView: View {
         .foregroundStyle(WorkspaceStyle.ink)
         .background {
             if reduceTransparency || contrast == .increased {
-                WorkspaceStyle.canvas(solid: true)
+                WorkspaceStyle.surfacePopover
             } else {
-                Rectangle().fill(.thinMaterial)
+                ZStack {
+                    Rectangle().fill(.thinMaterial)
+                    WorkspaceStyle.surfacePopover.opacity(0.88)
+                }
             }
         }
         .onAppear {
@@ -187,20 +199,23 @@ struct QuickAppsView: View {
 
     private var categoryPicker: some View {
         HStack(spacing: 8) {
-            Picker("Category", selection: $mode) {
-                ForEach(Mode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            WorkspaceSegmentedControl(
+                options: Mode.allCases,
+                selection: $mode,
+                title: \.rawValue,
+                horizontalPadding: 10,
+                height: 26,
+                trackColor: WorkspaceStyle.surfaceRail,
+                activeColor: WorkspaceStyle.selected,
+                expand: true
+            )
             .accessibilityIdentifier("quick-apps.category")
-
-            Spacer(minLength: 0)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 28, height: 28)
             }
             .buttonStyle(WorkspaceButton())
             .accessibilityLabel("Close quick panel")
@@ -215,7 +230,9 @@ struct QuickAppsView: View {
             focus: $searchFocused,
             prompt: mode == .apps ? "Filter apps" : "Name, project, PID",
             label: mode == .apps ? "Filter running apps" : "Filter local processes by name, project, or PID",
-            identifier: "quick-apps.search", height: 32
+            identifier: "quick-apps.search",
+            height: 32,
+            fillColor: WorkspaceStyle.surfaceL2
         )
     }
 
@@ -228,19 +245,24 @@ struct QuickAppsView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Text(processKind?.title ?? "All types")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             }
-                .padding(.horizontal, 8)
-                .frame(width: 91, height: 32)
-                .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius))
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+            )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("Process type")
@@ -255,11 +277,16 @@ struct QuickAppsView: View {
             emptyLabel(appTerms.isEmpty ? "No apps available to quit" : "No matching apps")
         } else {
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: 2) {
                     ForEach(entries) { appRow($0) }
                 }
+                .padding(5)
             }
-            .frame(height: listHeight(entries))
+            .frame(height: listHeight(entries) + 10)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
             .id(appQuery)
         }
     }
@@ -271,7 +298,7 @@ struct QuickAppsView: View {
                 .font(.caption)
                 .foregroundStyle(WorkspaceStyle.mutedInk)
                 .lineLimit(2)
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 4)
                 .accessibilityIdentifier("quick-processes.action-status")
         }
         if model.activityScanCompletedAt == nil {
@@ -281,28 +308,44 @@ struct QuickAppsView: View {
             }
             .font(.callout)
             .foregroundStyle(WorkspaceStyle.mutedInk)
-            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-            .padding(.leading, 6)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .padding(.horizontal, 12)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
         } else if entries.isEmpty {
             emptyLabel(processTerms.isEmpty && processKind == nil ? "No local activity detected" : "No matching processes")
         } else {
+            let contentHeight = Self.rowHeight * CGFloat(entries.count)
+                + CGFloat(max(0, entries.count - 1) * 2)
+                + (entries.contains(where: isConfirming) ? Self.confirmationHeight : 0)
+                + 10
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: 2) {
                     ForEach(entries) { row in processRow(row) }
                 }
+                .padding(5)
             }
-            .frame(height: min(maximumBodyHeight, Self.rowHeight * CGFloat(entries.count) +
-                               (entries.contains(where: isConfirming) ? Self.confirmationHeight : 0)))
+            .frame(height: min(maximumBodyHeight, contentHeight))
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
             .id(processQuery)
         }
     }
 
     private func emptyLabel(_ title: String) -> some View {
         Text(title)
-            .font(.callout)
+            .font(.system(size: 12.5))
             .foregroundStyle(WorkspaceStyle.mutedInk)
-            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-            .padding(.leading, 6)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .padding(.horizontal, 12)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
     }
 
     private func listHeight(_ entries: [Entry]) -> CGFloat {
@@ -312,24 +355,27 @@ struct QuickAppsView: View {
 
     private func appRow(_ entry: Entry) -> some View {
         let waiting = pending.contains(entry.id)
+        let hovered = hoveredAppID == entry.id
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
+            HStack(spacing: 10) {
                 Group {
                     if let icon = entry.application.icon {
                         Image(nsImage: icon).resizable().scaledToFit()
                     } else {
-                        Image(systemName: "app")
-                            .font(.system(size: 19))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                        WorkspaceIconSlot(symbol: "app", size: 26, iconSize: 13, cornerRadius: 7)
                     }
                 }
-                .frame(width: 24, height: 24)
+                .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
+
                 Text(verbatim: entry.name)
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Spacer(minLength: 9)
+
+                Spacer(minLength: 8)
+
                 Button {
                     quit(entry)
                 } label: {
@@ -338,32 +384,35 @@ struct QuickAppsView: View {
                         Text(waiting ? "Quitting" : "Quit")
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .font(.callout.weight(.medium))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 27)
-                    .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(waiting ? WorkspaceStyle.disabledInk : WorkspaceStyle.inkPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
                 }
-                .buttonStyle(WorkspaceButton())
-                .foregroundStyle(waiting ? WorkspaceStyle.disabledInk : WorkspaceStyle.ink)
+                .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
                 .disabled(waiting)
                 .help("Ask \(entry.name) to quit normally")
                 .accessibilityLabel(waiting ? "Quitting \(entry.name)" : "Quit \(entry.name)")
                 .accessibilityIdentifier("quick-apps.quit.\(entry.id.pid)")
-                .frame(width: 94, alignment: .trailing)
             }
             .frame(height: Self.rowHeight)
 
             if let warning = warnings[entry.id] {
                 Text(verbatim: warning)
                     .font(.caption)
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .foregroundStyle(WorkspaceStyle.caution)
                     .lineLimit(1)
                     .frame(height: 18, alignment: .topLeading)
-                    .padding(.leading, 33)
+                    .padding(.leading, 36)
                     .accessibilityIdentifier("quick-apps.quit-status.\(entry.id.pid)")
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 8)
+        .background(
+            hovered ? WorkspaceStyle.rowHovered : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .onHover { hoveredAppID = $0 ? entry.id : (hoveredAppID == entry.id ? nil : hoveredAppID) }
     }
 
     private func isConfirming(_ process: ActivityProcess) -> Bool {
@@ -384,73 +433,88 @@ struct QuickAppsView: View {
         let pid = process.primaryPID
         let pending = pid.flatMap { model.pendingLocalActions[$0] }
         let selected = isConfirming(process)
+        let hovered = hoveredProcessID == process.id
+        let subtitleParts = WorkspaceStyle.cleanSegments(process.projectContext ?? process.detail)
+
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: processSymbol(process.kind))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .frame(width: 24, height: 24)
-                    .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                WorkspaceIconSlot(
+                    symbol: processSymbol(process.kind),
+                    size: 28,
+                    iconSize: 12,
+                    tint: process.canStop ? WorkspaceStyle.inkPrimary : WorkspaceStyle.mutedInk,
+                    cornerRadius: 7
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: compactProcessName(process.name))
-                        .font(.callout.weight(.medium))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .help(process.name)
                         .accessibilityLabel(process.name)
-                    Text(verbatim: process.projectContext ?? process.detail)
-                    .font(.caption)
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(1)
+
+                    WorkspaceInlineMeta(
+                        parts: subtitleParts,
+                        spacing: 8,
+                        font: .system(size: 11.5)
+                    )
                     .help(process.detail)
                     .accessibilityLabel(process.detail)
                 }
                 .accessibilityElement(children: .combine)
                 .layoutPriority(1)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
+
                 if process.resources.memoryBytes > 0 {
                     Text(verbatim: ByteCountFormatter.string(
                         fromByteCount: Int64(clamping: process.resources.memoryBytes), countStyle: .memory
                     ))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(
+                        process.resources.memoryMegabytes >= 1536 ? WorkspaceStyle.caution : WorkspaceStyle.inkPrimary
+                    )
                     .lineLimit(1)
-                    .frame(width: 54, alignment: .trailing)
+                    .frame(width: 58, alignment: .trailing)
                     .help("Resident memory")
                 }
+
                 if let pending {
                     ProgressView()
                         .controlSize(.mini)
-                        .frame(width: 57, height: 27)
+                        .frame(width: 28, height: 28)
                         .accessibilityLabel(pending)
                         .help(pending)
                 } else if process.canStop, pid != nil {
                     Button {
                         confirmStop = selected ? nil : process
                     } label: {
-                        Text("Stop…")
-                            .font(.callout.weight(.medium))
-                            .frame(width: 57, height: 27)
+                        Image(systemName: "stop.circle")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(selected ? WorkspaceStyle.negative : WorkspaceStyle.mutedInk)
+                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(WorkspaceButton(selected: selected, restingFill: true))
+                    .buttonStyle(WorkspaceButton(selected: selected, destructive: true, cornerRadius: 7))
                     .accessibilityLabel("Stop \(process.name)")
                     .accessibilityHint("Review the process before sending a stop request.")
                     .accessibilityIdentifier("quick-processes.stop.\(process.id)")
                     .help("Review and stop \(process.name)")
                 } else {
                     // Observation-only processes must never appear stoppable.
-                    Text("Read-only")
-                        .font(.caption2)
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .frame(width: 57, alignment: .trailing)
+                    Image(systemName: "lock")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.disabledInk)
+                        .frame(width: 28, height: 28)
+                        .help("Read-only system process")
+                        .accessibilityLabel("Read-only")
                 }
             }
             .frame(height: Self.rowHeight)
 
             if selected, let target = confirmStop {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text("Stop this process and its verified children? Unsaved work may be lost.")
                         .font(.caption)
                         .foregroundStyle(WorkspaceStyle.mutedInk)
@@ -469,16 +533,17 @@ struct QuickAppsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                .padding(.leading, 33)
+                .padding(.leading, 38)
+                .padding(.bottom, 6)
                 .frame(height: Self.confirmationHeight, alignment: .topLeading)
             }
         }
-        .padding(.horizontal, 6)
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius).fill(WorkspaceStyle.group)
-            }
-        }
+        .padding(.horizontal, 8)
+        .background(
+            selected ? WorkspaceStyle.selected : (hovered ? WorkspaceStyle.rowHovered : Color.clear),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .onHover { hoveredProcessID = $0 ? process.id : (hoveredProcessID == process.id ? nil : hoveredProcessID) }
         .accessibilityIdentifier("quick-processes.row.\(process.id)")
     }
 

@@ -7,10 +7,10 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 
 struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
-    @ViewState private var showingSettings = false
+    @ViewState private var showingSettings: Bool
     @ViewState private var showingOperations: Bool
+    @ViewState private var operationsSection: OperationsView.Section
     @StateObject private var operationsModel: OperationsModel
-    private let initialOperationsSection: OperationsView.Section
     @ViewState private var searchByMode: [ProcessViewMode: String] = [:]
     @ViewState private var interruptTarget: AgentActivity?
     @ViewState private var confirmingInterrupt = false
@@ -22,12 +22,14 @@ struct MenuContentView: View {
     init(
         addProjectAction: ((DevProcess?) -> Void)? = nil,
         initialShowingOperations: Bool = false,
+        initialShowingSettings: Bool = false,
         initialOperationsSection: OperationsView.Section = .workspace,
         operationsModel: OperationsModel? = nil
     ) {
         self.addProjectAction = addProjectAction
-        self.initialOperationsSection = initialOperationsSection
         _showingOperations = ViewState(initialValue: initialShowingOperations)
+        _showingSettings = ViewState(initialValue: initialShowingSettings)
+        _operationsSection = ViewState(initialValue: initialOperationsSection)
         _operationsModel = StateObject(wrappedValue: operationsModel ?? OperationsModel())
     }
 
@@ -35,48 +37,49 @@ struct MenuContentView: View {
         HStack(spacing: 0) {
             navigation
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
-                    Text(showingSettings ? "Settings" : showingOperations ? "Operations" : workspaceTitle)
-                        .font(.system(size: 22, weight: .semibold))
-                        .tracking(-0.35)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: 0)
-                    if !showingSettings && !showingOperations {
-                        filterField
-                        refreshButton
-                    }
-                }
-                .padding(.horizontal, WorkspaceStyle.gutter)
-                .padding(.top, 16)
-                .padding(.bottom, 12)
+                headerBar
                 if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
                 } else if showingOperations {
-                    WorkspaceSeparator().padding(.horizontal, WorkspaceStyle.gutter)
                     ScrollView {
-                        OperationsView(model: operationsModel, initialSection: initialOperationsSection, openRuntimeSection: { mode in
-                            showingOperations = false
-                            if model.processViewMode == mode { model.refresh() }
-                            else { model.processViewMode = mode }
-                        })
-                            .environmentObject(model)
-                            .padding(.horizontal, WorkspaceStyle.gutter)
-                            .padding(.top, 8)
-                            .padding(.bottom, 16)
+                        OperationsView(
+                            model: operationsModel,
+                            section: $operationsSection,
+                            openRuntimeSection: { mode in
+                                showingOperations = false
+                                if model.processViewMode == mode { model.refresh() }
+                                else { model.processViewMode = mode }
+                            }
+                        )
+                        .environmentObject(model)
+                        .padding(.horizontal, WorkspaceStyle.gutter)
+                        .padding(.top, 4)
+                        .padding(.bottom, 22)
                     }
                     .workspaceScrollEdges()
                 } else {
-                    WorkspaceSeparator().padding(.horizontal, WorkspaceStyle.gutter)
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            if model.processViewMode == .agents, FeatureFlags.sessionRecovery { SessionRecoveryView() }
+                        VStack(alignment: .leading, spacing: 0) {
+                            if model.processViewMode == .agents, FeatureFlags.sessionRecovery {
+                                SessionRecoveryView()
+                                    .padding(.bottom, 10)
+                            }
                             if let error = model.lastError {
-                                Label(error, systemImage: "exclamationmark.triangle")
-                                    .font(.callout)
-                                    .foregroundStyle(.red)
-                                    .padding(.vertical, 6)
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Text(verbatim: error)
+                                        .font(.callout)
+                                }
+                                .foregroundStyle(WorkspaceStyle.negative)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    WorkspaceStyle.negative.opacity(0.10),
+                                    in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+                                )
+                                .padding(.bottom, 12)
                             }
                             content
                         }
@@ -87,12 +90,11 @@ struct MenuContentView: View {
                             showAgentPIDColumn = fits
                         }
                         .padding(.horizontal, WorkspaceStyle.gutter)
-                        .padding(.top, 8)
-                        .padding(.bottom, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 20)
                     }
                     .workspaceScrollEdges()
                     .id(model.processViewMode)
-                    WorkspaceSeparator().padding(.horizontal, WorkspaceStyle.gutter)
                     workspaceFooter
                 }
             }
@@ -111,42 +113,114 @@ struct MenuContentView: View {
         .screenBoundedPanel(.processes)
     }
 
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(showingSettings ? "Settings" : showingOperations ? "Operations" : workspaceTitle)
+                    .font(.system(size: 18, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(WorkspaceStyle.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .accessibilityAddTraits(.isHeader)
+
+                if let countText = headerCountText {
+                    Text(verbatim: countText)
+                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if showingOperations {
+                if operationsModel.busy {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Reading…")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                    }
+                    .accessibilityLabel("Reading")
+                }
+                WorkspaceSegmentedControl(
+                    options: OperationsView.Section.allCases,
+                    selection: $operationsSection,
+                    title: \.rawValue,
+                    horizontalPadding: 13,
+                    height: 26,
+                    trackColor: WorkspaceStyle.surfaceRail,
+                    activeColor: WorkspaceStyle.selected
+                )
+            } else if !showingSettings {
+                filterField
+                refreshButton
+            }
+        }
+        .padding(.horizontal, WorkspaceStyle.gutter)
+        .padding(.top, 20)
+        .padding(.bottom, 14)
+    }
+
+    private var headerCountText: String? {
+        guard !showingSettings && !showingOperations, model.activeScanCompletedAt != nil else { return nil }
+        switch model.processViewMode {
+        case .agents:
+            let count = filteredAgents.filter { $0.kind == .work }.count
+            return count > 0 ? "\(count) \(count == 1 ? "command" : "commands")" : nil
+        case .dev:
+            let count = model.processes.count
+            return count > 0 ? "\(count) \(count == 1 ? "server" : "servers")" : nil
+        case .all:
+            let count = model.processes.count
+            return count > 0 ? "\(count) listening" : nil
+        case .activity:
+            let count = model.activityProcesses.count
+            return count > 0 ? "\(count) active" : nil
+        }
+    }
+
     private var workspaceFooter: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             SystemResourceSummary(resources: model.systemResources)
-            Spacer(minLength: 4)
+            Spacer(minLength: 8)
             if model.processViewMode == .agents,
                model.agentActivities.contains(where: { $0.kind == .unavailable }) {
                 Text("Scan unavailable")
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
             } else if let completed = model.activeScanCompletedAt {
                 TimelineView(.periodic(from: completed, by: 1)) { context in
                     let seconds = Int(max(0, context.date.timeIntervalSince(completed)))
                     Text(seconds < 60 ? "\(seconds)s ago" : "\(seconds / 60)m ago")
                 }
+                .foregroundStyle(WorkspaceStyle.subtleInk)
                 .help("Time since the last scan for this view")
                 .accessibilityIdentifier("workspace.scan-age")
             } else {
                 Text("Not yet scanned")
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
             }
             Button { model.toggleWorkspaceScanPause() } label: {
                 Image(systemName: model.isWorkspaceScanPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 24, height: 22)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(model.isWorkspaceScanPaused ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
+                    .frame(width: 26, height: 24)
             }
-            .buttonStyle(WorkspaceButton(selected: model.isWorkspaceScanPaused))
+            .buttonStyle(WorkspaceButton(selected: model.isWorkspaceScanPaused, restingFill: true, cornerRadius: 7))
             .accessibilityLabel(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan")
             .accessibilityIdentifier("workspace.scan-toggle")
             .help(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan")
         }
-        .font(.caption.monospacedDigit())
-        .foregroundStyle(WorkspaceStyle.mutedInk)
+        .font(.system(size: 11.5).monospacedDigit())
         .lineLimit(1)
         .padding(.horizontal, WorkspaceStyle.gutter)
-        .padding(.vertical, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
     }
 
     private var navigation: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(ProcessViewMode.allCases) { mode in
                 let selected = !showingSettings && !showingOperations && model.processViewMode == mode
                 let route = navigationRoute(for: mode)
@@ -156,7 +230,7 @@ struct MenuContentView: View {
                     showingOperations = false
                     if model.processViewMode != mode { model.processViewMode = mode }
                 } label: {
-                    navLabel(mode.title, symbol: route.symbol, shortcut: route.hint)
+                    navLabel(mode.title, symbol: route.symbol, shortcut: route.hint, selected: selected)
                 }
                 .buttonStyle(WorkspaceButton(selected: selected))
                 .keyboardShortcut(route.key, modifiers: .command)
@@ -168,25 +242,26 @@ struct MenuContentView: View {
                 showingSettings = false
                 showingOperations = true
             } label: {
-                navLabel("Operations", symbol: "chart.bar.xaxis", shortcut: "⌘5")
+                navLabel("Operations", symbol: "chart.bar.xaxis", shortcut: "⌘5", selected: showingOperations)
             }
             .buttonStyle(WorkspaceButton(selected: showingOperations))
             .keyboardShortcut("5", modifiers: .command)
             .accessibilityAddTraits(showingOperations ? .isSelected : [])
             .accessibilityIdentifier("workspace.operations-tab")
-            Spacer(minLength: 8)
-            if addProjectAction != nil {
-                Button { addProjectAction?(nil) } label: {
-                    navLabel("Add project", symbol: "plus")
-                }
-                .buttonStyle(WorkspaceButton())
-            }
+
+            Spacer(minLength: 12)
+
             Button {
                 searchFocused = false
                 showingOperations = false
                 showingSettings.toggle()
             } label: {
-                navLabel("Settings", symbol: showingSettings ? "gearshape.fill" : "gearshape", shortcut: "⌘,")
+                navLabel(
+                    "Settings",
+                    symbol: showingSettings ? "gearshape.fill" : "gearshape",
+                    shortcut: "⌘,",
+                    selected: showingSettings
+                )
             }
             .buttonStyle(WorkspaceButton(selected: showingSettings))
             .help("Settings (⌘,)")
@@ -194,41 +269,45 @@ struct MenuContentView: View {
             .accessibilityIdentifier("workspace.settings")
             .keyboardShortcut(",", modifiers: .command)
         }
-        .padding(.horizontal, 9)
-        .padding(.bottom, 10)
-        // The standard window buttons remain in their native AppKit positions.
-        .padding(.top, 36)
-        .frame(width: 152)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 12)
+        // Reserve clean headroom for the native AppKit traffic-light window controls.
+        .padding(.top, 38)
+        .frame(width: 170)
         .frame(maxHeight: .infinity)
         .modifier(WorkspaceRail())
     }
 
-    private func navLabel(_ title: String, symbol: String, shortcut: String? = nil) -> some View {
-        HStack(spacing: 7) {
+    private func navLabel(_ title: String, symbol: String, shortcut: String? = nil, selected: Bool) -> some View {
+        HStack(spacing: 9) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(selected ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
                 .frame(width: 17)
                 .accessibilityHidden(true)
-            Text(title).font(.system(size: 13, weight: .medium))
-                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? WorkspaceStyle.ink : WorkspaceStyle.inkPrimary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             if let shortcut {
                 Spacer(minLength: 0)
                 Text(verbatim: shortcut)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(selected ? WorkspaceStyle.mutedInk : WorkspaceStyle.subtleInk)
                     .fixedSize(horizontal: true, vertical: false)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 9)
-        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
     }
 
     private func navigationRoute(for mode: ProcessViewMode) -> (symbol: String, key: KeyEquivalent, hint: String) {
         switch mode {
         case .agents: ("terminal", "1", "⌘1")
         case .dev: ("chevron.left.forwardslash.chevron.right", "2", "⌘2")
-        case .all: ("point.3.connected.trianglepath.dotted", "3", "⌘3")
+        case .all: ("network", "3", "⌘3")
         case .activity: ("waveform.path", "4", "⌘4")
         }
     }
@@ -236,10 +315,11 @@ struct MenuContentView: View {
     private var refreshButton: some View {
         Button { model.refresh() } label: {
             Image(systemName: "arrow.clockwise")
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 34, height: 34)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(WorkspaceStyle.mutedInk)
+                .frame(width: 32, height: 32)
         }
-        .buttonStyle(WorkspaceButton())
+        .buttonStyle(WorkspaceButton(restingFill: true))
         .keyboardShortcut("r", modifiers: .command)
         .accessibilityLabel("Refresh")
         .help("Refresh (⌘R)")
@@ -259,7 +339,7 @@ struct MenuContentView: View {
         case .agents:
             ("Project or PID", "Filter agents", "Filter by project, command, provider, or PID (⌘F)")
         case .dev, .all:
-            ("URL, port, PID", "Filter listening processes", "Filter by project, framework, host, URL, port, or PID (⌘F)")
+            ("Port, host, or PID", "Filter listening processes", "Filter by project, framework, host, URL, port, or PID (⌘F)")
         case .activity:
             ("App or PID", "Filter resource activity", "Filter by app, process type, or any PID (⌘F)")
         }
@@ -269,11 +349,15 @@ struct MenuContentView: View {
         let scope = filterScope
         return WorkspaceFilterField(
             query: Binding(get: { query }, set: { query = $0 }),
-            focus: $searchFocused, prompt: scope.prompt, label: scope.label,
-            identifier: "workspace.filter", height: 34, clearsOnEscape: true
+            focus: $searchFocused,
+            prompt: scope.prompt,
+            label: scope.label,
+            identifier: "workspace.filter",
+            height: 32,
+            clearsOnEscape: true
         )
         // A list column appearing/disappearing must not shift header controls.
-        .frame(width: 150)
+        .frame(width: 184)
         .background {
             Button("") { searchFocused = true }
                 .keyboardShortcut("f", modifiers: .command)
@@ -321,10 +405,16 @@ struct MenuContentView: View {
     @ViewBuilder private var content: some View {
         if let message = model.activeLocalActionMessage {
             Text(verbatim: message)
-                .font(.callout)
-                .foregroundStyle(WorkspaceStyle.ink)
-                .padding(.vertical, 6)
+                .font(.system(size: 12.5))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    WorkspaceStyle.surfaceL2,
+                    in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+                )
+                .padding(.bottom, 12)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("workspace.process-action-status")
         }
@@ -339,7 +429,12 @@ struct MenuContentView: View {
                     .font(.callout)
             }
             .foregroundStyle(WorkspaceStyle.mutedInk)
-            .padding(.vertical, 12)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+            )
             .accessibilityIdentifier("workspace.scanning")
         } else {
             switch model.processViewMode {
@@ -351,7 +446,7 @@ struct MenuContentView: View {
                                    numbers: { $0.targetPIDs.map(Int.init) })
                 if all.isEmpty { EmptyStateView() }
                 else if items.isEmpty { noMatches }
-                else { ForEach(items) { ActivityProcessRow(process: $0) } }
+                else { activityTable(items) }
             case .dev, .all:
                 let all = model.processes
                 let items = filter(all, text: { row in
@@ -359,13 +454,74 @@ struct MenuContentView: View {
                 }, numbers: { [$0.port, Int($0.pid)] })
                 if all.isEmpty { EmptyStateView() }
                 else if items.isEmpty { noMatches }
-                else {
-                    ForEach(items) {
-                        ProcessRow(process: $0, usesDirectActions: true,
-                                   configureRestart: { addProjectAction?($0) })
-                    }
+                else { processTable(items, title: model.processViewMode == .dev ? "Server" : "Process") }
+            }
+        }
+    }
+
+    private func processTable(_ items: [DevProcess], title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: ProcessRow.columnSpacing) {
+                Text(title)
+                Spacer(minLength: 0)
+                Text("Port")
+                    .frame(width: ProcessRow.portWidth, alignment: .trailing)
+                Text("CPU")
+                    .frame(width: ProcessRow.cpuWidth, alignment: .trailing)
+                Text("RAM")
+                    .frame(width: ProcessRow.ramWidth, alignment: .trailing)
+                Text("Actions")
+                    .frame(width: WorkspaceRowActionMetrics.width, alignment: .center)
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(WorkspaceStyle.subtleInk)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 2)
+
+            VStack(spacing: 2) {
+                ForEach(items) { process in
+                    ProcessRow(
+                        process: process,
+                        usesDirectActions: true,
+                        configureRestart: { addProjectAction?($0) }
+                    )
                 }
             }
+            .padding(6)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+            )
+        }
+    }
+
+    private func activityTable(_ items: [ActivityProcess]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: ActivityProcessRow.columnSpacing) {
+                Text("Process")
+                Spacer(minLength: 0)
+                Text("CPU")
+                    .frame(width: ActivityProcessRow.cpuWidth, alignment: .trailing)
+                Text("Memory")
+                    .frame(width: ActivityProcessRow.ramWidth, alignment: .trailing)
+                Text("Action")
+                    .frame(width: ActivityProcessRow.actionWidth, alignment: .center)
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(WorkspaceStyle.subtleInk)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 2)
+
+            VStack(spacing: 2) {
+                ForEach(items) { item in
+                    ActivityProcessRow(process: item)
+                }
+            }
+            .padding(6)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+            )
         }
     }
 
@@ -377,9 +533,16 @@ struct MenuContentView: View {
 
         if let message = model.agentActionMessage {
             Text(verbatim: message)
-                .font(.callout)
-                .foregroundStyle(WorkspaceStyle.ink)
-                .padding(.vertical, 8)
+                .font(.system(size: 12.5))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    WorkspaceStyle.surfaceL2,
+                    in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+                )
+                .padding(.bottom, 12)
                 .accessibilityIdentifier("agents.action-status")
         }
 
@@ -388,54 +551,46 @@ struct MenuContentView: View {
         } else if !filterTokens.isEmpty && rows.isEmpty && !model.agentActivities.isEmpty {
             noMatches
         } else {
-            if !work.isEmpty {
-                agentSection("Local commands", rows: work, showColumns: true)
-            } else if filterTokens.isEmpty || model.agentActivities.isEmpty {
-                agentScanState("No local agent commands detected", detail: "Cloud jobs aren’t shown here.", symbol: "terminal")
-            }
-            if !services.isEmpty {
-                agentSection("Runtimes and services", rows: services, showColumns: work.isEmpty)
-                    .padding(.top, work.isEmpty && !filterTokens.isEmpty ? 0 : 13)
+            VStack(alignment: .leading, spacing: 18) {
+                if !work.isEmpty {
+                    agentSection("Local commands", rows: work, showColumns: true)
+                } else if filterTokens.isEmpty || model.agentActivities.isEmpty {
+                    agentScanState("No local agent commands detected", detail: "Cloud jobs aren’t shown here.", symbol: "terminal")
+                }
+                if !services.isEmpty {
+                    agentSection("Runtimes and services", rows: services, showColumns: work.isEmpty)
+                }
             }
         }
     }
 
     private func agentScanState(_ title: String, detail: String, symbol: String) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .accessibilityHidden(true)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 12) {
+            WorkspaceIconSlot(symbol: symbol, size: 34, iconSize: 14)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: title)
-                    .font(.callout.weight(.medium))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.ink)
                 Text(verbatim: detail)
-                    .font(.subheadline)
+                    .font(.system(size: 12))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             }
+            Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
-        .padding(.vertical, 10)
+        .padding(16)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 
     private func agentSection(_ title: String, rows: [AgentActivity], showColumns: Bool) -> some View {
-        Section {
-            ForEach(sortedByMemory(rows)) { item in
-                let interrupting = model.stoppingAgentIDs.contains(item.id)
-                AgentObservationRow(
-                    item: item,
-                    interrupting: interrupting,
-                    showPIDColumn: showAgentPIDColumn
-                ) {
-                    interruptTarget = item
-                    confirmingInterrupt = true
-                }
-            }
-        } header: {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: AgentObservationRow.columnSpacing) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 if showColumns {
@@ -446,7 +601,7 @@ struct MenuContentView: View {
                             Text("RAM")
                             if let ramSort {
                                 Image(systemName: ramSort ? "arrow.down" : "arrow.up")
-                                    .font(.system(size: 8, weight: .semibold))
+                                    .font(.system(size: 8.5, weight: .semibold))
                             }
                         }
                         .frame(width: AgentObservationRow.ramWidth, alignment: .trailing)
@@ -464,10 +619,29 @@ struct MenuContentView: View {
                         .frame(width: WorkspaceRowActionMetrics.width)
                 }
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(WorkspaceStyle.mutedInk)
-            .padding(.horizontal, AgentObservationRow.horizontalInset)
-            .padding(.vertical, 5)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(WorkspaceStyle.subtleInk)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 2)
+
+            VStack(spacing: 2) {
+                ForEach(sortedByMemory(rows)) { item in
+                    let interrupting = model.stoppingAgentIDs.contains(item.id)
+                    AgentObservationRow(
+                        item: item,
+                        interrupting: interrupting,
+                        showPIDColumn: showAgentPIDColumn
+                    ) {
+                        interruptTarget = item
+                        confirmingInterrupt = true
+                    }
+                }
+            }
+            .padding(6)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+            )
         }
     }
 
@@ -485,8 +659,10 @@ struct MenuContentView: View {
     }
 
     private var noMatches: some View {
-        HStack {
-            Text("No matches for this filter.").font(.callout).foregroundStyle(.secondary)
+        HStack(spacing: 12) {
+            Text("No matches for this filter.")
+                .font(.callout)
+                .foregroundStyle(WorkspaceStyle.mutedInk)
             Spacer()
             Button("Clear filter") {
                 query = ""
@@ -494,13 +670,17 @@ struct MenuContentView: View {
             }
             .buttonStyle(.link)
         }
-        .padding(.vertical, 12)
+        .padding(16)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 }
 
 private enum WorkspaceRowActionMetrics {
-    static let size: CGFloat = 28
-    static let spacing: CGFloat = 3
+    static let size: CGFloat = 26
+    static let spacing: CGFloat = 2
     static let width = 4 * size + 3 * spacing
 }
 
@@ -530,6 +710,7 @@ private struct WorkspaceRowAction: View {
     var selected = false
     var hint: String?
     let action: () -> Void
+    @ViewState private var hovered = false
 
     init(_ title: String, symbol: String, role: ButtonRole? = nil,
          unavailableReason: String? = nil, pending: String? = nil,
@@ -544,6 +725,19 @@ private struct WorkspaceRowAction: View {
         self.action = action
     }
 
+    private var iconTint: Color {
+        if unavailableReason != nil {
+            return WorkspaceStyle.disabledInk.opacity(0.65)
+        }
+        if role == .destructive && hovered {
+            return WorkspaceStyle.negative
+        }
+        if selected || hovered {
+            return WorkspaceStyle.ink
+        }
+        return WorkspaceStyle.mutedInk
+    }
+
     var body: some View {
         Group {
             if let pending {
@@ -552,12 +746,13 @@ private struct WorkspaceRowAction: View {
             } else {
                 Button(role: role, action: action) {
                     Image(systemName: symbol)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(unavailableReason == nil ? WorkspaceStyle.ink : WorkspaceStyle.disabledInk)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(iconTint)
                         .frame(width: WorkspaceRowActionMetrics.size, height: WorkspaceRowActionMetrics.size)
                 }
-                .buttonStyle(WorkspaceButton(selected: selected))
+                .buttonStyle(WorkspaceButton(selected: selected, destructive: role == .destructive, cornerRadius: 7))
                 .disabled(unavailableReason != nil)
+                .onHover { hovered = $0 }
                 .accessibilityLabel(title)
                 .accessibilityHint(unavailableReason ?? hint ?? "")
             }
@@ -571,15 +766,16 @@ private struct WorkspaceRowAction: View {
 private struct AgentObservationRow: View {
     nonisolated static let pidColumnThreshold: CGFloat = 500
     static let horizontalInset: CGFloat = 10
-    static let columnSpacing: CGFloat = 10
-    static let ramWidth: CGFloat = 68
-    static let pidWidth: CGFloat = 48
+    static let columnSpacing: CGFloat = 12
+    static let ramWidth: CGFloat = 72
+    static let pidWidth: CGFloat = 54
     let item: AgentActivity
     let interrupting: Bool
     let showPIDColumn: Bool
     let onInterrupt: () -> Void
     @ViewState private var copied = false
     @ViewState private var showingDetails = false
+    @ViewState private var hovered = false
 
     private var symbol: String {
         switch item.kind {
@@ -592,19 +788,31 @@ private struct AgentObservationRow: View {
 
     private var primary: String { item.title }
 
-    private var secondary: String {
-        guard item.kind == .work else { return item.detail }
+    private var secondaryParts: [String] {
+        guard item.kind == .work else {
+            let parts = WorkspaceStyle.cleanSegments(item.detail)
+            if showPIDColumn, let pid = item.pid {
+                let duplicate = "PID \(pid)"
+                let filtered = parts.filter { $0.localizedCaseInsensitiveCompare(duplicate) != .orderedSame }
+                if !filtered.isEmpty { return filtered }
+            }
+            return parts
+        }
         let context = item.toolContext.flatMap {
             item.title.localizedStandardContains($0) ? nil : $0
         }
         let values = [item.project, item.provider?.title, context]
             .compactMap { $0 }
             .filter { $0.localizedCaseInsensitiveCompare(primary) != .orderedSame }
-        if !values.isEmpty { return values.joined(separator: " · ") }
+        if !values.isEmpty { return values }
         if let started = item.startedAt {
-            return "Started \(started.formatted(date: .omitted, time: .standard))"
+            return ["Started \(started.formatted(date: .omitted, time: .standard))"]
         }
-        return item.kind.title
+        return [item.kind.title]
+    }
+
+    private var secondaryAccessible: String {
+        secondaryParts.joined(separator: ", ")
     }
 
     private var memory: String? { item.memoryBytes.map(byteString) }
@@ -614,7 +822,7 @@ private struct AgentObservationRow: View {
     }
     private var parent: String? {
         let fields = [item.parentName, item.parentPID.map { "PID \($0)" }].compactMap { $0 }
-        return fields.isEmpty ? nil : fields.joined(separator: " · ")
+        return fields.isEmpty ? nil : fields.joined(separator: ", ")
     }
 
     private var stopUnavailableReason: String? {
@@ -641,12 +849,19 @@ private struct AgentObservationRow: View {
         HStack(spacing: Self.columnSpacing) {
             rowLabel
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(primary), \(secondary)")
+                .accessibilityLabel("\(primary), \(secondaryAccessible)")
                 .accessibilityValue(accessibleSummary)
                 .accessibilityIdentifier("agents.row.\(item.id)")
             rowActions
         }
-        .padding(.trailing, Self.horizontalInset)
+        .padding(.horizontal, Self.horizontalInset)
+        .padding(.vertical, 8)
+        .frame(minHeight: 54)
+        .background(
+            hovered ? WorkspaceStyle.rowHovered : Color.clear,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
+        .onHover { hovered = $0 }
         .id(item.id)
         .task(id: copied) {
             guard copied else { return }
@@ -657,48 +872,48 @@ private struct AgentObservationRow: View {
 
     private var rowLabel: some View {
         HStack(spacing: Self.columnSpacing) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .frame(width: 19)
-                .accessibilityHidden(true)
+            WorkspaceIconSlot(
+                symbol: symbol,
+                size: 30,
+                iconSize: 13,
+                tint: item.kind == .work ? WorkspaceStyle.inkPrimary : WorkspaceStyle.mutedInk
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: primary)
-                    .font(.body.weight(.semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                HStack(spacing: 5) {
+
+                HStack(spacing: 8) {
                     if !showPIDColumn, let pid {
                         Text("PID \(pid)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
                             .monospacedDigit()
                             .fixedSize(horizontal: true, vertical: false)
-                        Text("·")
-                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    Text(verbatim: secondary)
-                        .truncationMode(showPIDColumn ? .middle : .tail)
+                    WorkspaceInlineMeta(parts: secondaryParts, spacing: 8, font: .system(size: 12))
                 }
-                .font(.subheadline)
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(verbatim: memory ?? "—")
+                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(memory != nil ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(width: Self.ramWidth, alignment: .trailing)
+
             if showPIDColumn {
                 Text(verbatim: pid ?? "—")
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .font(.system(size: 12, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(pid != nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.subtleInk)
                     .frame(width: Self.pidWidth, alignment: .trailing)
             }
         }
-        .font(.callout.monospacedDigit())
         .lineLimit(1)
-        .padding(.leading, Self.horizontalInset)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var accessibleSummary: String {
@@ -709,29 +924,24 @@ private struct AgentObservationRow: View {
     }
 
     private var inspector: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(verbatim: primary)
-                .font(.headline)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(WorkspaceStyle.ink)
                 .accessibilityAddTraits(.isHeader)
                 .lineLimit(2)
             if item.kind == .work {
-                inspectorPair(
-                    ("Project", item.project), ("Provider", item.provider?.title)
-                )
+                inspectorPair(("Project", item.project), ("Provider", item.provider?.title))
                 inspectorPair(
                     ("Classification", item.toolContext ?? item.kind.title),
                     ("Started", item.startedAt?.formatted(date: .abbreviated, time: .standard))
                 )
-                inspectorPair(
-                    ("PID", pid), ("RAM", memory)
-                )
+                inspectorPair(("PID", pid), ("RAM", memory))
                 if cpu != nil || item.groupedProcessCount != nil {
                     inspectorPair(("CPU", cpu), ("Processes", item.groupedProcessCount.map(String.init)))
                 }
             } else {
-                inspectorPair(
-                    ("Provider", item.provider?.title ?? item.kind.title), ("PID", pid)
-                )
+                inspectorPair(("Provider", item.provider?.title ?? item.kind.title), ("PID", pid))
                 if memory != nil || cpu != nil {
                     inspectorPair(("RAM", memory), ("CPU", cpu))
                 }
@@ -743,7 +953,7 @@ private struct AgentObservationRow: View {
                 inspectorFact("Parent process", parent)
             }
             if copyablePIDs.count > 1 {
-                inspectorFact("Process IDs", copyablePIDs.map(String.init).joined(separator: " · "))
+                inspectorFact("Process IDs", copyablePIDs.map(String.init).joined(separator: ", "))
             }
             if let reason = stopUnavailableReason {
                 Text(verbatim: reason)
@@ -752,9 +962,7 @@ private struct AgentObservationRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.top, 11)
-        .padding(.bottom, 12)
+        .padding(16)
         .frame(width: 326, alignment: .leading)
     }
 
@@ -771,17 +979,17 @@ private struct AgentObservationRow: View {
         if let value {
             VStack(alignment: .leading, spacing: 3) {
                 Text(label)
-                    .font(.caption)
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
                 Text(verbatim: value)
-                    .font(.callout.monospacedDigit())
+                    .font(.system(size: 12.5).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
         } else {
-            // Keep alternating facts aligned without making absent facts look actionable.
             Color.clear.frame(maxWidth: .infinity, maxHeight: 0)
                 .accessibilityHidden(true)
         }
@@ -845,22 +1053,23 @@ private struct SessionRecoveryView: View {
                 if snapshot.recentEvents.isEmpty {
                     Text("No recovery events yet")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 4)
                 } else {
                     ForEach(snapshot.recentEvents.prefix(5)) { event in
                         HStack(spacing: 8) {
                             Image(systemName: event.succeeded ? "checkmark.circle" : "exclamationmark.circle")
-                                .foregroundStyle(event.succeeded ? Color.secondary : Color.orange)
+                                .foregroundStyle(event.succeeded ? WorkspaceStyle.mutedInk : WorkspaceStyle.caution)
                                 .frame(width: 14)
 
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(event.title)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
                                 Text(event.detail)
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(WorkspaceStyle.mutedInk)
                                     .lineLimit(1)
                             }
 
@@ -868,30 +1077,33 @@ private struct SessionRecoveryView: View {
 
                             Text(event.date, style: .time)
                                 .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
                         }
                     }
                 }
             }
+            .padding(.top, 4)
         } label: {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(snapshot.statusText)
-                        .font(.caption)
-                        .foregroundStyle(snapshot.issue == nil ? Color.secondary : Color.orange)
-                }
+                Text(snapshot.statusText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(snapshot.issue == nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.caution)
 
                 Spacer()
 
                 if snapshot.pendingCount > 0 {
                     Text("\(snapshot.pendingCount) pending")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
                 }
             }
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 }
 
@@ -899,26 +1111,38 @@ private struct EmptyStateView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "network.slash")
-                .font(.system(size: 24, weight: .medium))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 10) {
+            WorkspaceIconSlot(symbol: emptySymbol, size: 40, iconSize: 17, cornerRadius: 10)
             Text(emptyTitle)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(WorkspaceStyle.ink)
             Text(emptyDetail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5))
+                .foregroundStyle(WorkspaceStyle.mutedInk)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+        .padding(.vertical, 36)
+        .padding(.horizontal, 20)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
+    }
 
+    private var emptySymbol: String {
+        switch model.processViewMode {
+        case .agents: "terminal"
+        case .dev: "chevron.left.forwardslash.chevron.right"
+        case .all: "network.slash"
+        case .activity: "waveform.path"
+        }
     }
 
     private var emptyTitle: String {
         switch model.processViewMode {
         case .agents: return "No local agent commands observed"
-        case .dev: return "No dev servers found"
-        case .all: return "No listeners found"
+        case .dev: return "No dev servers running"
+        case .all: return "No listening ports found"
         case .activity: return "No heavy background processes"
         }
     }
@@ -926,74 +1150,145 @@ private struct EmptyStateView: View {
     private var emptyDetail: String {
         switch model.processViewMode {
         case .agents: return "Only activity on this Mac is shown."
-        case .dev: return "Refresh or add a project to start one."
-        case .all: return "Refresh to scan local TCP ports."
+        case .dev: return "Refresh or add a project to launch one."
+        case .all: return "Refresh to scan local TCP listeners."
         case .activity: return "Simulators appear here even without an open port."
         }
     }
 }
 
-private struct ProcessRowSurface: ViewModifier {
-    var horizontalInset: CGFloat = 4
-
-    func body(content: Content) -> some View {
-        content
-            .padding(.horizontal, horizontalInset)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 private struct ActivityProcessRow: View {
+    static let columnSpacing: CGFloat = 12
+    static let cpuWidth: CGFloat = 56
+    static let ramWidth: CGFloat = 74
+    static let actionWidth: CGFloat = 44
+
     @EnvironmentObject private var model: AppModel
     let process: ActivityProcess
 
     @ViewState private var confirmingStop = false
+    @ViewState private var hovered = false
 
     private var pending: String? {
         process.primaryPID.flatMap { model.pendingLocalActions[$0] }
     }
 
-    var body: some View {
-        HStack(spacing: 10) {
-            StatusDot(cpuPercent: process.resources.cpuPercent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: process.name)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(verbatim: process.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 6)
-            ResourceMonitor(resources: process.resources, memoryLabel: "RSS")
-            if process.kind == .simulator, process.primaryPID != nil {
-                Button { confirmingStop = true } label: {
-                    Group {
-                        if pending != nil { ProgressView().controlSize(.mini) }
-                        else { Image(systemName: "stop.circle") }
-                    }
-                    .frame(width: 17, height: 18)
-                }
-                .buttonStyle(.borderless)
-                .disabled(!process.canStop || pending != nil)
-                .help(pending ?? (process.canStop ? "Request a stop for \(process.name)" : "This process could not be verified for a safe stop."))
-                .accessibilityLabel(pending ?? "Stop \(process.name)")
-                .confirmationDialog("Stop \(process.name)?", isPresented: $confirmingStop) {
-                    Button("Stop", role: .destructive) { model.stop(process) }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("Requests a stop for the simulator and its verified child processes.")
-                }
-            }
+    private var symbol: String {
+        switch process.kind {
+        case .simulator: "iphone"
+        case .application: "macwindow"
+        case .developerTool: "terminal"
+        case .system: "gearshape"
+        case .other: "waveform.path"
         }
-        .modifier(ProcessRowSurface())
+    }
+
+    private var cpuText: String {
+        process.resources.cpuPercent < 10
+            ? String(format: "%.1f%%", process.resources.cpuPercent)
+            : String(format: "%.0f%%", process.resources.cpuPercent)
+    }
+
+    private var cpuColor: Color {
+        if process.resources.cpuPercent >= 80 { return WorkspaceStyle.negative }
+        if process.resources.cpuPercent >= 35 { return WorkspaceStyle.caution }
+        return WorkspaceStyle.inkPrimary
+    }
+
+    private var memoryText: String {
+        formatMemory(bytes: process.resources.memoryBytes, megabytes: process.resources.memoryMegabytes)
+    }
+
+    var body: some View {
+        HStack(spacing: Self.columnSpacing) {
+            WorkspaceIconSlot(symbol: symbol, size: 30, iconSize: 13)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(verbatim: process.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(process.kind.title)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            WorkspaceStyle.surfaceWell,
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                }
+
+                WorkspaceInlineMeta(
+                    parts: WorkspaceStyle.cleanSegments(process.detail),
+                    spacing: 8,
+                    font: .system(size: 12)
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(verbatim: cpuText)
+                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(cpuColor)
+                .frame(width: Self.cpuWidth, alignment: .trailing)
+
+            Text(verbatim: memoryText)
+                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .frame(width: Self.ramWidth, alignment: .trailing)
+
+            Group {
+                if process.canStop, process.primaryPID != nil {
+                    WorkspaceRowAction(
+                        pending ?? "Stop \(process.name)",
+                        symbol: "stop.circle",
+                        role: .destructive,
+                        pending: pending
+                    ) {
+                        confirmingStop = true
+                    }
+                    .confirmationDialog("Stop \(process.name)?", isPresented: $confirmingStop) {
+                        Button("Stop", role: .destructive) { model.stop(process) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text(
+                            process.kind == .simulator
+                                ? "Requests a stop for the simulator and its verified child processes."
+                                : "Requests a stop for \(process.name) and its verified child processes."
+                        )
+                    }
+                } else {
+                    Image(systemName: "lock")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.disabledInk)
+                        .frame(width: WorkspaceRowActionMetrics.size, height: WorkspaceRowActionMetrics.size)
+                        .help("Read-only process")
+                        .accessibilityLabel("Read-only")
+                }
+            }
+            .frame(width: Self.actionWidth, alignment: .center)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minHeight: 54)
+        .background(
+            hovered ? WorkspaceStyle.rowHovered : Color.clear,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
+        .onHover { hovered = $0 }
+        .help("Uptime \(process.resources.uptime.trimmingCharacters(in: .whitespacesAndNewlines))")
     }
 }
 
 private struct ProcessRow: View {
+    static let columnSpacing: CGFloat = 10
+    static let portWidth: CGFloat = 54
+    static let cpuWidth: CGFloat = 46
+    static let ramWidth: CGFloat = 60
+
     @EnvironmentObject private var model: AppModel
     let process: DevProcess
     var usesDirectActions = false
@@ -1002,45 +1297,130 @@ private struct ProcessRow: View {
     @ViewState private var confirmingRestart = false
     @ViewState private var showingLogs = false
     @ViewState private var copiedURL = false
+    @ViewState private var hovered = false
     private var pending: String? { model.pendingLocalActions[process.pid] }
+
+    private var symbol: String {
+        switch process.kind {
+        case .dev: "chevron.left.forwardslash.chevron.right"
+        case .jsTool: "terminal"
+        case .localService: "cylinder"
+        case .desktopApp: "macwindow"
+        case .system: "gearshape"
+        case .unknown: "exclamationmark.triangle"
+        }
+    }
+
+    private var iconTint: Color {
+        process.kind == .unknown ? WorkspaceStyle.caution : WorkspaceStyle.inkPrimary
+    }
+
+    private var cpuText: String {
+        process.resources.cpuPercent < 10
+            ? String(format: "%.1f%%", process.resources.cpuPercent)
+            : String(format: "%.0f%%", process.resources.cpuPercent)
+    }
+
+    private var cpuColor: Color {
+        if process.resources.cpuPercent >= 80 { return WorkspaceStyle.negative }
+        if process.resources.cpuPercent >= 35 { return WorkspaceStyle.caution }
+        return WorkspaceStyle.inkPrimary
+    }
+
+    private var memoryText: String {
+        formatMemory(bytes: process.resources.memoryBytes, megabytes: process.resources.memoryMegabytes)
+    }
+
+    private var displayAddress: String {
+        let trimmed = process.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "*" || trimmed == "127.0.0.1" || trimmed == "::1" || trimmed == "::" || trimmed == "0.0.0.0" {
+            return "localhost"
+        }
+        return trimmed
+    }
+
+    private var frameworkTag: String? {
+        let fw = process.framework.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fw.isEmpty, fw.localizedCaseInsensitiveCompare(process.name) != .orderedSame else { return nil }
+        return fw
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                StatusDot(cpuPercent: process.resources.cpuPercent)
-                VStack(alignment: .leading, spacing: 2) {
-                    if process.name.hasPrefix("@"), let package = process.name.split(separator: "/").last {
-                        ViewThatFits(in: .horizontal) {
-                            Text(verbatim: process.name).fixedSize(horizontal: true, vertical: false)
-                            Text(verbatim: String(package)).lineLimit(1)
+            HStack(spacing: Self.columnSpacing) {
+                WorkspaceIconSlot(symbol: symbol, size: 30, iconSize: 13, tint: iconTint)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        if process.name.hasPrefix("@"), let package = process.name.split(separator: "/").last {
+                            ViewThatFits(in: .horizontal) {
+                                Text(verbatim: process.name).fixedSize(horizontal: true, vertical: false)
+                                Text(verbatim: String(package)).lineLimit(1)
+                            }
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.ink)
+                            .accessibilityLabel(process.name)
+                            .help(process.name)
+                        } else {
+                            Text(verbatim: process.name)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(WorkspaceStyle.ink)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        .font(.body.weight(.medium))
-                        .accessibilityLabel(process.name)
-                        .help(process.name)
-                    } else {
-                        Text(verbatim: process.name)
-                            .font(.body.weight(.medium))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    if usesDirectActions {
-                        ViewThatFits(in: .horizontal) {
-                            addressLine(process.urlString).fixedSize(horizontal: true, vertical: false)
-                            addressLine(":\(process.port)").fixedSize(horizontal: true, vertical: false)
+
+                        if let frameworkTag {
+                            Text(verbatim: frameworkTag)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    WorkspaceStyle.surfaceWell,
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                )
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                    } else {
-                        addressLine(process.urlString)
                     }
+
+                    addressLine
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                ResourceMonitor(resources: process.resources, stableColumns: usesDirectActions)
                 if usesDirectActions {
+                    Button { model.open(process) } label: {
+                        Text(verbatim: ":\(process.port)")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.ink)
+                            .frame(width: Self.portWidth, alignment: .trailing)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open \(process.urlString) in browser")
+                    .accessibilityHidden(true)
+
+                    Text(verbatim: cpuText)
+                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(cpuColor)
+                        .frame(width: Self.cpuWidth, alignment: .trailing)
+                        .help("Uptime \(process.resources.uptime.trimmingCharacters(in: .whitespacesAndNewlines))")
+
+                    Text(verbatim: memoryText)
+                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(
+                            process.resources.memoryMegabytes >= 1536 ? WorkspaceStyle.caution : WorkspaceStyle.inkPrimary
+                        )
+                        .frame(width: Self.ramWidth, alignment: .trailing)
+
                     directActions
                 } else {
+                    Text(verbatim: "\(cpuText)  \(memoryText)")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
                     processMenu
                 }
             }
+
             if !usesDirectActions, let projectID = process.projectID {
                 DisclosureGroup {
                     LogView(text: model.runner.logs(for: projectID))
@@ -1048,12 +1428,19 @@ private struct ProcessRow: View {
                 } label: {
                     Label("Logs", systemImage: "doc.text.magnifyingglass")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
                 }
-                .padding(.leading, 18)
+                .padding(.leading, 42)
             }
         }
-        .modifier(ProcessRowSurface(horizontalInset: usesDirectActions ? AgentObservationRow.horizontalInset : 4))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minHeight: 54)
+        .background(
+            hovered ? WorkspaceStyle.rowHovered : Color.clear,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
+        .onHover { hovered = $0 }
         .task(id: copiedURL) {
             guard copiedURL else { return }
             try? await Task.sleep(for: .seconds(1.4))
@@ -1061,16 +1448,18 @@ private struct ProcessRow: View {
         }
     }
 
-    private func addressLine(_ address: String) -> some View {
-        HStack(spacing: 7) {
-            Button(address) { model.open(process) }
-                .buttonStyle(.link)
+    private var addressLine: some View {
+        HStack(spacing: 10) {
+            Button(displayAddress) { model.open(process) }
+                .buttonStyle(.plain)
+                .foregroundStyle(WorkspaceStyle.mutedInk)
                 .help("Open \(process.urlString) in browser")
                 .accessibilityLabel("Open \(process.urlString)")
             Text(verbatim: "PID \(process.pid)")
-                .foregroundStyle(WorkspaceStyle.mutedInk)
+                .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                .foregroundStyle(WorkspaceStyle.subtleInk)
         }
-        .font(.caption.monospacedDigit())
+        .font(.system(size: 12).monospacedDigit())
         .lineLimit(1)
     }
 
@@ -1127,14 +1516,16 @@ private struct ProcessRow: View {
             }
         } label: {
             Group {
-                if !usesDirectActions, pending != nil { ProgressView().controlSize(.mini) }
-                else {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: usesDirectActions ? 13 : 12, weight: .medium))
+                if !usesDirectActions, pending != nil {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
                 }
             }
-            .frame(width: usesDirectActions ? WorkspaceRowActionMetrics.size : 17,
-                   height: usesDirectActions ? WorkspaceRowActionMetrics.size : 18)
+            .frame(width: usesDirectActions ? WorkspaceRowActionMetrics.size : 22,
+                   height: usesDirectActions ? WorkspaceRowActionMetrics.size : 22)
             .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
@@ -1147,7 +1538,7 @@ private struct ProcessRow: View {
             if let projectID = process.projectID {
                 ScrollView {
                     LogView(text: model.runner.logs(for: projectID))
-                        .padding(12)
+                        .padding(14)
                 }
                 .frame(width: 420, height: 250)
             }
@@ -1175,58 +1566,6 @@ private struct ProcessRow: View {
         confirmingAction = true
     }
 }
-private struct ResourceMonitor: View {
-    let resources: ResourceUsage
-    var memoryLabel: String = "RAM"
-    var stableColumns = false
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text("CPU \(cpuText)")
-                .frame(width: stableColumns ? 57 : nil, alignment: .trailing)
-            Text("\(memoryLabel) \(memoryText)")
-                .frame(width: stableColumns ? 62 : nil, alignment: .trailing)
-        }
-        .font(.caption.monospacedDigit())
-        .foregroundStyle(.secondary)
-        .fixedSize()
-        .help("Uptime \(cleanUptime)")
-    }
-
-    private var cpuText: String {
-        resources.cpuPercent < 10
-            ? String(format: "%.1f%%", resources.cpuPercent)
-            : String(format: "%.0f%%", resources.cpuPercent)
-    }
-
-    private var memoryText: String {
-        resources.memoryMegabytes >= 1024
-            ? String(format: "%.1fG", resources.memoryMegabytes / 1024)
-            : String(format: "%.0fM", resources.memoryMegabytes)
-    }
-
-    private var cleanUptime: String {
-        resources.uptime.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-}
-
-private struct StatusDot: View {
-    let cpuPercent: Double
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 8, height: 8)
-
-    }
-
-    private var color: Color {
-        if cpuPercent >= 80 { return .red }
-        if cpuPercent >= 35 { return .orange }
-        return .secondary
-    }
-}
 
 private struct IconActionButton: View {
     let title: String
@@ -1234,6 +1573,7 @@ private struct IconActionButton: View {
     let role: ButtonRole?
     let disabled: Bool
     let action: () -> Void
+    @ViewState private var hovered = false
 
     init(
         _ title: String,
@@ -1251,11 +1591,13 @@ private struct IconActionButton: View {
 
     var body: some View {
         Button(role: role, action: action) {
-            Label(title, systemImage: systemImage)
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(role == .destructive && hovered ? WorkspaceStyle.negative : (hovered ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk))
+                .frame(width: 28, height: 28)
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .controlSize(.small)
+        .buttonStyle(WorkspaceButton(destructive: role == .destructive, cornerRadius: 7))
+        .onHover { hovered = $0 }
         .disabled(disabled)
         .help(title)
         .accessibilityLabel(title)
@@ -1266,25 +1608,31 @@ private struct SystemResourceSummary: View {
     let resources: SystemResourceUsage
 
     var body: some View {
-        HStack(spacing: 9) {
-            Text("CPU \(cpuText)")
+        HStack(spacing: 16) {
+            metricPair(label: "CPU", value: cpuText, tint: WorkspaceStyle.inkPrimary)
                 .help("Total system CPU")
-            Text("RAM \(memoryCompactText)")
+            metricPair(label: "RAM", value: memoryCompactText, tint: WorkspaceStyle.inkPrimary)
                 .help("Physical memory: \(memoryDetail)")
-            HStack(spacing: 3) {
-                if resources.swap?.isActive == true {
-                    Image(systemName: "arrow.left.arrow.right")
-                }
-                Text("Swap \(swapText)")
-            }
-            .foregroundStyle(resources.swap?.isActive == true ? .orange : .secondary)
+            metricPair(
+                label: "Swap",
+                value: swapText,
+                tint: resources.swap?.isActive == true ? WorkspaceStyle.caution : WorkspaceStyle.mutedInk
+            )
             .help(swapDetail)
         }
-        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-        .monospacedDigit()
-        .foregroundStyle(.secondary)
+        .font(.system(size: 11.5).monospacedDigit())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("System CPU \(cpuText), physical memory \(memoryDetail), \(swapDetail)")
+    }
+
+    private func metricPair(label: String, value: String, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .foregroundStyle(WorkspaceStyle.subtleInk)
+            Text(verbatim: value)
+                .fontWeight(.medium)
+                .foregroundStyle(tint)
+        }
     }
 
     private var cpuText: String {
@@ -1346,7 +1694,9 @@ struct AddProjectView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                sheetHeader("Add Project", systemImage: "plus.app")
+                Text("Add project")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.ink)
                 Spacer()
                 Button("Cancel") { onClose() }
             }
@@ -1357,7 +1707,13 @@ struct AddProjectView: View {
                         FieldBlock(title: "Project folder") {
                             HStack(spacing: 8) {
                                 TextField("Path to a folder", text: folderChoice)
-                                    .textFieldStyle(.roundedBorder)
+                                    .textFieldStyle(.plain)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        WorkspaceStyle.surfaceWell,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
                                     .accessibilityLabel("Project folder")
                                     .onSubmit { loadFolder() }
 
@@ -1365,14 +1721,17 @@ struct AddProjectView: View {
                                     chooseFolder()
                                 } label: {
                                     Label("Choose…", systemImage: "folder")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
                                 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(WorkspaceButton(restingFill: true))
                             }
                         }
 
                         Text(folderState)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -1380,15 +1739,28 @@ struct AddProjectView: View {
                         HStack(spacing: 10) {
                             FieldBlock(title: "Name") {
                                 TextField("Project name", text: $name)
-                                    .textFieldStyle(.roundedBorder)
+                                    .textFieldStyle(.plain)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        WorkspaceStyle.surfaceWell,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
                             }
 
                             FieldBlock(title: "Port") {
                                 TextField("3000", text: $port)
-                                    .textFieldStyle(.roundedBorder)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        WorkspaceStyle.surfaceWell,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
                                     .accessibilityLabel("Port")
                             }
-                            .frame(width: 85)
+                            .frame(width: 92)
                         }
 
                         if !scripts.isEmpty {
@@ -1408,8 +1780,14 @@ struct AddProjectView: View {
 
                         FieldBlock(title: "Launch command") {
                             TextField("Enter a command", text: $command)
-                                .font(.system(.body, design: .monospaced))
-                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    WorkspaceStyle.surfaceWell,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
                                 .accessibilityLabel("Launch command")
                         }
                     }
@@ -1449,6 +1827,7 @@ struct AddProjectView: View {
             }
         }
         .padding(20)
+        .background(WorkspaceStyle.surfaceL0)
         .screenBoundedPanel(.project)
     }
 
@@ -1583,13 +1962,14 @@ struct PreferencesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 SettingsBlock {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Text("Launch at login")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(WorkspaceStyle.ink)
                             Text("Start PortsKiller in the menu bar after macOS login.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 12))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
 
                         Spacer()
@@ -1606,31 +1986,43 @@ struct PreferencesView: View {
                         .controlSize(.small)
                         .accessibilityLabel("Launch at login")
                     }
-                    WorkspaceSeparator().padding(.vertical, 4)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Menu bar metric")
-                            .font(.system(size: 13, weight: .semibold))
 
-                        Picker("Menu bar metric", selection: $model.menuBarMetric) {
-                            ForEach(MenuBarMetric.allCases) { metric in
-                                Text(metric.title).tag(metric)
-                            }
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Menu bar metric")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(WorkspaceStyle.ink)
+                            Text("Live system readout beside the status icon.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
+
+                        Spacer(minLength: 12)
+
+                        WorkspaceSegmentedControl(
+                            options: MenuBarMetric.allCases,
+                            selection: $model.menuBarMetric,
+                            title: \.title,
+                            horizontalPadding: 12,
+                            height: 26,
+                            trackColor: WorkspaceStyle.surfaceWell,
+                            activeColor: WorkspaceStyle.selected
+                        )
                     }
+                    .padding(.top, 4)
                 }
 
                 SettingsBlock {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
                         if FeatureFlags.sessionRecovery {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text("Codex session recovery")
-                                        .font(.system(size: 13, weight: .semibold))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(WorkspaceStyle.ink)
                                     Text("Disable to stop reading ~/.codex sessions and skip resume attempts when apps crash.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(WorkspaceStyle.mutedInk)
                                 }
 
                                 Spacer()
@@ -1650,90 +2042,119 @@ struct PreferencesView: View {
                         }
 
                         HStack(spacing: 10) {
-                            Text("Software updates")
-                                .font(.system(size: 13, weight: .semibold))
-                                .accessibilityAddTraits(.isHeader)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Software updates")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(WorkspaceStyle.ink)
+                                    .accessibilityAddTraits(.isHeader)
+                                Text(updater.isAvailable ? "Installed version \(updater.currentVersion)" : "Version \(updater.currentVersion)")
+                                    .font(.system(size: 12).monospacedDigit())
+                                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                            }
                             Spacer(minLength: 0)
                             if updater.isAvailable {
                                 Button {
                                     updater.checkForUpdates(manual: true)
                                 } label: {
-                                    Label(updater.isChecking ? "Checking…" : "Check for Updates", systemImage: "arrow.clockwise")
+                                    Label(updater.isChecking ? "Checking…" : "Check for updates", systemImage: "arrow.clockwise")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
                                 }
+                                .buttonStyle(WorkspaceButton(restingFill: true))
                                 .disabled(updater.isChecking || updater.isDownloading)
-                                .controlSize(.small)
                                 .fixedSize()
                             }
                         }
 
-                        Text(updater.isAvailable ? "Installed version \(updater.currentVersion)" : "This build: \(updater.currentVersion)")
-                            .font(.caption)
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-
                         if updater.isAvailable {
                             updateFeedback
 
-                            Toggle("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
-                                .font(.callout)
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
+                            HStack {
+                                Text("Automatically check for updates")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                Spacer()
+                                Toggle("", isOn: $updater.automaticallyChecksForUpdates)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                            }
 
-                            Toggle("Automatically download updates", isOn: $updater.automaticallyDownloadsUpdates)
-                                .font(.callout)
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .disabled(!updater.automaticallyChecksForUpdates)
-                                .help(updater.automaticallyChecksForUpdates ? "Downloads updates before asking to install." : "Turn on automatic checks first.")
+                            HStack {
+                                Text("Automatically download updates")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(updater.automaticallyChecksForUpdates ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
+                                Spacer()
+                                Toggle("", isOn: $updater.automaticallyDownloadsUpdates)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .disabled(!updater.automaticallyChecksForUpdates)
+                                    .help(updater.automaticallyChecksForUpdates ? "Downloads updates before asking to install." : "Turn on automatic checks first.")
+                            }
                         } else {
-                            Text("To update, open the copy of PortsKiller in Applications.")
-                                .font(.caption)
+                            Text("To update automatically, open the copy of PortsKiller installed in Applications.")
+                                .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
 
-                HStack {
-                    Text("Projects")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    if !model.projects.isEmpty {
-                        Text(verbatim: "\(model.projects.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Saved projects")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                        if !model.projects.isEmpty {
+                            Text(verbatim: "\(model.projects.count)")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                        }
+                        Spacer()
+                        if let addProjectAction {
+                            Button(action: addProjectAction) {
+                                Label("Add project", systemImage: "plus")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                            }
+                            .buttonStyle(WorkspaceButton(restingFill: true))
+                            .accessibilityIdentifier("settings.add-project")
+                        }
                     }
-                }
+                    .padding(.horizontal, 4)
 
-                VStack(spacing: 3) {
                     if model.projects.isEmpty {
                         SettingsBlock {
-                            HStack(spacing: 10) {
-                                Text("No saved projects")
-                                    .font(.callout)
-                                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                                Spacer(minLength: 0)
-                                if let addProjectAction {
-                                    Button(action: addProjectAction) {
-                                        Label("Add Project", systemImage: "plus")
-                                    }
-                                    .controlSize(.small)
-                                    .fixedSize()
-                                    .accessibilityIdentifier("settings.add-project")
-                                }
-                            }
+                            Text("No saved projects yet. Add one to launch and restart dev servers with one click.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
                     } else {
-                        ForEach(model.projects) { project in
-                            ProjectPreferenceRow(project: project)
-                                .environmentObject(model)
+                        VStack(spacing: 2) {
+                            ForEach(model.projects) { project in
+                                ProjectPreferenceRow(project: project)
+                                    .environmentObject(model)
+                            }
                         }
+                        .padding(6)
+                        .background(
+                            WorkspaceStyle.surfaceL2,
+                            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+                        )
                     }
                 }
+                .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, WorkspaceStyle.gutter)
-            .padding(.bottom, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 20)
         }
+        .workspaceScrollEdges()
     }
 
     @ViewBuilder private var updateFeedback: some View {
@@ -1748,7 +2169,7 @@ struct PreferencesView: View {
             if let error = updater.error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(WorkspaceStyle.negative)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -1761,16 +2182,19 @@ struct PreferencesView: View {
                     Button {
                         updater.startDownload()
                     } label: {
-                        Label("Download Update", systemImage: "square.and.arrow.down")
+                        Label("Download update", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(WorkspaceButton(restingFill: true))
                     .fixedSize()
                     .help("Downloads the update. Installation requires confirmation.")
                 }
             } else if updater.error == nil, updater.latestVersion != nil {
-                Text("You’re up to date.")
-                    .font(.caption)
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                Text("Up to date")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.positive)
             }
         }
     }
@@ -1781,10 +2205,10 @@ private struct FieldBlock<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(WorkspaceStyle.mutedInk)
             content
         }
     }
@@ -1797,33 +2221,34 @@ private struct ScriptPreviewList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Scripts")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(WorkspaceStyle.mutedInk)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 ForEach(scripts) { script in
                     Button {
                         selectedScript = script.name
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: selectedScript == script.name ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selectedScript == script.name ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
+                                .foregroundStyle(selectedScript == script.name ? WorkspaceStyle.ink : WorkspaceStyle.subtleInk)
 
                             Text(script.name)
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(WorkspaceStyle.ink)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .frame(width: 92, alignment: .leading)
 
                             Text(script.body)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
                             Spacer()
                         }
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                     }
                     .buttonStyle(WorkspaceButton(selected: selectedScript == script.name))
@@ -1839,57 +2264,76 @@ private struct SettingsBlock<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content }
+        VStack(alignment: .leading, spacing: 14) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(WorkspaceStyle.group, in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius))
+            .padding(16)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+            )
     }
 }
 
 private struct ProjectPreferenceRow: View {
     @EnvironmentObject private var model: AppModel
     let project: ManualProject
+    @ViewState private var hovered = false
 
     var body: some View {
-        SettingsBlock {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(project.name)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                        Text(verbatim: ":\(project.port)")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
+        HStack(spacing: 12) {
+            WorkspaceIconSlot(symbol: "folder", size: 30, iconSize: 13)
 
-                    Text(project.cwd)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(project.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.ink)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Text(verbatim: project.command)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    Text(verbatim: ":\(project.port)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            WorkspaceStyle.surfaceWell,
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
                 }
 
-                Spacer()
+                HStack(spacing: 10) {
+                    Text(verbatim: project.command)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .lineLimit(1)
+                    Text(verbatim: abbreviatedHomePath(project.cwd))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
 
-                HStack(spacing: 4) {
-                    IconActionButton("Start", systemImage: "play.fill") {
-                        model.start(project)
-                    }
-                    IconActionButton("Reveal in Finder", systemImage: "folder") {
-                        model.revealProject(project)
-                    }
-                    IconActionButton("Remove", systemImage: "trash", role: .destructive) {
-                        model.removeProject(id: project.id)
-                    }
+            Spacer(minLength: 8)
+
+            HStack(spacing: 3) {
+                IconActionButton("Start", systemImage: "play.fill") {
+                    model.start(project)
+                }
+                IconActionButton("Reveal in Finder", systemImage: "folder") {
+                    model.revealProject(project)
+                }
+                IconActionButton("Remove", systemImage: "trash", role: .destructive) {
+                    model.removeProject(id: project.id)
                 }
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            hovered ? WorkspaceStyle.rowHovered : Color.clear,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
+        .onHover { hovered = $0 }
     }
 }
 
@@ -1900,8 +2344,8 @@ struct LogView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Last launch")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
                 Spacer()
                 if !text.isEmpty {
                     Button("Copy") {
@@ -1916,18 +2360,34 @@ struct LogView: View {
 
             Text(text.isEmpty ? "No logs for this launch yet." : text)
                 .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
-                .padding(8)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .padding(10)
+                .background(
+                    WorkspaceStyle.surfaceWell,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
         }
     }
 }
 
-private func sheetHeader(_ title: String, systemImage: String) -> some View {
-    Text(title).font(.headline)
-}
-
 private func byteString(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .memory)
+}
+
+private func abbreviatedHomePath(_ path: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if path.hasPrefix(home) { return "~" + path.dropFirst(home.count) }
+    return path
+}
+
+private func formatMemory(bytes: UInt64, megabytes: Double) -> String {
+    if bytes > 0 {
+        return byteString(bytes)
+    }
+    if megabytes >= 1024 {
+        return String(format: "%.1f GB", megabytes / 1024)
+    }
+    return String(format: "%.0f MB", megabytes)
 }

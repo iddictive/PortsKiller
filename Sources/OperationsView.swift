@@ -4,36 +4,6 @@ import UniformTypeIdentifiers
 
 private typealias OperationsState<Value> = SwiftUI.State<Value>
 
-private enum OperationsPalette {
-    static let positive = adaptive(
-        dark: (0.435, 0.890, 0.643),
-        light: (0.090, 0.560, 0.340)
-    )
-    static let caution = adaptive(
-        dark: (0.878, 0.604, 0.243),
-        light: (0.720, 0.410, 0.040)
-    )
-    static let negative = adaptive(
-        dark: (0.937, 0.388, 0.345),
-        light: (0.760, 0.190, 0.160)
-    )
-    static let innerWell = Color.primary.opacity(0.04)
-    static let softDivider = WorkspaceStyle.hairline.opacity(0.65)
-    static let barTrack = Color.primary.opacity(0.065)
-    static let barFill = Color.primary.opacity(0.18)
-
-    private static func adaptive(
-        dark: (CGFloat, CGFloat, CGFloat),
-        light: (CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let rgb = isDark ? dark : light
-            return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
-        })
-    }
-}
-
 @MainActor
 final class OperationsModel: ObservableObject {
     @Published private(set) var billing: OperationsBillingSnapshot?
@@ -189,15 +159,17 @@ final class OperationsModel: ObservableObject {
 }
 
 struct OperationsView: View {
-    enum Section: String, CaseIterable {
+    enum Section: String, CaseIterable, Identifiable {
         case workspace = "Workspace"
         case spending = "Spending"
+
+        var id: Self { self }
     }
 
     @ObservedObject var model: OperationsModel
     @EnvironmentObject private var appModel: AppModel
+    @Binding var section: Section
     var openRuntimeSection: (ProcessViewMode) -> Void
-    @OperationsState private var section: Section
     @OperationsState private var providerToConnect: OperationsCostProvider?
     @OperationsState private var providerToken = ""
     @AppStorage("operations.billingExportTable") private var exportTable = ""
@@ -207,18 +179,16 @@ struct OperationsView: View {
 
     init(
         model: OperationsModel,
-        initialSection: Section = .workspace,
+        section: Binding<Section>,
         openRuntimeSection: @escaping (ProcessViewMode) -> Void
     ) {
         self.model = model
+        _section = section
         self.openRuntimeSection = openRuntimeSection
-        _section = OperationsState(initialValue: initialSection)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            headerBar
-
             if let issue = model.issue {
                 issueBanner(issue)
             }
@@ -230,7 +200,6 @@ struct OperationsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 6)
         .accessibilityIdentifier("workspace.operations")
         .onAppear { model.loadSaved() }
         .sheet(item: $providerToConnect, onDismiss: { providerToken = "" }) { provider in
@@ -254,149 +223,98 @@ struct OperationsView: View {
         }
     }
 
-    // MARK: - Chrome
-
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Picker("Operations section", selection: $section) {
-                ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-
-            Spacer(minLength: 0)
-
-            if model.busy {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Reading…").font(.caption).foregroundStyle(WorkspaceStyle.mutedInk)
-                }
-                .accessibilityLabel("Reading")
-            } else if section == .workspace, let root = model.workspace?.root {
-                Text(verbatim: abbreviatedPath(root.path))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-            } else if section == .spending, let billing = model.billing {
-                Text("\(model.lastRefreshWasExport ? "Billing export" : "Local snapshot") · \(billing.importedAt.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(1)
-            } else if section == .spending {
-                Text("Local snapshot")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-            }
-        }
-    }
+    // MARK: - Primitives
 
     private func issueBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.circle")
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(OperationsPalette.caution)
+                .foregroundStyle(WorkspaceStyle.caution)
                 .padding(.top, 1)
             Text(verbatim: message)
                 .font(.callout)
-                .foregroundStyle(WorkspaceStyle.ink.opacity(0.9))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(OperationsPalette.caution.opacity(0.10), in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            WorkspaceStyle.caution.opacity(0.10),
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("operations.read-status")
     }
 
-    private func card<Content: View>(padding: CGFloat = 13, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func card<Content: View>(padding: CGFloat = 16, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             content()
         }
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(WorkspaceStyle.group, in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous))
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 
-    private func sectionLabel(_ title: String, count: String? = nil) -> some View {
-        HStack(spacing: 6) {
+    private func sectionLabel(_ title: String, subtitle: String? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(title)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(WorkspaceStyle.ink)
                 .accessibilityAddTraits(.isHeader)
-            if let count {
-                Text(verbatim: count)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .monospacedDigit()
+            if let subtitle {
+                Text(verbatim: subtitle)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                    .lineLimit(1)
             }
         }
     }
 
-    private func kpiTile(
+    private func kpiWell(
         label: String,
         value: String,
         detail: String? = nil,
-        size: CGFloat = 20,
+        size: CGFloat = 22,
         tone: Color = WorkspaceStyle.ink
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(label)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
                 .lineLimit(1)
             Text(verbatim: value)
-                .font(.system(size: size, weight: .semibold, design: .monospaced))
+                .font(.system(size: size, weight: .semibold).monospacedDigit())
+                .tracking(-0.35)
                 .foregroundStyle(tone)
-                .monospacedDigit()
                 .lineLimit(1)
-                .minimumScaleFactor(0.72)
+                .minimumScaleFactor(0.75)
             if let detail {
                 Text(verbatim: detail)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .padding(.top, 1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(OperationsPalette.innerWell, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            WorkspaceStyle.surfaceWell,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
         .accessibilityElement(children: .combine)
-    }
-
-    private func statusBadge(_ raw: String) -> some View {
-        let label = statusLabel(raw)
-        let color = statusColor(raw)
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 5.5, height: 5.5)
-                .accessibilityHidden(true)
-            Text(verbatim: label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(color)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(color.opacity(0.12), in: Capsule(style: .continuous))
-    }
-
-    private func rowDivider() -> some View {
-        Rectangle()
-            .fill(OperationsPalette.softDivider)
-            .frame(height: 0.5)
-            .accessibilityHidden(true)
     }
 
     // MARK: - Spending
 
     private var spendingSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             billingSection
             otherProviders
             focusSection
@@ -405,45 +323,59 @@ struct OperationsView: View {
 
     private var billingSection: some View {
         card {
-            HStack(spacing: 8) {
-                sectionLabel("Google Cloud")
-                if let projects = model.cloudProjects {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(OperationsPalette.positive)
-                            .frame(width: 5.5, height: 5.5)
-                        Text("\(projects.count) projects")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .monospacedDigit()
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Google Cloud")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.ink)
+                            .accessibilityAddTraits(.isHeader)
+                        if let projects = model.cloudProjects {
+                            Text("\(projects.count) \(projects.count == 1 ? "project" : "projects")")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                                .accessibilityLabel("Google CLI signed in, \(projects.count) visible projects")
+                        }
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(OperationsPalette.innerWell, in: Capsule(style: .continuous))
-                    .accessibilityLabel("Google CLI signed in, \(projects.count) visible projects")
+
+                    if let billing = model.billing {
+                        let source = model.lastRefreshWasExport ? "Billing export" : "Local snapshot"
+                        Text("\(source), \(billing.importedAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                            .lineLimit(1)
+                    }
                 }
+
                 Spacer(minLength: 8)
-                if !exportTable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    button("Refresh", "arrow.clockwise") {
-                        model.refreshExport(exportTable.trimmingCharacters(in: .whitespacesAndNewlines))
+
+                HStack(spacing: 6) {
+                    if !exportTable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        actionButton("Refresh", "arrow.clockwise") {
+                            model.refreshExport(exportTable.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
                     }
+                    actionButton("Import CSV", "square.and.arrow.down") { pick(folder: false, then: model.importReport) }
+                    Menu {
+                        Button("Check Google sign-in") { model.connectCloud() }
+                        Button("Existing BigQuery export…") { showConnection = true }
+                        Link("Billing reports in Google Cloud", destination: URL(string: "https://console.cloud.google.com/billing")!)
+                        if model.billing != nil { Button("Forget local snapshot", role: .destructive) { model.forgetBilling() } }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .frame(width: 28, height: 28)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .background(
+                        WorkspaceStyle.control,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .accessibilityLabel("Google Cloud options")
                 }
-                button("Import CSV", "square.and.arrow.down") { pick(folder: false, then: model.importReport) }
-                Menu {
-                    Button("Check Google sign-in") { model.connectCloud() }
-                    Button("Existing BigQuery export…") { showConnection = true }
-                    Link("Billing reports in Google Cloud", destination: URL(string: "https://console.cloud.google.com/billing")!)
-                    if model.billing != nil { Button("Forget local snapshot", role: .destructive) { model.forgetBilling() } }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 28, height: 26)
-                        .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("Google Cloud options")
             }
 
             if let snapshot = model.billing {
@@ -451,10 +383,10 @@ struct OperationsView: View {
             } else {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("No spending data yet")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(WorkspaceStyle.ink)
                     Text("Import a Billing Reports CSV grouped by SKU, or connect an existing BigQuery billing export.")
-                        .font(.callout)
+                        .font(.system(size: 12.5))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -499,27 +431,24 @@ struct OperationsView: View {
         let maxGross = groups.map { abs(NSDecimalNumber(decimal: $0.gross).doubleValue) }.max() ?? 0
         let showsBudget = snapshot.currency != nil && isCurrentMonthlyExport(snapshot)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                kpiTile(
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                kpiWell(
                     label: "Before credits",
                     value: money(gross, currency: snapshot.currency),
-                    detail: snapshot.periodLabel ?? "Period not supplied",
-                    size: 21
+                    detail: cleanPeriodLabel(snapshot.periodLabel) ?? "Period not supplied"
                 )
-                kpiTile(
+                kpiWell(
                     label: "After credits",
                     value: money(net, currency: snapshot.currency),
-                    detail: model.lastRefreshWasExport ? "Billing export" : "Local snapshot",
-                    size: 21
+                    detail: model.lastRefreshWasExport ? "Billing export" : "Local snapshot"
                 )
                 if savings != .zero {
-                    kpiTile(
+                    kpiWell(
                         label: "Credits",
                         value: money(savings, currency: snapshot.currency),
                         detail: gross > .zero ? percentSaved(savings: savings, gross: gross) : "Applied",
-                        size: 21,
-                        tone: savings < .zero ? OperationsPalette.positive : WorkspaceStyle.ink
+                        tone: savings < .zero ? WorkspaceStyle.positive : WorkspaceStyle.ink
                     )
                 }
             }
@@ -527,122 +456,125 @@ struct OperationsView: View {
             if snapshot.currency == nil {
                 Text("Source did not specify currency.")
                     .font(.caption)
-                    .foregroundStyle(OperationsPalette.caution)
+                    .foregroundStyle(WorkspaceStyle.caution)
             }
 
             if canFilter || showsBudget {
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: 14) {
                     if canFilter {
-                        Toggle("Exclude identified Gemini charges", isOn: $excludeGemini)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 12))
-                            .foregroundStyle(WorkspaceStyle.ink.opacity(0.88))
-                            .help("Only rows explicitly named Gemini are excluded. Other Vertex AI charges stay visible.")
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: $excludeGemini)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .accessibilityLabel("Exclude identified Gemini charges")
+                            Text("Exclude identified Gemini charges")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                        }
+                        .help("Only rows explicitly named Gemini are excluded. Other Vertex AI charges stay visible.")
                     }
                     Spacer(minLength: 8)
                     if let currency = snapshot.currency, showsBudget {
                         budgetControl(currency: currency, gross: gross)
                     }
                 }
+                .padding(.vertical, 2)
             }
-
-            rowDivider()
 
             if groups.isEmpty {
                 Text("The selected report contains no charge rows.")
                     .font(.callout)
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("TOP CHARGES")
-                            .font(.system(size: 10, weight: .semibold))
-                            .tracking(0.55)
+                        Text("Top charges")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                         Spacer()
-                        Text("GROSS")
-                            .font(.system(size: 10, weight: .semibold))
-                            .tracking(0.55)
+                        Text("Gross")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                     }
-                    .padding(.bottom, 2)
 
-                    ForEach(Array(groups.prefix(8)), id: \.label) { item in
-                        let value = abs(NSDecimalNumber(decimal: item.gross).doubleValue)
-                        let share = maxGross > 0 ? min(max(value / maxGross, 0.03), 1.0) : 0
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 10) {
-                                Text(verbatim: item.label)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(WorkspaceStyle.ink.opacity(0.92))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                if gross > .zero && item.gross >= .zero {
-                                    Text(verbatim: percentShare(item.gross, total: gross))
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                                        .monospacedDigit()
+                    VStack(spacing: 10) {
+                        ForEach(Array(groups.prefix(8)), id: \.label) { item in
+                            let value = abs(NSDecimalNumber(decimal: item.gross).doubleValue)
+                            let share = maxGross > 0 ? min(max(value / maxGross, 0.03), 1.0) : 0
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 10) {
+                                    Text(verbatim: item.label)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 8)
+                                    if gross > .zero && item.gross >= .zero {
+                                        Text(verbatim: percentShare(item.gross, total: gross))
+                                            .font(.system(size: 11.5).monospacedDigit())
+                                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                                    }
+                                    Text(verbatim: money(item.gross, currency: snapshot.currency))
+                                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(WorkspaceStyle.ink)
+                                        .frame(minWidth: 74, alignment: .trailing)
                                 }
-                                Text(verbatim: money(item.gross, currency: snapshot.currency))
-                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(WorkspaceStyle.ink)
-                                    .monospacedDigit()
-                                    .frame(minWidth: 74, alignment: .trailing)
-                            }
-                            GeometryReader { proxy in
-                                ZStack(alignment: .leading) {
-                                    Capsule(style: .continuous)
-                                        .fill(OperationsPalette.barTrack)
-                                    Capsule(style: .continuous)
-                                        .fill(OperationsPalette.barFill)
-                                        .frame(width: max(4, proxy.size.width * share))
+                                GeometryReader { proxy in
+                                    ZStack(alignment: .leading) {
+                                        Capsule(style: .continuous)
+                                            .fill(WorkspaceStyle.track)
+                                        Capsule(style: .continuous)
+                                            .fill(WorkspaceStyle.barFill)
+                                            .frame(width: max(5, proxy.size.width * share))
+                                    }
                                 }
+                                .frame(height: 4)
+                                .accessibilityHidden(true)
                             }
-                            .frame(height: 3.5)
-                            .accessibilityHidden(true)
                         }
-                        .padding(.vertical, 2)
                     }
 
                     if groups.count > 8 {
                         Text("\(groups.count - 8) smaller groups included in the total.")
                             .font(.caption)
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .padding(.top, 2)
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
                     }
                 }
+                .padding(.top, 2)
             }
         }
     }
 
     private func budgetControl(currency: String, gross: Decimal) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Text("Budget")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
             TextField(currency, text: $budget)
                 .textFieldStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .frame(width: 68)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(OperationsPalette.innerWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundStyle(WorkspaceStyle.ink)
+                .frame(width: 66)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    WorkspaceStyle.surfaceWell,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
                 .accessibilityIdentifier("operations.budget")
             if let amount = Decimal(string: budget, locale: .current), amount > 0 {
                 let over = gross > amount
                 Text("\(money(abs(gross - amount), currency: currency)) \(over ? "over" : "left")")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(over ? OperationsPalette.negative : OperationsPalette.positive)
-                    .monospacedDigit()
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(over ? WorkspaceStyle.negative : WorkspaceStyle.positive)
                     .lineLimit(1)
             }
         }
     }
 
     private var otherProviders: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             ForEach(OperationsCostProvider.allCases) { provider in
                 providerCard(provider)
             }
@@ -651,71 +583,85 @@ struct OperationsView: View {
 
     private func providerCard(_ provider: OperationsCostProvider) -> some View {
         let report = model.providerReports[provider]
-        return card(padding: 13) {
+        return card(padding: 16) {
             HStack(spacing: 8) {
                 Text(provider.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.ink)
                 Spacer(minLength: 6)
-                button(report == nil ? "Read costs" : "Refresh", "arrow.clockwise") {
+                actionButton(report == nil ? "Read costs" : "Refresh", "arrow.clockwise") {
                     if OperationsProviderCosts.configured(provider) { model.refreshProvider(provider) }
                     else { providerToConnect = provider }
                 }
             }
             if let report {
-                Text(verbatim: money(report.amount, currency: report.currency))
-                    .font(.system(size: 22, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.ink)
-                    .monospacedDigit()
-                Text("Reported · \(report.asOf.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.system(size: 11))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: money(report.amount, currency: report.currency))
+                        .font(.system(size: 24, weight: .semibold).monospacedDigit())
+                        .tracking(-0.4)
+                        .foregroundStyle(WorkspaceStyle.ink)
+                    Text("Reported \(report.asOf.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .lineLimit(1)
+                }
             } else {
-                Text("—")
-                    .font(.system(size: 20, weight: .medium, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk.opacity(0.65))
-                Text("Not loaded")
-                    .font(.system(size: 11))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("—")
+                        .font(.system(size: 22, weight: .medium).monospacedDigit())
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                    Text("Not loaded")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                }
             }
         }
     }
 
     private var focusSection: some View {
-        card(padding: 14) {
+        card(padding: 16) {
             HStack(spacing: 8) {
                 sectionLabel("FOCUS reports")
                 Spacer(minLength: 8)
-                button("Import CSV", "square.and.arrow.down") { pick(folder: false, then: model.importFocusReport) }
+                actionButton("Import CSV", "square.and.arrow.down") { pick(folder: false, then: model.importFocusReport) }
                 if model.focusBilling != nil {
                     Menu {
                         Button("Forget local snapshot", role: .destructive) { model.forgetFocusReport() }
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 28, height: 26)
-                            .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .frame(width: 28, height: 28)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .background(
+                        WorkspaceStyle.control,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
                     .accessibilityLabel("FOCUS report options")
                 }
             }
             if let report = model.focusBilling {
                 let style = Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: TimeZone(secondsFromGMT: 0)!)
-                HStack(spacing: 8) {
-                    kpiTile(label: "Billed in file", value: money(report.billedCost, currency: report.currency), size: 19)
-                    kpiTile(label: "Effective in file", value: money(report.effectiveCost, currency: report.currency), size: 19)
+                HStack(spacing: 10) {
+                    kpiWell(label: "Billed in file", value: money(report.billedCost, currency: report.currency), size: 20)
+                    kpiWell(label: "Effective in file", value: money(report.effectiveCost, currency: report.currency), size: 20)
                 }
-                Text("\(report.periodStart.formatted(style)) → \(report.periodEnd.formatted(style)) UTC (end exclusive) · \(report.providers.isEmpty ? "FOCUS CSV · \(report.rowCount) rows" : report.providers.joined(separator: ", "))")
-                    .font(.caption)
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(2)
+                HStack(spacing: 12) {
+                    Text("\(report.periodStart.formatted(style)) – \(report.periodEnd.formatted(style)) UTC (end exclusive)")
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(report.providers.isEmpty ? "FOCUS CSV (\(report.rowCount) rows)" : report.providers.joined(separator: ", "))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .lineLimit(1)
+                }
+                .font(.system(size: 11.5).monospacedDigit())
             } else {
                 Text("Read one billing period and currency from a FOCUS cost CSV. No account connection required.")
-                    .font(.callout)
+                    .font(.system(size: 12.5))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -725,7 +671,7 @@ struct OperationsView: View {
     // MARK: - Workspace
 
     private var workspaceSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             if let state = model.workspace {
                 repositoryCard(state)
                 runtimeCard(state.root)
@@ -742,19 +688,15 @@ struct OperationsView: View {
     }
 
     private var emptyWorkspaceCard: some View {
-        card(padding: 18) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "folder")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .frame(width: 34, height: 34)
-                    .background(OperationsPalette.innerWell, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                VStack(alignment: .leading, spacing: 5) {
+        card(padding: 20) {
+            HStack(alignment: .top, spacing: 14) {
+                WorkspaceIconSlot(symbol: "folder", size: 36, iconSize: 16, cornerRadius: 10)
+                VStack(alignment: .leading, spacing: 6) {
                     Text("Inspect a local repository")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.ink)
                     Text("See local Git changes and compare with the last fetched upstream. Nothing is pushed or fetched here.")
-                        .font(.callout)
+                        .font(.system(size: 12.5))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
                     projectMenu(label: "Choose project")
@@ -768,7 +710,7 @@ struct OperationsView: View {
         let localTotal = state.staged + state.unstaged + state.untracked
         let localDetail = localTotal == 0
             ? "Clean working tree"
-            : "\(state.staged) staged · \(state.unstaged) unstaged · \(state.untracked) new"
+            : "\(state.staged) staged, \(state.unstaged) unstaged, \(state.untracked) new"
         let upstreamValue: String = {
             if let ahead = state.ahead, let behind = state.behind {
                 return "↑\(ahead)  ↓\(behind)"
@@ -778,28 +720,32 @@ struct OperationsView: View {
         let upstreamDetail = state.upstream ?? "No local upstream"
 
         return card {
-            HStack(spacing: 10) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .frame(width: 30, height: 30)
-                    .background(OperationsPalette.innerWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .accessibilityHidden(true)
+            HStack(spacing: 12) {
+                WorkspaceIconSlot(
+                    symbol: "chevron.left.forwardslash.chevron.right",
+                    size: 34,
+                    iconSize: 13.5,
+                    tint: WorkspaceStyle.inkPrimary,
+                    cornerRadius: 9
+                )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: state.root.lastPathComponent)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.ink)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(verbatim: state.branch ?? "Detached HEAD")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                VStack(alignment: .leading, spacing: 3) {
+                    repositoryTitleMenu(state.root.lastPathComponent)
+                    HStack(spacing: 10) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(verbatim: state.branch ?? "Detached HEAD")
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        }
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+
+                        Text(verbatim: abbreviatedPath(state.root.path))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                            .truncationMode(.head)
                     }
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
                 }
 
                 Spacer(minLength: 8)
@@ -812,81 +758,111 @@ struct OperationsView: View {
                                 Image(systemName: "arrow.up.right")
                                     .font(.system(size: 9.5, weight: .semibold))
                             }
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(WorkspaceStyle.ink)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(
+                                WorkspaceStyle.control,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
                         }
                         .help(remote.slug)
                     }
                     Button { model.inspectRepository(state.root) } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12, weight: .medium))
-                            .frame(width: 28, height: 26)
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(WorkspaceButton(restingFill: true))
+                    .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
                     .disabled(model.busy)
                     .accessibilityLabel("Recheck workspace")
                     .help("Recheck workspace")
-
-                    projectMenu(label: "Change")
                 }
             }
 
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    kpiTile(
+                HStack(spacing: 10) {
+                    kpiWell(
                         label: "Local changes",
                         value: localTotal == 0 ? "Clean" : "\(localTotal) files",
                         detail: localDetail,
-                        size: 18,
-                        tone: localTotal == 0 ? OperationsPalette.positive : WorkspaceStyle.ink
+                        size: 21,
+                        tone: localTotal == 0 ? WorkspaceStyle.positive : WorkspaceStyle.ink
                     )
-                    kpiTile(
+                    kpiWell(
                         label: "Upstream",
                         value: upstreamValue,
                         detail: upstreamDetail,
-                        size: 18,
+                        size: 21,
                         tone: state.upstream == nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.ink
                     )
                     if state.conflicted > 0 {
-                        kpiTile(
+                        kpiWell(
                             label: "Conflicts",
                             value: String(state.conflicted),
                             detail: "Resolve before merge",
-                            size: 18,
-                            tone: OperationsPalette.negative
+                            size: 21,
+                            tone: WorkspaceStyle.negative
                         )
                     }
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    kpiTile(
+                VStack(alignment: .leading, spacing: 10) {
+                    kpiWell(
                         label: "Local changes",
                         value: localTotal == 0 ? "Clean" : "\(localTotal) files",
                         detail: localDetail,
-                        size: 18,
-                        tone: localTotal == 0 ? OperationsPalette.positive : WorkspaceStyle.ink
+                        size: 21,
+                        tone: localTotal == 0 ? WorkspaceStyle.positive : WorkspaceStyle.ink
                     )
-                    kpiTile(
+                    kpiWell(
                         label: "Upstream",
                         value: upstreamValue,
                         detail: upstreamDetail,
-                        size: 18,
+                        size: 21,
                         tone: state.upstream == nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.ink
                     )
                     if state.conflicted > 0 {
-                        kpiTile(
+                        kpiWell(
                             label: "Conflicts",
                             value: String(state.conflicted),
                             detail: "Resolve before merge",
-                            size: 18,
-                            tone: OperationsPalette.negative
+                            size: 21,
+                            tone: WorkspaceStyle.negative
                         )
                     }
                 }
             }
         }
+    }
+
+    private func repositoryTitleMenu(_ title: String) -> some View {
+        Menu {
+            ForEach(appModel.projects) { project in
+                Button(project.name) { model.inspectRepository(URL(fileURLWithPath: project.cwd)) }
+            }
+            if !appModel.projects.isEmpty { Divider() }
+            Button("Choose folder…") { pick(folder: true, then: model.inspectRepository) }
+        } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.ink)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            }
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(model.busy)
+        .help("Switch repository")
+        .accessibilityLabel("Repository \(title), switch project")
     }
 
     private func projectMenu(label: String) -> some View {
@@ -897,13 +873,22 @@ struct OperationsView: View {
             if !appModel.projects.isEmpty { Divider() }
             Button("Choose folder…") { pick(folder: true, then: model.inspectRepository) }
         } label: {
-            Label(label, systemImage: "folder")
-                .font(.system(size: 11.5, weight: .medium))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+            HStack(spacing: 5) {
+                Image(systemName: "folder")
+                    .font(.system(size: 11, weight: .medium))
+                Text(label)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(WorkspaceStyle.inkPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
+        .menuIndicator(.hidden)
         .fixedSize()
         .disabled(model.busy)
     }
@@ -914,89 +899,92 @@ struct OperationsView: View {
         let totalCount = runtime.listeners.count + runtime.agents.count
         let portsWord = runtime.listeners.count == 1 ? "port" : "ports"
         let agentsWord = runtime.agents.count == 1 ? "agent" : "agents"
-        let countLabel: String? = listeners == nil ? nil : "\(runtime.listeners.count) \(portsWord) · \(runtime.agents.count) \(agentsWord)"
+        let countLabel: String? = listeners == nil ? nil : "\(runtime.listeners.count) \(portsWord), \(runtime.agents.count) \(agentsWord)"
 
         return card {
             HStack(spacing: 6) {
-                sectionLabel("Local runtime", count: countLabel)
+                sectionLabel("Local runtime", subtitle: countLabel)
                 Spacer(minLength: 8)
                 if appModel.isOperationsRuntimeRefreshing {
                     ProgressView().controlSize(.small).accessibilityLabel("Scanning this Mac")
                 } else {
-                    button("Scan", "arrow.clockwise") { appModel.refreshOperationsRuntime() }
+                    actionButton("Scan", "arrow.clockwise") { appModel.refreshOperationsRuntime() }
                 }
-                button("Ports", "network") { openRuntimeSection(.all) }
-                button("Agents", "terminal") { openRuntimeSection(.agents) }
+                actionButton("Ports", "network") { openRuntimeSection(.all) }
+                actionButton("Agents", "terminal") { openRuntimeSection(.agents) }
             }
 
             if listeners == nil {
                 Text("Scan this Mac to match listeners and agent commands to the project.")
-                    .font(.callout)
+                    .font(.system(size: 12.5))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             } else if totalCount == 0 {
                 Text("No project listeners in the last scan.")
-                    .font(.callout)
+                    .font(.system(size: 12.5))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(runtime.listeners.enumerated()), id: \.element.id) { index, listener in
-                        if index > 0 { rowDivider() }
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(OperationsPalette.positive)
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(runtime.listeners) { listener in
+                        HStack(spacing: 10) {
+                            WorkspaceIconSlot(
+                                symbol: "network",
+                                size: 26,
+                                iconSize: 11.5,
+                                tint: WorkspaceStyle.positive,
+                                cornerRadius: 7
+                            )
                             Text(verbatim: listener.name)
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(WorkspaceStyle.ink)
                                 .lineLimit(1)
                             if !listener.framework.isEmpty {
                                 Text(verbatim: listener.framework)
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(WorkspaceStyle.mutedInk)
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 8)
                             Text(verbatim: ":\(listener.port)")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(WorkspaceStyle.ink)
-                                .monospacedDigit()
                             Text(verbatim: "PID \(listener.pid)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .monospacedDigit()
-                                .frame(minWidth: 68, alignment: .trailing)
+                                .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                                .frame(minWidth: 74, alignment: .trailing)
                         }
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 3)
                     }
 
-                    ForEach(Array(runtime.agents.enumerated()), id: \.element.id) { index, agent in
-                        if index > 0 || !runtime.listeners.isEmpty { rowDivider() }
-                        HStack(spacing: 8) {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .frame(width: 12)
-                                .accessibilityHidden(true)
+                    ForEach(runtime.agents) { agent in
+                        HStack(spacing: 10) {
+                            WorkspaceIconSlot(
+                                symbol: "terminal",
+                                size: 26,
+                                iconSize: 11.5,
+                                tint: WorkspaceStyle.inkPrimary,
+                                cornerRadius: 7
+                            )
                             Text(verbatim: agent.name)
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(WorkspaceStyle.ink)
                                 .lineLimit(1)
                             if let provider = agent.provider {
                                 Text(provider.title)
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(WorkspaceStyle.mutedInk)
-                                    .padding(.horizontal, 6)
+                                    .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(OperationsPalette.innerWell, in: Capsule(style: .continuous))
+                                    .background(
+                                        WorkspaceStyle.surfaceWell,
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    )
                             }
                             Spacer(minLength: 8)
                             Text(verbatim: "PID \(agent.pid)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .monospacedDigit()
+                                .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
                         }
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 3)
                     }
                 }
             }
@@ -1008,85 +996,99 @@ struct OperationsView: View {
             HStack(spacing: 8) {
                 sectionLabel("GitHub delivery")
                 Spacer(minLength: 8)
-                button(model.github == nil ? "Check status" : "Refresh", "arrow.clockwise") {
+                actionButton(model.github == nil ? "Check status" : "Refresh", "arrow.clockwise") {
                     model.refreshGitHub()
                 }
             }
 
             if let github = model.github {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(github.deployments.enumerated()), id: \.element.id) { index, deployment in
-                        if index > 0 { rowDivider() }
-                        HStack(spacing: 8) {
-                            Link(deployment.environment, destination: deployment.browserURL)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(WorkspaceStyle.ink)
-                                .lineLimit(1)
-                            Text(verbatim: deployment.ref)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 8)
-                            statusBadge(deployment.state ?? "Unknown")
+                VStack(alignment: .leading, spacing: 8) {
+                    if !github.deployments.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(github.deployments) { deployment in
+                                let rawState = deployment.state ?? "Unknown"
+                                HStack(spacing: 10) {
+                                    WorkspaceIconSlot(
+                                        symbol: "shippingbox",
+                                        size: 26,
+                                        iconSize: 11.5,
+                                        tint: WorkspaceStyle.inkPrimary,
+                                        cornerRadius: 7
+                                    )
+                                    Link(deployment.environment, destination: deployment.browserURL)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(WorkspaceStyle.ink)
+                                        .lineLimit(1)
+                                    Text(verbatim: deployment.ref)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 8)
+                                    Text(verbatim: statusLabel(rawState))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(statusColor(rawState))
+                                        .lineLimit(1)
+                                }
+                                .padding(.vertical, 2)
+                            }
                         }
-                        .padding(.vertical, 7)
                     }
 
                     if !github.deploymentDataAvailable {
                         Text("Deployment information is incomplete.")
                             .font(.caption)
-                            .foregroundStyle(OperationsPalette.caution)
-                            .padding(.vertical, 4)
+                            .foregroundStyle(WorkspaceStyle.caution)
                     }
 
-                    if !github.deployments.isEmpty && !github.workflowRuns.isEmpty {
-                        rowDivider()
-                            .padding(.vertical, 2)
-                    }
-
-                    ForEach(Array(github.workflowRuns.enumerated()), id: \.element.id) { index, run in
-                        if index > 0 { rowDivider() }
-                        let rawState = run.conclusion ?? run.state
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(statusColor(rawState))
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
-                            Link(run.workflow, destination: run.browserURL)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(WorkspaceStyle.ink)
-                                .lineLimit(1)
-                            if let ref = run.ref {
-                                Text(verbatim: ref)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                    if !github.workflowRuns.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(github.workflowRuns) { run in
+                                let rawState = run.conclusion ?? run.state
+                                HStack(spacing: 10) {
+                                    WorkspaceIconSlot(
+                                        symbol: statusSymbol(rawState),
+                                        size: 26,
+                                        iconSize: 12,
+                                        tint: statusColor(rawState),
+                                        cornerRadius: 7
+                                    )
+                                    Link(run.workflow, destination: run.browserURL)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                        .lineLimit(1)
+                                    if let ref = run.ref {
+                                        Text(verbatim: ref)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Text(verbatim: statusLabel(rawState))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(statusColor(rawState))
+                                        .lineLimit(1)
+                                    Text(run.updatedAt, format: .dateTime.month(.abbreviated).day())
+                                        .font(.system(size: 11.5).monospacedDigit())
+                                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                                        .frame(minWidth: 48, alignment: .trailing)
+                                }
+                                .padding(.vertical, 2)
                             }
-                            Spacer(minLength: 8)
-                            Text(verbatim: statusLabel(rawState))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(statusColor(rawState))
-                                .lineLimit(1)
-                            Text(run.updatedAt, format: .dateTime.month(.abbreviated).day())
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .monospacedDigit()
-                                .frame(minWidth: 46, alignment: .trailing)
                         }
-                        .padding(.vertical, 6)
+                        .padding(.top, github.deployments.isEmpty ? 0 : 4)
                     }
 
                     if github.workflowRuns.isEmpty && github.deployments.isEmpty {
                         Text("GitHub returned no recent records.")
-                            .font(.callout)
+                            .font(.system(size: 12.5))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                     }
                 }
             } else {
                 Text("Read recent workflows and deployments using your local GitHub CLI sign-in.")
-                    .font(.callout)
+                    .font(.system(size: 12.5))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1095,27 +1097,24 @@ struct OperationsView: View {
 
     private func commitsCard(_ commits: [OperationsRepositoryCommit]) -> some View {
         card {
-            sectionLabel("Recent commits", count: "\(commits.count)")
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(commits.enumerated()), id: \.element.id) { index, commit in
-                    if index > 0 { rowDivider() }
-                    HStack(spacing: 10) {
+            sectionLabel("Recent commits", subtitle: "\(commits.count)")
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(commits) { commit in
+                    HStack(spacing: 12) {
                         Text(verbatim: commit.shortID)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .monospacedDigit()
-                            .frame(width: 66, alignment: .leading)
+                            .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                            .frame(width: 68, alignment: .leading)
                         Text(verbatim: commit.subject.isEmpty ? "(no subject)" : commit.subject)
-                            .font(.system(size: 12))
-                            .foregroundStyle(WorkspaceStyle.ink.opacity(0.92))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
                             .lineLimit(1)
                         Spacer(minLength: 8)
                         Text(commit.committedAt, format: .dateTime.month(.abbreviated).day())
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .monospacedDigit()
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
                     }
-                    .padding(.vertical, 5.5)
+                    .padding(.vertical, 1)
                 }
             }
         }
@@ -1127,21 +1126,41 @@ struct OperationsView: View {
         value.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
+    private func statusSymbol(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "success", "active", "completed":
+            "checkmark.circle"
+        case "failure", "failed", "error", "timed_out", "action_required":
+            "xmark.circle"
+        case "pending", "queued", "in_progress", "waiting", "requested":
+            "clock"
+        default:
+            "circle.dashed"
+        }
+    }
+
     private func statusColor(_ raw: String) -> Color {
         switch raw.lowercased() {
         case "success", "active", "completed":
-            OperationsPalette.positive
+            WorkspaceStyle.positive
         case "failure", "failed", "error", "timed_out", "action_required":
-            OperationsPalette.negative
+            WorkspaceStyle.negative
         case "pending", "queued", "in_progress", "waiting", "requested":
-            OperationsPalette.caution
+            WorkspaceStyle.caution
         default:
             WorkspaceStyle.mutedInk
         }
     }
 
+    private func cleanPeriodLabel(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        if raw == "Current month · UTC" { return "Current month (UTC)" }
+        let parts = WorkspaceStyle.cleanSegments(raw)
+        return parts.isEmpty ? raw : parts.joined(separator: ", ")
+    }
+
     private func isCurrentMonthlyExport(_ snapshot: OperationsBillingSnapshot) -> Bool {
-        guard snapshot.periodLabel == "Current month · UTC" else { return false }
+        guard snapshot.periodLabel == "Current month · UTC" || snapshot.periodLabel == "Current month (UTC)" else { return false }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         return calendar.isDate(snapshot.importedAt, equalTo: Date(), toGranularity: .month)
@@ -1179,14 +1198,15 @@ struct OperationsView: View {
         }
     }
 
-    private func button(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+    private func actionButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
-                .font(.system(size: 11.5, weight: .medium))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
         }
-        .buttonStyle(WorkspaceButton(restingFill: true))
+        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
         .disabled(model.busy)
     }
 
