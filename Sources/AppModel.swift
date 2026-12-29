@@ -18,7 +18,7 @@ private enum SessionRecoveryPreference {
 }
 
 enum WorkspaceDestination: Equatable, Sendable {
-    case agents, dev, ports, activity, operations, settings
+    case agents, dev, ports, activity, operations, spending, settings
 }
 
 @MainActor
@@ -72,7 +72,7 @@ final class AppModel: ObservableObject {
         case .dev: processViewMode = .dev
         case .ports: processViewMode = .all
         case .activity: processViewMode = .activity
-        case .operations, .settings: break
+        case .operations, .spending, .settings: break
         }
     }
 

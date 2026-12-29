@@ -140,7 +140,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             ("Agents", #selector(openAgentsFromStatusMenu), "2"),
             ("Ports", #selector(openPortsFromStatusMenu), "3"),
             ("Activity", #selector(openActivityFromStatusMenu), "4"),
-            ("Operations", #selector(openOperationsFromStatusMenu), "5"),
+            ("Workspace", #selector(openOperationsFromStatusMenu), "5"),
+            ("Spending", #selector(openSpendingFromStatusMenu), "6"),
         ]
         for (title, selector, key) in routes {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
@@ -172,6 +173,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     @objc private func openPortsFromStatusMenu() { openDestinationFromStatusMenu(.ports) }
     @objc private func openActivityFromStatusMenu() { openDestinationFromStatusMenu(.activity) }
     @objc private func openOperationsFromStatusMenu() { openDestinationFromStatusMenu(.operations) }
+    @objc private func openSpendingFromStatusMenu() { openDestinationFromStatusMenu(.spending) }
     @objc private func openSettingsFromStatusMenu() { openDestinationFromStatusMenu(.settings) }
 
     @objc private func showProcessesFromStatusMenu() {

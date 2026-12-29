@@ -18,6 +18,7 @@ struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
     @ViewState private var showingSettings: Bool
     @ViewState private var showingOperations: Bool
+    @ViewState private var showingSpending: Bool
     @ViewState private var operationsSection: OperationsView.Section
     @StateObject private var operationsModel: OperationsModel
     @ViewState private var searchByMode: [ProcessViewMode: String] = [:]
@@ -37,12 +38,14 @@ struct MenuContentView: View {
     init(
         addProjectAction: ((DevProcess?) -> Void)? = nil,
         initialShowingOperations: Bool = false,
+        initialShowingSpending: Bool = false,
         initialShowingSettings: Bool = false,
         initialOperationsSection: OperationsView.Section = .workspace,
         operationsModel: OperationsModel? = nil
     ) {
         self.addProjectAction = addProjectAction
-        _showingOperations = ViewState(initialValue: initialShowingOperations)
+        _showingOperations = ViewState(initialValue: initialShowingOperations && initialOperationsSection == .workspace)
+        _showingSpending = ViewState(initialValue: initialShowingSpending || (initialShowingOperations && initialOperationsSection == .spending))
         _showingSettings = ViewState(initialValue: initialShowingSettings)
         _operationsSection = ViewState(initialValue: initialOperationsSection)
         _operationsModel = StateObject(wrappedValue: operationsModel ?? OperationsModel())
@@ -55,11 +58,19 @@ struct MenuContentView: View {
                 headerBar
                 if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
+                } else if showingSpending {
+                    ScrollView {
+                        SpendingView(model: operationsModel)
+                            .padding(.horizontal, WorkspaceStyle.gutter)
+                            .padding(.top, 4)
+                            .padding(.bottom, 22)
+                    }
+                    .workspaceScrollEdges()
                 } else if showingOperations {
                     ScrollView {
                         OperationsView(
                             model: operationsModel,
-                            section: $operationsSection,
+                            section: .constant(.workspace),
                             openRuntimeSection: { mode in
                                 showingOperations = false
                                 if model.processViewMode == mode { model.refresh() }
@@ -146,11 +157,18 @@ struct MenuContentView: View {
         case .agents, .dev, .ports, .activity:
             showingSettings = false
             showingOperations = false
+            showingSpending = false
         case .operations:
             showingSettings = false
+            showingSpending = false
             showingOperations = true
+        case .spending:
+            showingSettings = false
+            showingOperations = false
+            showingSpending = true
         case .settings:
             showingOperations = false
+            showingSpending = false
             showingSettings = true
         }
         model.requestedDestination = nil
@@ -159,7 +177,7 @@ struct MenuContentView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(showingSettings ? "Settings" : showingOperations ? "Operations" : workspaceTitle)
+                Text(showingSettings ? "Settings" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
                     .font(.system(size: 18, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(WorkspaceStyle.ink)
@@ -177,7 +195,9 @@ struct MenuContentView: View {
 
             Spacer(minLength: 8)
 
-            if showingOperations {
+            if showingSpending {
+                SpendingHeaderActions(model: operationsModel)
+            } else if showingOperations {
                 if operationsModel.busy {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
@@ -187,15 +207,6 @@ struct MenuContentView: View {
                     }
                     .accessibilityLabel("Reading")
                 }
-                WorkspaceSegmentedControl(
-                    options: OperationsView.Section.allCases,
-                    selection: $operationsSection,
-                    title: \.rawValue,
-                    horizontalPadding: 13,
-                    height: 26,
-                    trackColor: WorkspaceStyle.surfaceRail,
-                    activeColor: WorkspaceStyle.selected
-                )
             } else if !showingSettings {
                 if !showingOperations && model.processViewMode == .activity {
                     WorkspaceSegmentedControl(
@@ -219,6 +230,13 @@ struct MenuContentView: View {
     }
 
     private var headerCountText: String? {
+        if showingSpending {
+            let count = operationsModel.activeConfiguredProviders.count
+                + (operationsModel.billing != nil ? 1 : 0)
+                + (operationsModel.focusBilling != nil ? 1 : 0)
+                + operationsModel.spendingConfig.subscriptions.filter(\.isEnabled).count
+            return count > 0 ? "\(count) \(count == 1 ? "source" : "sources")" : nil
+        }
         guard !showingSettings && !showingOperations, model.activeScanCompletedAt != nil else { return nil }
         switch model.processViewMode {
         case .agents:
@@ -279,12 +297,13 @@ struct MenuContentView: View {
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(ProcessViewMode.allCases) { mode in
-                let selected = !showingSettings && !showingOperations && model.processViewMode == mode
+                let selected = !showingSettings && !showingOperations && !showingSpending && model.processViewMode == mode
                 let route = navigationRoute(for: mode)
                 Button {
                     searchFocused = false
                     showingSettings = false
                     showingOperations = false
+                    showingSpending = false
                     if model.processViewMode != mode { model.processViewMode = mode }
                 } label: {
                     navLabel(mode.title, symbol: route.symbol, shortcut: route.hint, selected: selected)
@@ -297,14 +316,33 @@ struct MenuContentView: View {
             Button {
                 searchFocused = false
                 showingSettings = false
+                showingSpending = false
                 showingOperations = true
             } label: {
-                navLabel("Operations", symbol: "chart.bar.xaxis", shortcut: "⌘5", selected: showingOperations)
+                navLabel("Workspace", symbol: "arrow.triangle.branch", shortcut: "⌘5", selected: showingOperations)
             }
             .buttonStyle(WorkspaceButton(selected: showingOperations))
             .keyboardShortcut("5", modifiers: .command)
             .accessibilityAddTraits(showingOperations ? .isSelected : [])
             .accessibilityIdentifier("workspace.operations-tab")
+
+            Button {
+                searchFocused = false
+                showingSettings = false
+                showingOperations = false
+                showingSpending = true
+            } label: {
+                navLabel(
+                    "Spending",
+                    symbol: showingSpending ? "chart.pie.fill" : "chart.pie",
+                    shortcut: "⌘6",
+                    selected: showingSpending
+                )
+            }
+            .buttonStyle(WorkspaceButton(selected: showingSpending))
+            .keyboardShortcut("6", modifiers: .command)
+            .accessibilityAddTraits(showingSpending ? .isSelected : [])
+            .accessibilityIdentifier("workspace.spending-tab")
 
             Spacer(minLength: 12)
 
@@ -312,6 +350,7 @@ struct MenuContentView: View {
                 searchFocused = false
                 showingSettings = false
                 showingOperations = false
+                showingSpending = false
                 model.processViewMode = .activity
             }
             .padding(.bottom, 6)
@@ -319,6 +358,7 @@ struct MenuContentView: View {
             Button {
                 searchFocused = false
                 showingOperations = false
+                showingSpending = false
                 showingSettings.toggle()
             } label: {
                 navLabel(

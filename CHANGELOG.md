@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0
+
+- Promoted **Spending** (`⌘6`) to its own top-level sidebar tab and streamlined **Workspace** (`⌘5`) into a dedicated Git, runtime, and delivery view without duplicate cloud/billing cards.
+- Built a configurable FinOps dashboard with native infographics: Hero Burn & Pace strip with budget gauge, interactive Category Share donut chart, Daily Spend & Top Services bar charts (with Cloud Run and Gemini breakdowns), and expandable connected service rows.
+- Added verified read-only Billing, Credit, Quota, and Usage API integrations for **20 developer & AI services** (OpenAI, Anthropic, OpenRouter, DeepSeek, xAI, fal.ai, ElevenLabs, Firecrawl, Tavily, Vercel FOCUS JSONL, Cloudflare, Railway GraphQL, DigitalOcean, Supabase, Neon, Resend, GitHub Billing, Cursor Team, PostHog US/EU, Stripe Fees), alongside Google Cloud CSV/BigQuery, FOCUS CSV, and customizable fixed monthly subscriptions (Cursor Pro, Claude Max, ChatGPT Pro, Vercel Pro, Supabase Pro, etc.) with macOS Keychain storage.
+- Redesigned the quick popover system strip into a balanced 3-column CPU, RAM, and Swap micro-meter bar, normalized row CPU to the 0–100% host scale (preventing 4-digit wraps), sized the list cleanly to 6 rows, removed the non-native `×` header and footer sparkle buttons, and softened the search focus ring.
+
 ## 0.14.0
 
 - Put **Dev** first (`⌘1`) as the default primary tab followed by **Agents** (`⌘2`), **Ports** (`⌘3`), **Activity** (`⌘4`), and **Operations** (`⌘5`).

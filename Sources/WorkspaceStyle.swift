@@ -329,7 +329,12 @@ struct WorkspaceFilterField: View {
         .overlay {
             if focus.wrappedValue {
                 RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
-                    .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor).opacity(0.65), lineWidth: 1)
+                    .strokeBorder(
+                        contrast == .increased
+                            ? Color(nsColor: .keyboardFocusIndicatorColor)
+                            : Color.primary.opacity(0.20),
+                        lineWidth: 1
+                    )
                     .allowsHitTesting(false)
             }
         }

@@ -94,12 +94,12 @@ struct QuickAppsView: View {
         "com.apple.notificationcenterui", "com.apple.spotlight", "com.apple.securityagent"
     ]
     private static let coreServicesPath = "/System/Library/CoreServices/"
-    private static let rowHeight: CGFloat = 50
-    private static let childRowHeight: CGFloat = 36
+    private static let rowHeight: CGFloat = 52
+    private static let childRowHeight: CGFloat = 34
     private static let confirmationHeight: CGFloat = 64
-    static let width: CGFloat = 384
-    static let maxBodyHeight: CGFloat = 340
-    static let maxChromeHeight: CGFloat = 200
+    static let width: CGFloat = 388
+    static let maxBodyHeight: CGFloat = 315 // Exact 6 * 52pt rows + 5 * 0.5pt separators
+    static let maxChromeHeight: CGFloat = 216
 
     init(model: AppModel, focusRequest: QuickAppsFocus, maximumBodyHeight: CGFloat,
          onSizeChange: @escaping (CGSize) -> Void, onOpenWorkspace: @escaping () -> Void,
@@ -203,12 +203,17 @@ struct QuickAppsView: View {
 
             HStack(spacing: 6) {
                 Button(action: onOpenWorkspace) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("Open PortsKiller")
-                        Spacer()
+                        Spacer(minLength: 4)
+                        if model.graphSnapshot.allPortsCount > 0 {
+                            Text(verbatim: "\(model.graphSnapshot.allPortsCount) ports")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                        }
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
                     }
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
@@ -217,27 +222,6 @@ struct QuickAppsView: View {
                 }
                 .buttonStyle(WorkspaceButton(restingFill: true))
                 .accessibilityIdentifier("quick-apps.workspace")
-
-                if let reclaimNode = model.graphSnapshot.reclaimCandidates(limit: 1).first {
-                    Button {
-                        if let plan = model.graphSnapshot.cascadePlan(for: reclaimNode.pid) {
-                            confirmCascadePlan = plan
-                            mode = .processes
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("Reclaim")
-                        }
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.caution)
-                        .padding(.horizontal, 9)
-                        .frame(height: 32)
-                    }
-                    .buttonStyle(WorkspaceButton(restingFill: true))
-                    .help("Review \(reclaimNode.name) (\(formatCompactMemory(reclaimNode.rolledMemoryBytes)))")
-                }
 
                 Button(action: onOpenPrompts) {
                     Image(systemName: "repeat")
@@ -307,73 +291,84 @@ struct QuickAppsView: View {
     }
 
     private var telemetryStrip: some View {
+        let cpuVal = model.systemResources.cpuPercent ?? 0
         let cpuText = model.systemResources.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--"
         let ramUsedGB = Double(model.systemResources.memoryUsedBytes) / 1_073_741_824
         let ramTotalGB = Double(model.systemResources.memoryTotalBytes) / 1_073_741_824
         let ramText = String(format: "%.0f/%.0f GB", ramUsedGB, ramTotalGB)
-        let swapUsed = model.systemResources.swap.flatMap { $0.isActive ? $0.usedBytes : nil }
-        let portCount = model.graphSnapshot.allPortsCount
+        let swapUsed = model.systemResources.swap?.usedBytes ?? 0
+        let swapRatio = model.systemResources.swap.map { $0.totalBytes > 0 ? Double($0.usedBytes) / Double($0.totalBytes) : 0 } ?? 0
+        let swapText = swapUsed > 0 ? formatCompactMemory(swapUsed) : "0 B"
+
         return HStack(spacing: 12) {
-            telemetryItem("CPU", cpuText, tint: WorkspaceStyle.cpuHeatColor(percent: model.systemResources.cpuPercent ?? 0))
-            telemetryItem("RAM", ramText, tint: model.systemResources.memoryPercent >= 85 ? WorkspaceStyle.negative : (model.systemResources.memoryPercent >= 70 ? WorkspaceStyle.caution : WorkspaceStyle.inkPrimary))
-            if let swapUsed {
-                let ratio = model.systemResources.swap.map { $0.totalBytes > 0 ? Double($0.usedBytes) / Double($0.totalBytes) : 0 } ?? 0
-                telemetryItem("Swap", formatCompactMemory(swapUsed), tint: ratio >= 0.85 ? WorkspaceStyle.negative : WorkspaceStyle.caution)
-            }
-            Spacer(minLength: 4)
-            if portCount > 0 {
-                Button {
-                    model.navigate(to: .ports)
-                    onOpenWorkspace()
-                } label: {
-                    Text(verbatim: "\(portCount) \(portCount == 1 ? "port" : "ports")")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(WorkspaceStyle.portAccent)
-                }
-                .buttonStyle(.plain)
-                .help("Open Listening Ports")
-            }
+            telemetryMeter(
+                label: "CPU",
+                value: cpuText,
+                fraction: min(max(cpuVal / 100, 0), 1),
+                barTint: cpuVal >= 85 ? WorkspaceStyle.negative : WorkspaceStyle.barFill
+            )
+            telemetryMeter(
+                label: "RAM",
+                value: ramText,
+                fraction: min(max(model.systemResources.memoryPercent / 100, 0), 1),
+                barTint: model.systemResources.memoryPercent >= 90 ? WorkspaceStyle.negative : (model.systemResources.memoryPercent >= 78 ? WorkspaceStyle.caution : WorkspaceStyle.barFill)
+            )
+            telemetryMeter(
+                label: "Swap",
+                value: swapText,
+                fraction: min(max(swapRatio, 0), 1),
+                barTint: swapRatio >= 0.85 ? WorkspaceStyle.negative : (swapRatio >= 0.60 ? WorkspaceStyle.caution : WorkspaceStyle.barFill)
+            )
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(height: 40)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+        )
     }
 
-    private func telemetryItem(_ label: String, _ value: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.subtleInk)
-            Text(verbatim: value)
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(tint)
+    private func telemetryMeter(label: String, value: String, fraction: Double, barTint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                Spacer(minLength: 2)
+                Text(verbatim: value)
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(WorkspaceStyle.track)
+                    Capsule(style: .continuous)
+                        .fill(barTint)
+                        .frame(width: fraction > 0.01 ? max(3, proxy.size.width * fraction) : 0)
+                }
+            }
+            .frame(height: 3)
+            .accessibilityHidden(true)
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var categoryPicker: some View {
-        HStack(spacing: 8) {
-            WorkspaceSegmentedControl(
-                options: Mode.allCases,
-                selection: $mode,
-                title: \.rawValue,
-                horizontalPadding: 10,
-                height: 26,
-                trackColor: WorkspaceStyle.surfaceRail,
-                activeColor: WorkspaceStyle.selected,
-                expand: true
-            )
-            .accessibilityIdentifier("quick-apps.category")
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(WorkspaceButton())
-            .accessibilityLabel("Close quick panel")
-            .accessibilityIdentifier("quick-apps.close")
-            .help("Close (Esc)")
-        }
+        WorkspaceSegmentedControl(
+            options: Mode.allCases,
+            selection: $mode,
+            title: \.rawValue,
+            horizontalPadding: 10,
+            height: 26,
+            trackColor: WorkspaceStyle.surfaceRail,
+            activeColor: WorkspaceStyle.selected,
+            expand: true
+        )
+        .accessibilityIdentifier("quick-apps.category")
     }
 
     private var search: some View {
@@ -470,7 +465,7 @@ struct QuickAppsView: View {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                         appRow(entry)
                         if index + 1 < entries.count {
-                            WorkspaceSeparator().padding(.leading, 40)
+                            WorkspaceSeparator().padding(.leading, 54)
                         }
                     }
                 }
@@ -489,7 +484,8 @@ struct QuickAppsView: View {
                 total += CGFloat(min(node.children.count, 5)) * Self.childRowHeight
             }
         }
-        return min(maximumBodyHeight, total)
+        total += CGFloat(max(0, entries.count - 1)) * 0.5
+        return min(maximumBodyHeight, ceil(total))
     }
 
     @ViewBuilder private var processesList: some View {
@@ -590,17 +586,18 @@ struct QuickAppsView: View {
             emptyLabel(processTerms.isEmpty ? "No user processes active" : "No matching processes")
         } else {
             let contentHeight = rows.reduce(CGFloat(0)) { $0 + ($1.depth == 0 ? Self.rowHeight : Self.childRowHeight) }
+                + CGFloat(max(0, rows.count - 1)) * 0.5
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
                         quickGraphRow(item.node, depth: item.depth)
                         if index + 1 < rows.count {
-                            WorkspaceSeparator().padding(.leading, item.depth == 0 ? 40 : 54)
+                            WorkspaceSeparator().padding(.leading, item.depth == 0 ? 54 : 62)
                         }
                     }
                 }
             }
-            .frame(height: min(maximumBodyHeight, contentHeight))
+            .frame(height: min(maximumBodyHeight, ceil(contentHeight)))
             .id(processQuery)
         }
     }
@@ -693,10 +690,12 @@ struct QuickAppsView: View {
                             model.navigateToPort(firstPort)
                             onOpenWorkspace()
                         }
-                    } else if node.rolledCPU >= 10 {
-                        Text(verbatim: "CPU \(formatCPU(node.rolledCPU))")
+                    } else if node.normalizedRolledCPUPercent >= 5 {
+                        Text(verbatim: "\(formatCPU(node.normalizedRolledCPUPercent)) CPU")
                             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: node.rolledCPU))
+                            .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: node.normalizedRolledCPUPercent))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -820,7 +819,7 @@ struct QuickAppsView: View {
         let hasChildren = (node?.children.isEmpty == false)
         let memoryBytes = node?.rolledMemoryBytes ?? 0
         let memoryMB = Double(memoryBytes) / 1_048_576
-        let cpuPercent = node?.rolledCPU ?? 0
+        let cpuPercent = node?.normalizedRolledCPUPercent ?? 0
         let orderedPorts: [Int] = {
             guard let node else { return [] }
             return node.listeningPorts.map(\.port) + node.rolledPorts.filter { p in !node.listeningPorts.contains(where: { $0.port == p }) }
@@ -855,7 +854,7 @@ struct QuickAppsView: View {
                 .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: entry.name)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.ink)
@@ -867,23 +866,28 @@ struct QuickAppsView: View {
                             Text(verbatim: "\(node.descendantCount + 1) proc")
                                 .font(.system(size: 11).monospacedDigit())
                                 .foregroundStyle(WorkspaceStyle.subtleInk)
-                        }
-                        if cpuPercent >= 5 {
-                            Text(verbatim: "CPU \(formatCPU(cpuPercent))")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: cpuPercent))
-                        } else if node == nil || (node?.descendantCount == 0 && orderedPorts.isEmpty) {
-                            Text("Idle")
-                                .font(.system(size: 11))
-                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         if let firstPort = orderedPorts.first {
                             PortJumpChip(port: firstPort) {
                                 model.navigateToPort(firstPort)
                                 onOpenWorkspace()
                             }
+                        } else if cpuPercent >= 3 {
+                            Text(verbatim: "\(formatCPU(cpuPercent)) CPU")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: cpuPercent))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        } else if node == nil || node?.descendantCount == 0 {
+                            Text("Idle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                                .lineLimit(1)
                         }
                     }
+                    .lineLimit(1)
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -900,7 +904,9 @@ struct QuickAppsView: View {
                     Text(verbatim: formatCompactMemory(memoryBytes))
                         .font(.system(size: 12, weight: memoryMB >= 2048 ? .semibold : .medium).monospacedDigit())
                         .foregroundStyle(WorkspaceStyle.memoryHeatColor(megabytes: memoryMB))
-                        .frame(minWidth: 52, alignment: .trailing)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 50, alignment: .trailing)
                 }
 
                 Button {

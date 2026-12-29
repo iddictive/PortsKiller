@@ -16,6 +16,7 @@ enum SelfTests {
         testMenuBarPresentationHasCleanMetrics()
         testProcessScannerClassifiesKnownServices()
         testWorkspaceGitGuardRejectsNonGitFolder()
+        testSpendingDecodersAndAggregator()
         testLiveScanProducesConsistentGraph()
 
         if failures.isEmpty {
@@ -221,6 +222,42 @@ enum SelfTests {
         expect(!OperationsWorkspaceSource.hasGitRepository(at: plainDir.path), "Plain folder without .git must not route to Git Operations")
         expect(OperationsWorkspaceSource.hasGitRepository(at: repoDir.path), "Git repo root must return true")
         expect(OperationsWorkspaceSource.hasGitRepository(at: nestedDir.path), "Nested folder inside Git repo must return true")
+    }
+
+    private static func testSpendingDecodersAndAggregator() {
+        let now = Date()
+        let anthropicJSON = Data("""
+        {"data":[{"starting_at":"2026-12-01T00:00:00Z","ending_at":"2026-12-02T00:00:00Z","results":[{"amount":"14250.50","currency":"USD","description":"Claude Opus"}]}],"has_more":false}
+        """.utf8)
+        let anthropic = try? OperationsProviderCosts.decodeAnthropic(anthropicJSON, start: now, fetchedAt: now)
+        expect(anthropic?.amount == Decimal(string: "142.505"), "Anthropic cents must divide by 100")
+
+        let xaiJSON = Data("""
+        {"total":{"val":"-15000"},"changes":[{"changeOrigin":"SPEND","amount":{"val":"-750"},"createdAt":"2026-12-10T10:00:00Z"}]}
+        """.utf8)
+        let xai = try? OperationsProviderCosts.decodeXAI(xaiJSON, start: now, fetchedAt: now)
+        expect(xai?.remainingBalance == Decimal(150), "xAI inverted-sign prepaid cents must decode to +150 USD")
+
+        let vercelJSONL = Data("""
+        {"BilledCost":12.5,"EffectiveCost":10.0,"Currency":"USD","ServiceCategory":"Serverless","ChargePeriodStart":"2026-12-02T00:00:00Z"}
+        {"BilledCost":5.0,"EffectiveCost":5.0,"Currency":"USD","ServiceCategory":"Bandwidth","ChargePeriodStart":"2026-12-03T00:00:00Z"}
+        """.utf8)
+        let vercel = try? OperationsProviderCosts.decodeVercel(vercelJSONL, start: now, fetchedAt: now)
+        expect(vercel?.amount == Decimal(15), "Vercel JSONL EffectiveCost sum must be 15 USD")
+        expect(vercel?.dailyBuckets.count == 2, "Vercel JSONL must populate 2 daily buckets")
+
+        let firecrawlJSON = Data("""
+        {"success":true,"data":{"remainingCredits":400,"planCredits":1000}}
+        """.utf8)
+        let fc = try? OperationsProviderCosts.decodeFirecrawl(firecrawlJSON, fetchedAt: now)
+        expect(fc?.quotaUsed == 600 && fc?.quotaLimit == 1000, "Firecrawl credit quota must decode cleanly")
+
+        var reports: [OperationsCostProvider: OperationsProviderCostSnapshot] = [:]
+        if let vercel { reports[.vercel] = vercel }
+        if let fc { reports[.firecrawl] = fc }
+        let subs = [SpendingSubscription(name: "Cursor Pro", category: .devTools, monthlyAmount: 20, currency: "USD")]
+        let summary = SpendingAggregator.summarize(providerReports: reports, cloudBilling: nil, focusBilling: nil, subscriptions: subs)
+        expect(summary.totalMonthlyUSD == Decimal(35), "Aggregator must sum USD spend + plans without mixing non-USD credits")
     }
 
     private static func testLiveScanProducesConsistentGraph() {

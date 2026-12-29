@@ -158,6 +158,14 @@ struct ProcessNode: Identifiable, Equatable, Sendable {
 
     var selfMemoryMegabytes: Double { Double(selfMemoryBytes) / 1_048_576 }
     var rolledMemoryMegabytes: Double { Double(rolledMemoryBytes) / 1_048_576 }
+    var normalizedSelfCPUPercent: Double {
+        let cores = Double(max(1, ProcessInfo.processInfo.activeProcessorCount))
+        return min(max(selfCPU / cores, 0), 100)
+    }
+    var normalizedRolledCPUPercent: Double {
+        let cores = Double(max(1, ProcessInfo.processInfo.activeProcessorCount))
+        return min(max(rolledCPU / cores, 0), 100)
+    }
     var hasChildren: Bool { !children.isEmpty }
     var isOrphanListener: Bool {
         !listeningPorts.isEmpty && parentPID == 1 && (role == .devServer || role == .tool)

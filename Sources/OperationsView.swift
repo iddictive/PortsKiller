@@ -12,11 +12,24 @@ final class OperationsModel: ObservableObject {
     @Published private(set) var repository: OperationsRepositorySnapshot?
     @Published private(set) var github: OperationsGitHubSnapshot?
     @Published private(set) var providerReports: [OperationsCostProvider: OperationsProviderCostSnapshot] = [:]
+    @Published private(set) var providerErrors: [OperationsCostProvider: String] = [:]
+    @Published var spendingConfig: SpendingConfiguration = SpendingConfiguration()
+    @Published var openSpendingCatalogRequest = 0
     @Published private(set) var cloudProjects: [OperationsCloudProject]?
+
+    func requestOpenSpendingCatalog() {
+        openSpendingCatalogRequest &+= 1
+    }
     @Published private(set) var lastRefreshWasExport = false
     @Published private(set) var busy = false
     @Published private(set) var issue: String?
     private var loaded = false
+
+    var activeConfiguredProviders: [OperationsCostProvider] {
+        OperationsCostProvider.allCases.filter {
+            spendingConfig.isEnabled($0) || OperationsProviderCosts.configured($0) || providerReports[$0] != nil
+        }
+    }
 
     private static func savedReport(_ file: String = "report.json") throws -> URL {
         let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -27,6 +40,11 @@ final class OperationsModel: ObservableObject {
     func loadSaved() {
         guard !loaded else { return }
         loaded = true
+        spendingConfig = SpendingConfiguration.load()
+        let cached = SpendingConfiguration.loadCachedReports()
+        if !cached.isEmpty {
+            providerReports.merge(cached) { current, _ in current }
+        }
         do {
             billing = try Self.readLocal(OperationsBillingSnapshot.self, file: "report.json")
             focusBilling = try Self.readLocal(OperationsFocusCostSnapshot.self, file: "focus.json")
@@ -141,7 +159,101 @@ final class OperationsModel: ObservableObject {
     }
 
     func refreshProvider(_ provider: OperationsCostProvider, token: String? = nil) {
-        perform { self.providerReports[provider] = try await OperationsProviderCosts.fetch(provider, token: token) }
+        let scope = spendingConfig.scopeID(for: provider)
+        perform {
+            do {
+                let snapshot = try await OperationsProviderCosts.fetch(provider, token: token, scopeID: scope)
+                self.providerReports[provider] = snapshot
+                self.providerErrors[provider] = nil
+                self.spendingConfig.setEnabled(true, for: provider)
+                try? self.spendingConfig.save()
+                try? SpendingConfiguration.saveCachedReports(self.providerReports)
+            } catch {
+                self.providerErrors[provider] = error.localizedDescription
+                throw error
+            }
+        }
+    }
+
+    func connectProvider(
+        _ provider: OperationsCostProvider,
+        token: String?,
+        saveToKeychain: Bool,
+        scopeID: String?,
+        monthlyBudget: Decimal?
+    ) {
+        if let token, !token.isEmpty, saveToKeychain {
+            OperationsKeychain.saveToken(token, for: provider)
+        }
+        spendingConfig.setScopeID(scopeID, for: provider)
+        spendingConfig.setBudget(monthlyBudget, for: provider)
+        spendingConfig.setEnabled(true, for: provider)
+        try? spendingConfig.save()
+        refreshProvider(provider, token: saveToKeychain ? nil : token)
+    }
+
+    func disconnectProvider(_ provider: OperationsCostProvider) {
+        OperationsKeychain.deleteToken(for: provider)
+        spendingConfig.setEnabled(false, for: provider)
+        spendingConfig.setScopeID(nil, for: provider)
+        spendingConfig.setBudget(nil, for: provider)
+        providerReports.removeValue(forKey: provider)
+        providerErrors.removeValue(forKey: provider)
+        try? spendingConfig.save()
+        try? SpendingConfiguration.saveCachedReports(providerReports)
+    }
+
+    func refreshAllConfiguredProviders() {
+        let targets = activeConfiguredProviders
+        guard !targets.isEmpty, !busy else { return }
+        busy = true
+        issue = nil
+        let scopes = spendingConfig.scopeIDs
+        Task {
+            defer { busy = false }
+            let results = await withTaskGroup(of: (OperationsCostProvider, Result<OperationsProviderCostSnapshot, Error>).self) { group in
+                for provider in targets {
+                    let scope = scopes[provider.rawValue]
+                    group.addTask {
+                        do {
+                            let snap = try await OperationsProviderCosts.fetch(provider, token: nil, scopeID: scope)
+                            return (provider, .success(snap))
+                        } catch {
+                            return (provider, .failure(error))
+                        }
+                    }
+                }
+                var collected: [(OperationsCostProvider, Result<OperationsProviderCostSnapshot, Error>)] = []
+                for await item in group { collected.append(item) }
+                return collected
+            }
+            for (provider, outcome) in results {
+                switch outcome {
+                case let .success(snap):
+                    self.providerReports[provider] = snap
+                    self.providerErrors[provider] = nil
+                case let .failure(error):
+                    self.providerErrors[provider] = error.localizedDescription
+                }
+            }
+            try? SpendingConfiguration.saveCachedReports(self.providerReports)
+        }
+    }
+
+    func addSubscription(_ subscription: SpendingSubscription) {
+        spendingConfig.subscriptions.append(subscription)
+        try? spendingConfig.save()
+    }
+
+    func toggleSubscription(id: UUID) {
+        guard let idx = spendingConfig.subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        spendingConfig.subscriptions[idx].isEnabled.toggle()
+        try? spendingConfig.save()
+    }
+
+    func removeSubscription(id: UUID) {
+        spendingConfig.subscriptions.removeAll { $0.id == id }
+        try? spendingConfig.save()
     }
 
     #if DEBUG
@@ -152,6 +264,7 @@ final class OperationsModel: ObservableObject {
         repository: OperationsRepositorySnapshot? = nil,
         github: OperationsGitHubSnapshot? = nil,
         providerReports: [OperationsCostProvider: OperationsProviderCostSnapshot] = [:],
+        spendingConfig: SpendingConfiguration = SpendingConfiguration(),
         cloudProjects: [OperationsCloudProject]? = nil,
         lastRefreshWasExport: Bool = false,
         issue: String? = nil
@@ -163,6 +276,7 @@ final class OperationsModel: ObservableObject {
         self.repository = repository
         self.github = github
         self.providerReports = providerReports
+        self.spendingConfig = spendingConfig
         self.cloudProjects = cloudProjects
         self.lastRefreshWasExport = lastRefreshWasExport
         self.issue = issue

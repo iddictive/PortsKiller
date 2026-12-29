@@ -263,7 +263,7 @@ struct ProcessTreeRowView: View {
 
     private var indent: CGFloat { CGFloat(min(depth, 4)) * 20 }
     // Keep rolled-up totals stable on parent rows so RAM↓ sort order never jumps visually on expand.
-    private var displayCPU: Double { node.hasChildren ? node.rolledCPU : node.selfCPU }
+    private var displayCPU: Double { node.hasChildren ? node.normalizedRolledCPUPercent : node.normalizedSelfCPUPercent }
     private var displayMemory: UInt64 { node.hasChildren ? node.rolledMemoryBytes : node.selfMemoryBytes }
     private var displayMemoryMB: Double { Double(displayMemory) / 1_048_576 }
 
@@ -497,14 +497,15 @@ struct SidebarResourceCard: View {
     }
 
     private var ramTint: Color {
-        if resources.memoryPercent >= 88 { return WorkspaceStyle.negative }
-        if resources.memoryPercent >= 72 { return WorkspaceStyle.caution }
-        return WorkspaceStyle.accentBlue
+        if resources.memoryPercent >= 90 { return WorkspaceStyle.negative }
+        if resources.memoryPercent >= 78 { return WorkspaceStyle.caution }
+        return WorkspaceStyle.barFill
     }
 
     private var swapTint: Color {
         if swapFraction >= 0.85 { return WorkspaceStyle.negative }
-        return WorkspaceStyle.caution
+        if swapFraction >= 0.60 { return WorkspaceStyle.caution }
+        return WorkspaceStyle.barFill
     }
 
     var body: some View {
