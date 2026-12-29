@@ -15,6 +15,7 @@ enum SelfTests {
         testCascadeStopSeparatesProtectedChildren()
         testMenuBarPresentationHasCleanMetrics()
         testProcessScannerClassifiesKnownServices()
+        testWorkspaceGitGuardRejectsNonGitFolder()
         testLiveScanProducesConsistentGraph()
 
         if failures.isEmpty {
@@ -204,6 +205,22 @@ enum SelfTests {
         expect(sample == .localService, "codex-hooks-rs must classify as localService, got \(sample)")
         let lsp = scanner.classifyForTest(combined: "/Applications/Antigravity.app/Contents/Resources/bin/language_server", cwd: nil)
         expect(lsp == .localService, "language_server must classify as localService, got \(lsp)")
+    }
+
+    private static func testWorkspaceGitGuardRejectsNonGitFolder() {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("PortsKiller-git-guard-\(UUID().uuidString)", isDirectory: true)
+        let plainDir = base.appendingPathComponent("scratch", isDirectory: true)
+        let repoDir = base.appendingPathComponent("repo", isDirectory: true)
+        let nestedDir = repoDir.appendingPathComponent("apps/web", isDirectory: true)
+        try? fm.createDirectory(at: plainDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: repoDir.appendingPathComponent(".git", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        expect(!OperationsWorkspaceSource.hasGitRepository(at: plainDir.path), "Plain folder without .git must not route to Git Operations")
+        expect(OperationsWorkspaceSource.hasGitRepository(at: repoDir.path), "Git repo root must return true")
+        expect(OperationsWorkspaceSource.hasGitRepository(at: nestedDir.path), "Nested folder inside Git repo must return true")
     }
 
     private static func testLiveScanProducesConsistentGraph() {

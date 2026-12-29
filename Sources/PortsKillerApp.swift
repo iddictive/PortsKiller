@@ -109,13 +109,13 @@ struct MenuBarIcon: View {
     var hasCriticalAnomaly = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 4.5) {
+        HStack(alignment: .center, spacing: 4) {
             Image(nsImage: MenuBarStatusGlyph.image)
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 15.5, height: 15.5)
-                .foregroundStyle(.primary)
+                .frame(width: 15, height: 15)
+                .foregroundStyle(glyphTint)
 
             statusContent
 
@@ -144,9 +144,6 @@ struct MenuBarIcon: View {
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(metricTint)
             }
-            if showsPressureBar {
-                MenuBarLoadBar(level: pressureLevel, tint: pressureBarTint)
-            }
         }
     }
 
@@ -155,47 +152,30 @@ struct MenuBarIcon: View {
         return min(max(Double(swap.usedBytes) / Double(swap.totalBytes), 0), 1)
     }
 
-    private var isSwapElevated: Bool {
-        guard let swap = resources.swap, swap.isActive else { return false }
-        return swapRatio >= 0.60 || swap.usedBytes >= 2 * 1_073_741_824
-    }
-
     private var isSwapCritical: Bool {
         guard let swap = resources.swap, swap.isActive else { return false }
         return swapRatio >= 0.85 || swap.usedBytes >= 3_584 * 1_048_576
     }
 
-    private var showsPressureBar: Bool {
-        metric != .iconOnly || isSwapElevated || hasCriticalAnomaly || hasWarning
+    private var isMemoryStressed: Bool {
+        resources.memoryPercent >= 85 || isSwapCritical
     }
 
-    private var pressureLevel: Double {
-        switch metric {
-        case .cpu:
-            let cpu = (resources.cpuPercent ?? 0) / 100
-            return max(cpu, isSwapElevated ? swapRatio : 0)
-        case .ram:
-            return max(resources.memoryPercent / 100, isSwapElevated ? swapRatio : 0)
-        case .iconOnly:
-            return max(resources.memoryPercent / 100, swapRatio)
-        }
-    }
-
-    private var metricTint: Color {
-        if hasCriticalAnomaly || isSwapCritical || resources.memoryPercent >= 92 {
+    private var glyphTint: Color {
+        if hasCriticalAnomaly || resources.memoryPercent >= 92 || isSwapCritical {
             return WorkspaceStyle.negative
         }
         return .primary
     }
 
-    private var pressureBarTint: Color {
-        if hasCriticalAnomaly || isSwapCritical || resources.memoryPercent >= 92 {
+    private var metricTint: Color {
+        if hasCriticalAnomaly || resources.memoryPercent >= 92 || isSwapCritical {
             return WorkspaceStyle.negative
         }
-        if isSwapElevated || resources.memoryPercent >= 80 || anomalyCount > 0 || hasWarning {
+        if isMemoryStressed {
             return WorkspaceStyle.caution
         }
-        return Color.primary.opacity(0.75)
+        return .primary
     }
 
     private var presentation: MenuBarStatusPresentation {

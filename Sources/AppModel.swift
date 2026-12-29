@@ -60,7 +60,7 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var isWorkspaceScanPaused = false
     @Published private(set) var isOperationsRuntimeRefreshing = false
-    @Published var processViewMode: ProcessViewMode = .agents {
+    @Published var processViewMode: ProcessViewMode = .dev {
         didSet { if processViewMode != oldValue { refreshAutomatically() } }
     }
     @Published var requestedDestination: WorkspaceDestination?
@@ -94,8 +94,12 @@ final class AppModel: ObservableObject {
 
     func navigateToWorkspace(path: String) {
         let url = URL(fileURLWithPath: path, isDirectory: true)
-        requestedWorkspaceURL = url
-        navigate(to: .operations)
+        if OperationsWorkspaceSource.hasGitRepository(at: path) {
+            requestedWorkspaceURL = url
+            navigate(to: .operations)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
 
     func requestCascadeStop(pid: Int32) {

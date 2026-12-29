@@ -11,7 +11,7 @@ final class QuickAppsFocus: ObservableObject {
     func focusSearch() { request &+= 1 }
 }
 
-/// The status item's transient launcher for regular apps and observed local processes.
+/// The status item's transient launcher for running apps (with live RAM & activity) and expandable process trees.
 @MainActor
 struct QuickAppsView: View {
     @ObservedObject var model: AppModel
@@ -24,10 +24,13 @@ struct QuickAppsView: View {
 
     @QuickAppsState private var apps: [Entry]
     @AppStorage("QuickApps.mode") private var mode: Mode = .apps
+    @AppStorage("QuickApps.showSystem") private var showSystemProcesses = false
     @QuickAppsState private var appQuery = ""
     @QuickAppsState private var processQuery = ""
+    @QuickAppsState private var appSort: AppSort = .ram
     @QuickAppsState private var processKind: ActivityProcessKind?
     @QuickAppsState private var processSort: QuickSort = .ram
+    @QuickAppsState private var expandedAppPIDs: Set<Int32> = []
     @QuickAppsState private var expandedPIDs: Set<Int32> = []
     @QuickAppsState private var confirmStop: ActivityProcess?
     @QuickAppsState private var confirmCascadePlan: CascadeStopPlan?
@@ -39,6 +42,13 @@ struct QuickAppsView: View {
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+
+    private enum AppSort: String, CaseIterable, Identifiable {
+        case ram = "RAM"
+        case cpu = "CPU"
+        case name = "Name"
+        var id: Self { self }
+    }
 
     private enum QuickSort: String, CaseIterable, Identifiable {
         case ram = "RAM"
@@ -84,12 +94,12 @@ struct QuickAppsView: View {
         "com.apple.notificationcenterui", "com.apple.spotlight", "com.apple.securityagent"
     ]
     private static let coreServicesPath = "/System/Library/CoreServices/"
-    private static let rowHeight: CGFloat = 48
-    private static let childRowHeight: CGFloat = 38
+    private static let rowHeight: CGFloat = 50
+    private static let childRowHeight: CGFloat = 36
     private static let confirmationHeight: CGFloat = 64
-    static let width: CGFloat = 388
+    static let width: CGFloat = 384
     static let maxBodyHeight: CGFloat = 340
-    static let maxChromeHeight: CGFloat = 210
+    static let maxChromeHeight: CGFloat = 200
 
     init(model: AppModel, focusRequest: QuickAppsFocus, maximumBodyHeight: CGFloat,
          onSizeChange: @escaping (CGSize) -> Void, onOpenWorkspace: @escaping () -> Void,
@@ -107,11 +117,40 @@ struct QuickAppsView: View {
     private var appTerms: [Substring] { appQuery.split(whereSeparator: \.isWhitespace) }
     private var processTerms: [Substring] { processQuery.split(whereSeparator: \.isWhitespace) }
 
+    private func graphNode(for app: Entry) -> ProcessNode? {
+        model.graphSnapshot.node(forAppPID: app.id.pid, bundlePath: app.bundleURL.path)
+    }
+
     private var matchedApps: [Entry] {
-        apps.filter { app in
+        let filtered = apps.filter { app in
             appTerms.allSatisfy { term in
-                app.name.localizedStandardContains(String(term))
-                    || (app.application.bundleIdentifier ?? "").localizedStandardContains(String(term))
+                let text = String(term)
+                if let port = Int(text), let node = graphNode(for: app) {
+                    return node.pid == port || node.rolledPorts.contains(port)
+                }
+                return app.name.localizedStandardContains(text)
+                    || (app.application.bundleIdentifier ?? "").localizedStandardContains(text)
+            }
+        }
+        return filtered.sorted { lhs, rhs in
+            let lNode = graphNode(for: lhs)
+            let rNode = graphNode(for: rhs)
+            switch appSort {
+            case .ram:
+                let lMem = lNode?.rolledMemoryBytes ?? 0
+                let rMem = rNode?.rolledMemoryBytes ?? 0
+                if lMem != rMem { return lMem > rMem }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .cpu:
+                let lCPU = lNode?.rolledCPU ?? 0
+                let rCPU = rNode?.rolledCPU ?? 0
+                if lCPU != rCPU { return lCPU > rCPU }
+                let lMem = lNode?.rolledMemoryBytes ?? 0
+                let rMem = rNode?.rolledMemoryBytes ?? 0
+                if lMem != rMem { return lMem > rMem }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .name:
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
         }
     }
@@ -149,9 +188,10 @@ struct QuickAppsView: View {
             telemetryStrip
             HStack(spacing: 6) {
                 search
-                if mode == .processes {
-                    processSortPicker
-                    processTypePicker
+                if mode == .apps {
+                    appSortMenu
+                } else {
+                    processOptionsMenu
                 }
             }
 
@@ -182,6 +222,7 @@ struct QuickAppsView: View {
                     Button {
                         if let plan = model.graphSnapshot.cascadePlan(for: reclaimNode.pid) {
                             confirmCascadePlan = plan
+                            mode = .processes
                         }
                     } label: {
                         HStack(spacing: 4) {
@@ -203,6 +244,7 @@ struct QuickAppsView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                         .frame(width: 34, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(WorkspaceButton(restingFill: true))
                 .help("Repeat Prompts")
@@ -232,15 +274,14 @@ struct QuickAppsView: View {
         }
         .onAppear {
             reload()
-            if mode == .processes { model.refreshQuickActivity() }
-            // With Reduce Motion, AppKit may have finished before SwiftUI mounted.
+            model.refreshQuickActivity()
             if focusRequest.request != 0 { searchFocused = true }
         }
         .onChange(of: focusRequest.request) { _ in searchFocused = true }
-        .onChange(of: mode) { current in
+        .onChange(of: mode) { _ in
             confirmStop = nil
             confirmCascadePlan = nil
-            if current == .processes { model.refreshQuickActivity() }
+            model.refreshQuickActivity()
         }
         .onChange(of: processQuery) { _ in
             confirmStop = nil
@@ -250,8 +291,7 @@ struct QuickAppsView: View {
             confirmStop = nil
             confirmCascadePlan = nil
         }
-        .task(id: mode) {
-            guard mode == .processes else { return }
+        .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 guard !Task.isCancelled else { return }
@@ -268,7 +308,9 @@ struct QuickAppsView: View {
 
     private var telemetryStrip: some View {
         let cpuText = model.systemResources.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--"
-        let ramText = String(format: "%.0f%%", model.systemResources.memoryPercent)
+        let ramUsedGB = Double(model.systemResources.memoryUsedBytes) / 1_073_741_824
+        let ramTotalGB = Double(model.systemResources.memoryTotalBytes) / 1_073_741_824
+        let ramText = String(format: "%.0f/%.0f GB", ramUsedGB, ramTotalGB)
         let swapUsed = model.systemResources.swap.flatMap { $0.isActive ? $0.usedBytes : nil }
         let portCount = model.graphSnapshot.allPortsCount
         return HStack(spacing: 12) {
@@ -325,6 +367,7 @@ struct QuickAppsView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(WorkspaceButton())
             .accessibilityLabel("Close quick panel")
@@ -337,64 +380,71 @@ struct QuickAppsView: View {
         WorkspaceFilterField(
             query: mode == .apps ? $appQuery : $processQuery,
             focus: $searchFocused,
-            prompt: mode == .apps ? "Filter apps" : "Filter…",
-            label: mode == .apps ? "Filter running apps" : "Filter local processes by name, project, or PID",
+            prompt: mode == .apps ? "Filter apps or ports…" : "Filter processes, ports, or PID…",
+            label: mode == .apps ? "Filter running apps" : "Filter local processes by name, project, port, or PID",
             identifier: "quick-apps.search",
             height: 30,
             fillColor: WorkspaceStyle.surfaceInput
         )
     }
 
-    private var processSortPicker: some View {
+    private var appSortMenu: some View {
+        Menu {
+            Picker("Sort apps", selection: $appSort) {
+                ForEach(AppSort.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(appSort.rawValue)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                Image(systemName: appSort == .name ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 30)
+            .background(
+                WorkspaceStyle.surfaceInput,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Sort apps by \(appSort.rawValue)")
+    }
+
+    private var processOptionsMenu: some View {
         Menu {
             Picker("Sort by", selection: $processSort) {
                 ForEach(QuickSort.allCases) { option in
                     Text(option.rawValue).tag(option)
                 }
             }
-        } label: {
-            HStack(spacing: 3) {
-                Text(processSort.rawValue)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                Image(systemName: processSort == .name ? "arrow.up" : "arrow.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 30)
-            .background(
-                WorkspaceStyle.surfaceInput,
-                in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
-            )
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .accessibilityLabel("Sort processes")
-        .help("Sort by \(processSort.rawValue)")
-    }
-
-    private var processTypePicker: some View {
-        Menu {
-            Picker("Process type", selection: $processKind) {
-                Text("All types").tag(nil as ActivityProcessKind?)
+            Divider()
+            Toggle("Show macOS system daemons", isOn: $showSystemProcesses)
+            Divider()
+            Picker("Category filter", selection: $processKind) {
+                Text("Grouped tree (default)").tag(nil as ActivityProcessKind?)
                 ForEach(Self.processKinds, id: \.self) { kind in
                     Text(kind.title).tag(Optional(kind))
                 }
             }
         } label: {
             HStack(spacing: 4) {
-                Text(processKind?.title ?? "All")
+                Text(processKind?.title ?? processSort.rawValue)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                     .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                Image(systemName: processKind != nil ? "line.3.horizontal.decrease" : (processSort == .name ? "arrow.up" : "arrow.down"))
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(processKind != nil || showSystemProcesses ? WorkspaceStyle.accentBlue : WorkspaceStyle.mutedInk)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .frame(height: 30)
             .background(
                 WorkspaceStyle.surfaceInput,
@@ -405,10 +455,9 @@ struct QuickAppsView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .accessibilityLabel("Process type")
-        .accessibilityValue(processKind?.title ?? "All types")
+        .accessibilityLabel("Sort and filter processes")
         .accessibilityIdentifier("quick-processes.type")
-        .help(processKind.map { "Process type: \($0.title)" } ?? "Filter by process type")
+        .help("Sort order and process filter")
     }
 
     @ViewBuilder private var appsList: some View {
@@ -426,9 +475,21 @@ struct QuickAppsView: View {
                     }
                 }
             }
-            .frame(height: listHeight(entries))
+            .frame(height: appsListHeight(entries))
             .id(appQuery)
         }
+    }
+
+    private func appsListHeight(_ entries: [Entry]) -> CGFloat {
+        var total: CGFloat = 0
+        for entry in entries {
+            total += Self.rowHeight
+            if warnings[entry.id] != nil { total += 18 }
+            if expandedAppPIDs.contains(entry.id.pid), let node = graphNode(for: entry), !node.children.isEmpty {
+                total += CGFloat(min(node.children.count, 5)) * Self.childRowHeight
+            }
+        }
+        return min(maximumBodyHeight, total)
     }
 
     @ViewBuilder private var processesList: some View {
@@ -456,8 +517,9 @@ struct QuickAppsView: View {
                         confirmCascadePlan = nil
                         model.executeCascadeStop(plan)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(WorkspaceStyle.negative)
                 }
-                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
             .padding(10)
@@ -465,13 +527,6 @@ struct QuickAppsView: View {
                 WorkspaceStyle.surfaceInput,
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
-        }
-
-        if !model.graphSnapshot.anomalies.isEmpty && processTerms.isEmpty && processKind == nil {
-            SmartSignalsStrip(anomalies: model.graphSnapshot.anomalies, compact: true) { anomaly in
-                model.handleAnomaly(anomaly)
-                onOpenWorkspace()
-            }
         }
 
         if processKind != nil || model.graphSnapshot.roots.isEmpty {
@@ -490,6 +545,12 @@ struct QuickAppsView: View {
     private func matchingQuickTree() -> [FlattenedQuickNode] {
         let terms = processTerms
         let roots = model.graphSnapshot.sortedRoots(by: processSort.treeOrder, ascending: processSort == .name)
+            .filter { root in
+                if !terms.isEmpty || showSystemProcesses { return true }
+                // Hide read-only macOS background daemons in quick popover unless explicitly requested.
+                if root.role == .system && root.rolledPorts.isEmpty { return false }
+                return true
+            }
 
         func nodeMatches(_ node: ProcessNode) -> Bool {
             guard !terms.isEmpty else { return true }
@@ -526,7 +587,7 @@ struct QuickAppsView: View {
     @ViewBuilder private var graphProcessesList: some View {
         let rows = matchingQuickTree()
         if rows.isEmpty {
-            emptyLabel(processTerms.isEmpty ? "No local activity detected" : "No matching processes")
+            emptyLabel(processTerms.isEmpty ? "No user processes active" : "No matching processes")
         } else {
             let contentHeight = rows.reduce(CGFloat(0)) { $0 + ($1.depth == 0 ? Self.rowHeight : Self.childRowHeight) }
             ScrollView {
@@ -548,9 +609,9 @@ struct QuickAppsView: View {
         let isExpanded = expandedPIDs.contains(node.pid) || (!processTerms.isEmpty && node.hasChildren)
         let hovered = hoveredNodePID == node.pid
         let pendingAction = model.pendingLocalActions[node.pid]
-        let memory = isExpanded ? node.selfMemoryBytes : node.rolledMemoryBytes
+        let memory = node.hasChildren ? node.rolledMemoryBytes : node.selfMemoryBytes
         let memoryMB = Double(memory) / 1_048_576
-        let portsToShow = isExpanded
+        let orderedPorts = isExpanded
             ? node.listeningPorts.map(\.port)
             : (node.listeningPorts.map(\.port) + node.rolledPorts.filter { port in !node.listeningPorts.contains(where: { $0.port == port }) })
         let resolvedIcon = node.role == .system && (node.appBundlePath == nil || node.appBundlePath?.hasSuffix("loginwindow.app") == true)
@@ -568,7 +629,7 @@ struct QuickAppsView: View {
             )
         let indent = CGFloat(min(depth, 3)) * 16
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 7) {
             if depth > 0 {
                 Rectangle()
                     .fill(WorkspaceStyle.hairline)
@@ -604,36 +665,38 @@ struct QuickAppsView: View {
                 size: depth == 0 ? 22 : 18
             )
 
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(verbatim: node.name)
-                        .font(.system(size: depth == 0 ? 12.5 : 12, weight: depth == 0 ? .semibold : .medium))
-                        .foregroundStyle(WorkspaceStyle.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if node.hasChildren && !isExpanded {
-                        Text(verbatim: "\(node.descendantCount)")
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .padding(.horizontal, 4)
-                            .frame(height: 15)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                    }
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: node.name)
+                    .font(.system(size: depth == 0 ? 12.5 : 12, weight: depth == 0 ? .semibold : .medium))
+                    .foregroundStyle(WorkspaceStyle.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
                 HStack(spacing: 6) {
-                    Text(verbatim: "PID \(node.pid)")
-                        .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(WorkspaceStyle.subtleInk)
-                    if let firstPort = portsToShow.first {
+                    if node.hasChildren {
+                        Text(verbatim: "\(node.descendantCount) proc")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                    } else if let wsName = node.workspaceName {
+                        Text(verbatim: wsName)
+                            .font(.system(size: 11))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .lineLimit(1)
+                    } else {
+                        Text(verbatim: node.role.title)
+                            .font(.system(size: 11))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                    }
+
+                    if let firstPort = orderedPorts.first {
                         PortJumpChip(port: firstPort, isOrphan: node.isOrphanListener) {
                             model.navigateToPort(firstPort)
                             onOpenWorkspace()
                         }
-                    } else if let wsName = node.workspaceName {
-                        Text(verbatim: wsName)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .lineLimit(1)
+                    } else if node.rolledCPU >= 10 {
+                        Text(verbatim: "CPU \(formatCPU(node.rolledCPU))")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: node.rolledCPU))
                     }
                 }
             }
@@ -655,9 +718,9 @@ struct QuickAppsView: View {
             Spacer(minLength: 4)
 
             Text(verbatim: formatCompactMemory(memory))
-                .font(.system(size: 11.5, weight: memoryMB >= 2048 ? .semibold : .medium).monospacedDigit())
+                .font(.system(size: 12, weight: memoryMB >= 2048 ? .semibold : .medium).monospacedDigit())
                 .foregroundStyle(WorkspaceStyle.memoryHeatColor(megabytes: memoryMB))
-                .frame(width: 58, alignment: .trailing)
+                .frame(minWidth: 56, alignment: .trailing)
 
             if let pendingAction {
                 ProgressView()
@@ -676,12 +739,6 @@ struct QuickAppsView: View {
                 }
                 .buttonStyle(WorkspaceButton(destructive: true, cornerRadius: 6))
                 .help("Review and stop \(node.name)")
-            } else {
-                Image(systemName: "lock")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.disabledInk)
-                    .frame(width: 24, height: 24)
-                    .help(node.stopUnavailableReason ?? "Read-only process")
             }
         }
         .padding(.horizontal, 6)
@@ -692,14 +749,14 @@ struct QuickAppsView: View {
         )
         .onHover { hoveredNodePID = $0 ? node.pid : (hoveredNodePID == node.pid ? nil : hoveredNodePID) }
         .contextMenu {
-            Button("Show in Tree") {
+            Button("Show in Process Tree") {
                 model.navigateToProcess(pid: node.pid)
                 onOpenWorkspace()
             }
             if let wsRoot = node.workspaceRoot {
-                Button("Open Workspace") {
+                Button(OperationsWorkspaceSource.hasGitRepository(at: wsRoot) ? "Open Workspace" : "Reveal Folder in Finder") {
                     model.navigateToWorkspace(path: wsRoot)
-                    onOpenWorkspace()
+                    if OperationsWorkspaceSource.hasGitRepository(at: wsRoot) { onOpenWorkspace() }
                 }
             }
             if let firstPort = node.rolledPorts.first {
@@ -713,6 +770,7 @@ struct QuickAppsView: View {
                 NSPasteboard.general.setString(String(node.pid), forType: .string)
             }
         }
+        .help("PID \(node.pid) · CPU \(formatCPU(node.rolledCPU)) · RAM \(formatCompactMemory(memory))")
     }
 
     @ViewBuilder private var flatProcessesList: some View {
@@ -754,16 +812,39 @@ struct QuickAppsView: View {
             .padding(.horizontal, 8)
     }
 
-    private func listHeight(_ entries: [Entry]) -> CGFloat {
-        let extra = entries.reduce(0) { $0 + (warnings[$1.id] == nil ? 0 : 18) }
-        return min(maximumBodyHeight, Self.rowHeight * CGFloat(entries.count) + CGFloat(extra))
-    }
-
     private func appRow(_ entry: Entry) -> some View {
         let waiting = pending.contains(entry.id)
         let hovered = hoveredAppID == entry.id
+        let node = graphNode(for: entry)
+        let isExpanded = expandedAppPIDs.contains(entry.id.pid)
+        let hasChildren = (node?.children.isEmpty == false)
+        let memoryBytes = node?.rolledMemoryBytes ?? 0
+        let memoryMB = Double(memoryBytes) / 1_048_576
+        let cpuPercent = node?.rolledCPU ?? 0
+        let orderedPorts: [Int] = {
+            guard let node else { return [] }
+            return node.listeningPorts.map(\.port) + node.rolledPorts.filter { p in !node.listeningPorts.contains(where: { $0.port == p }) }
+        }()
+
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                if hasChildren {
+                    Button {
+                        if isExpanded { expandedAppPIDs.remove(entry.id.pid) }
+                        else { expandedAppPIDs.insert(entry.id.pid) }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .frame(width: 12, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse \(entry.name)" : "Expand \(entry.name)")
+                } else {
+                    Color.clear.frame(width: 12, height: 22)
+                }
+
                 Group {
                     if let icon = entry.application.icon {
                         Image(nsImage: icon).resizable().scaledToFit()
@@ -774,26 +855,66 @@ struct QuickAppsView: View {
                 .frame(width: 26, height: 26)
                 .accessibilityHidden(true)
 
-                Text(verbatim: entry.name)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: entry.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        if let node, node.descendantCount > 0 {
+                            Text(verbatim: "\(node.descendantCount + 1) proc")
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                        }
+                        if cpuPercent >= 5 {
+                            Text(verbatim: "CPU \(formatCPU(cpuPercent))")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: cpuPercent))
+                        } else if node == nil || (node?.descendantCount == 0 && orderedPorts.isEmpty) {
+                            Text("Idle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                        }
+                        if let firstPort = orderedPorts.first {
+                            PortJumpChip(port: firstPort) {
+                                model.navigateToPort(firstPort)
+                                onOpenWorkspace()
+                            }
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if hasChildren {
+                        if isExpanded { expandedAppPIDs.remove(entry.id.pid) }
+                        else { expandedAppPIDs.insert(entry.id.pid) }
+                    }
+                }
+                .layoutPriority(1)
+
+                Spacer(minLength: 6)
+
+                if memoryBytes > 0 {
+                    Text(verbatim: formatCompactMemory(memoryBytes))
+                        .font(.system(size: 12, weight: memoryMB >= 2048 ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(WorkspaceStyle.memoryHeatColor(megabytes: memoryMB))
+                        .frame(minWidth: 52, alignment: .trailing)
+                }
 
                 Button {
                     quit(entry)
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if waiting { ProgressView().controlSize(.mini) }
-                        Text(waiting ? "Quitting" : "Quit")
+                        Text(waiting ? "…" : "Quit")
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(waiting ? WorkspaceStyle.disabledInk : WorkspaceStyle.inkPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
+                    .padding(.horizontal, 9)
+                    .frame(height: 25)
                 }
                 .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
                 .disabled(waiting)
@@ -803,23 +924,58 @@ struct QuickAppsView: View {
             }
             .frame(height: Self.rowHeight)
 
+            if isExpanded, let node {
+                ForEach(node.sortedChildren(by: .ram, ascending: false).prefix(5)) { child in
+                    HStack(spacing: 6) {
+                        Rectangle()
+                            .fill(WorkspaceStyle.hairline)
+                            .frame(width: 1, height: 18)
+                            .padding(.leading, 22)
+                            .accessibilityHidden(true)
+                        Text(verbatim: child.name)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let port = child.rolledPorts.first {
+                            PortJumpChip(port: port) {
+                                model.navigateToPort(port)
+                                onOpenWorkspace()
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text(verbatim: formatCompactMemory(child.rolledMemoryBytes))
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.memoryHeatColor(megabytes: child.rolledMemoryMegabytes))
+                    }
+                    .frame(height: Self.childRowHeight)
+                    .padding(.trailing, 4)
+                }
+            }
+
             if let warning = warnings[entry.id] {
                 Text(verbatim: warning)
                     .font(.caption)
                     .foregroundStyle(WorkspaceStyle.caution)
                     .lineLimit(1)
                     .frame(height: 18, alignment: .topLeading)
-                    .padding(.leading, 36)
+                    .padding(.leading, 44)
                     .accessibilityIdentifier("quick-apps.quit-status.\(entry.id.pid)")
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .background(
             hovered ? WorkspaceStyle.rowHovered : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .onHover { hoveredAppID = $0 ? entry.id : (hoveredAppID == entry.id ? nil : hoveredAppID) }
         .contextMenu {
+            if let node {
+                Button("Show in Process Tree") {
+                    model.navigateToProcess(pid: node.pid)
+                    onOpenWorkspace()
+                }
+            }
             Button("Quit \(entry.name)") { quit(entry) }
                 .disabled(waiting)
             Button("Reveal in Finder") {
@@ -897,15 +1053,12 @@ struct QuickAppsView: View {
 
                 if process.resources.memoryBytes > 0 {
                     let heatColor = WorkspaceStyle.memoryHeatColor(megabytes: process.resources.memoryMegabytes)
-                    Text(verbatim: ByteCountFormatter.string(
-                        fromByteCount: Int64(clamping: process.resources.memoryBytes), countStyle: .memory
-                    ))
-                    .font(.system(size: 12, weight: process.resources.memoryMegabytes >= 2048 ? .semibold : .medium).monospacedDigit())
-                    .foregroundStyle(heatColor)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .frame(width: 68, alignment: .trailing)
-                    .help("Resident memory")
+                    Text(verbatim: formatCompactMemory(process.resources.memoryBytes))
+                        .font(.system(size: 12, weight: process.resources.memoryMegabytes >= 2048 ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(heatColor)
+                        .lineLimit(1)
+                        .frame(minWidth: 56, alignment: .trailing)
+                        .help("Resident memory")
                 }
 
                 if let pending {
@@ -929,14 +1082,6 @@ struct QuickAppsView: View {
                     .accessibilityHint("Review the process before sending a stop request.")
                     .accessibilityIdentifier("quick-processes.stop.\(process.id)")
                     .help("Review and stop \(process.name)")
-                } else {
-                    // Observation-only processes must never appear stoppable.
-                    Image(systemName: "lock")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.disabledInk)
-                        .frame(width: 28, height: 28)
-                        .help("Read-only system process")
-                        .accessibilityLabel("Read-only")
                 }
             }
             .frame(height: Self.rowHeight)
@@ -955,10 +1100,11 @@ struct QuickAppsView: View {
                             confirmStop = nil
                             model.stop(target)
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(WorkspaceStyle.negative)
                         .accessibilityLabel("Confirm stop \(target.name)")
                         .accessibilityIdentifier("quick-processes.confirm-stop")
                     }
-                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
                 .padding(.leading, 38)
@@ -995,7 +1141,7 @@ struct QuickAppsView: View {
         case .simulator: "iphone"
         case .application: "macwindow"
         case .developerTool: "terminal"
-        case .system: "gearshape"
+        case .system: "gearshape.2"
         case .other: "waveform.path"
         }
     }

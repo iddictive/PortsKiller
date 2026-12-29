@@ -29,6 +29,30 @@ enum OperationsWorkspaceError: LocalizedError {
 }
 
 enum OperationsWorkspaceSource {
+    /// Lightweight synchronous check for an enclosing `.git` directory/file without launching Git.
+    /// Avoids protected macOS folders so it never triggers TCC prompts.
+    static func hasGitRepository(at path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix(home + "/") {
+            let parts = path.dropFirst(home.count + 1).split(separator: "/")
+            if let first = parts.first,
+               ["Library", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music"].contains(String(first)) {
+                return false
+            }
+        }
+        var current = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        for _ in 0..<8 {
+            if FileManager.default.fileExists(atPath: current.appendingPathComponent(".git").path) {
+                return true
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path || parent.path == home || parent.path == "/" { break }
+            current = parent
+        }
+        return false
+    }
+
     static func read(at directory: URL) async throws -> OperationsWorkspaceSnapshot {
         try await Task.detached(priority: .utility) {
             try readSynchronously(at: directory)

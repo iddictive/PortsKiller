@@ -136,8 +136,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         menu.addItem(.separator())
 
         let routes: [(String, Selector, String)] = [
-            ("Agents", #selector(openAgentsFromStatusMenu), "1"),
-            ("Dev", #selector(openDevFromStatusMenu), "2"),
+            ("Dev", #selector(openDevFromStatusMenu), "1"),
+            ("Agents", #selector(openAgentsFromStatusMenu), "2"),
             ("Ports", #selector(openPortsFromStatusMenu), "3"),
             ("Activity", #selector(openActivityFromStatusMenu), "4"),
             ("Operations", #selector(openOperationsFromStatusMenu), "5"),

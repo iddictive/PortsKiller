@@ -240,7 +240,6 @@ struct MenuContentView: View {
 
     private var workspaceFooter: some View {
         HStack(spacing: 10) {
-            SystemResourceSummary(resources: model.systemResources)
             Spacer(minLength: 8)
             if model.processViewMode == .agents,
                model.agentActivities.contains(where: { $0.kind == .unavailable }) {
@@ -249,7 +248,7 @@ struct MenuContentView: View {
             } else if let completed = model.activeScanCompletedAt {
                 TimelineView(.periodic(from: completed, by: 1)) { context in
                     let seconds = Int(max(0, context.date.timeIntervalSince(completed)))
-                    Text(seconds < 60 ? "\(seconds)s ago" : "\(seconds / 60)m ago")
+                    Text(seconds < 60 ? "Scanned \(seconds)s ago" : "Scanned \(seconds / 60)m ago")
                 }
                 .foregroundStyle(WorkspaceStyle.subtleInk)
                 .help("Time since the last scan for this view")
@@ -273,8 +272,8 @@ struct MenuContentView: View {
         .font(.system(size: 11.5).monospacedDigit())
         .lineLimit(1)
         .padding(.horizontal, WorkspaceStyle.gutter)
-        .padding(.top, 10)
-        .padding(.bottom, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
     }
 
     private var navigation: some View {
@@ -309,6 +308,14 @@ struct MenuContentView: View {
 
             Spacer(minLength: 12)
 
+            SidebarResourceCard(resources: model.systemResources) {
+                searchFocused = false
+                showingSettings = false
+                showingOperations = false
+                model.processViewMode = .activity
+            }
+            .padding(.bottom, 6)
+
             Button {
                 searchFocused = false
                 showingOperations = false
@@ -331,7 +338,7 @@ struct MenuContentView: View {
         .padding(.bottom, 12)
         // Reserve clean headroom for the native AppKit traffic-light window controls.
         .padding(.top, 38)
-        .frame(width: 170)
+        .frame(width: 184)
         .frame(maxHeight: .infinity)
         .modifier(WorkspaceRail())
     }
@@ -363,8 +370,8 @@ struct MenuContentView: View {
 
     private func navigationRoute(for mode: ProcessViewMode) -> (symbol: String, key: KeyEquivalent, hint: String) {
         switch mode {
-        case .agents: ("terminal", "1", "⌘1")
-        case .dev: ("chevron.left.forwardslash.chevron.right", "2", "⌘2")
+        case .dev: ("chevron.left.forwardslash.chevron.right", "1", "⌘1")
+        case .agents: ("terminal", "2", "⌘2")
         case .all: ("network", "3", "⌘3")
         case .activity: ("waveform.path", "4", "⌘4")
         }
@@ -1092,6 +1099,7 @@ private struct AgentObservationRow: View {
     let onInterrupt: () -> Void
     @ViewState private var copied = false
     @ViewState private var showingDetails = false
+    @ViewState private var expandedChildren = false
     @ViewState private var hovered = false
 
     private var symbol: String {
@@ -1162,18 +1170,103 @@ private struct AgentObservationRow: View {
         return members.isEmpty ? item.pid.map { [$0] } ?? [] : members
     }
 
-    var body: some View {
-        HStack(spacing: Self.columnSpacing) {
-            rowLabel
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(primary), \(secondaryAccessible)")
-                .accessibilityValue(accessibleSummary)
-                .accessibilityIdentifier("agents.row.\(item.id)")
-            rowActions
+    private var expandableChildNodes: [ProcessNode] {
+        if let pid = item.pid, let node = model.graphSnapshot.nodesByPID[pid], !node.children.isEmpty {
+            return node.sortedChildren(by: .ram, ascending: false)
         }
-        .padding(.horizontal, Self.horizontalInset)
-        .padding(.vertical, 8)
-        .frame(minHeight: 54)
+        return item.memberPIDs
+            .filter { $0 != item.pid }
+            .compactMap { model.graphSnapshot.nodesByPID[$0] }
+            .sorted { $0.rolledMemoryBytes > $1.rolledMemoryBytes }
+    }
+
+    var body: some View {
+        let children = expandableChildNodes
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Self.columnSpacing) {
+                rowLabel
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !children.isEmpty || item.memberPIDs.count > 1 {
+                            expandedChildren.toggle()
+                        } else {
+                            showingDetails.toggle()
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(primary), \(secondaryAccessible)")
+                    .accessibilityValue(accessibleSummary)
+                    .accessibilityIdentifier("agents.row.\(item.id)")
+                rowActions
+            }
+            .padding(.horizontal, Self.horizontalInset)
+            .padding(.vertical, 8)
+            .frame(minHeight: 54)
+
+            if expandedChildren {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !children.isEmpty {
+                        ForEach(children.prefix(8)) { child in
+                            HStack(spacing: 8) {
+                                Rectangle()
+                                    .fill(WorkspaceStyle.hairline)
+                                    .frame(width: 1, height: 18)
+                                    .padding(.leading, 22)
+                                    .accessibilityHidden(true)
+                                Text(verbatim: child.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                    .lineLimit(1)
+                                Text(verbatim: "PID \(child.pid)")
+                                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                                ForEach(child.listeningPorts.prefix(2)) { port in
+                                    PortJumpChip(port: port.port) {
+                                        model.navigateToPort(port.port)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                Text(verbatim: formatCPU(child.rolledCPU))
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(WorkspaceStyle.cpuHeatColor(percent: child.rolledCPU))
+                                Text(verbatim: formatCompactMemory(child.rolledMemoryBytes))
+                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(WorkspaceStyle.memoryHeatColor(megabytes: child.rolledMemoryMegabytes))
+                                    .frame(width: 64, alignment: .trailing)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    } else if item.memberPIDs.count > 1 {
+                        Text(verbatim: "Process group PIDs: " + item.memberPIDs.prefix(10).map(String.init).joined(separator: ", "))
+                            .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .padding(.leading, 36)
+                    }
+                    if let folder = item.projectFolder {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                            Text(verbatim: folder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Button("Show in Tree") {
+                                if let pid = item.pid { model.navigateToProcess(pid: pid) }
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11))
+                        }
+                        .padding(.leading, 36)
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.horizontal, Self.horizontalInset)
+                .padding(.bottom, 8)
+            }
+        }
         .background(
             hovered ? WorkspaceStyle.rowHovered : Color.clear,
             in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
@@ -1184,8 +1277,10 @@ private struct AgentObservationRow: View {
                 Button("Show in Process Tree") { model.navigateToProcess(pid: pid) }
             }
             if let path = item.projectFolder {
-                Button("Open Workspace in Operations") { model.navigateToWorkspace(path: path) }
-                Button("Reveal Project in Finder") {
+                if OperationsWorkspaceSource.hasGitRepository(at: path) {
+                    Button("Open Workspace in Operations") { model.navigateToWorkspace(path: path) }
+                }
+                Button("Reveal Folder in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
                 }
             }
@@ -1228,13 +1323,26 @@ private struct AgentObservationRow: View {
             ? WorkspaceStyle.memoryHeatColor(megabytes: memoryMB)
             : WorkspaceStyle.subtleInk
 
+        let hasExpandableChildren = !expandableChildNodes.isEmpty || item.memberPIDs.count > 1
+
         return HStack(spacing: Self.columnSpacing) {
-            ProcessIconView(
-                icon: resolvedIcon,
-                fallbackSymbol: semantic.symbol,
-                fallbackTint: semantic.tint,
-                size: 24
-            )
+            HStack(spacing: 4) {
+                if hasExpandableChildren {
+                    Image(systemName: expandedChildren ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .frame(width: 12)
+                        .accessibilityHidden(true)
+                } else {
+                    Color.clear.frame(width: 12)
+                }
+                ProcessIconView(
+                    icon: resolvedIcon,
+                    fallbackSymbol: semantic.symbol,
+                    fallbackTint: semantic.tint,
+                    size: 24
+                )
+            }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: primary)
@@ -1640,12 +1748,8 @@ private struct ActivityProcessRow: View {
                         )
                     }
                 } else {
-                    Image(systemName: "lock")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.disabledInk)
+                    Color.clear
                         .frame(width: WorkspaceRowActionMetrics.size, height: WorkspaceRowActionMetrics.size)
-                        .help("Read-only process")
-                        .accessibilityLabel("Read-only")
                 }
             }
             .frame(width: Self.actionWidth, alignment: .center)
@@ -1844,7 +1948,8 @@ private struct ProcessRow: View {
         .contextMenu {
             Button("Open in Browser") { model.open(process) }
             Button("Show in Process Tree") { model.navigateToProcess(pid: process.pid) }
-            if let wsRoot = model.graphSnapshot.nodesByPID[process.pid]?.workspaceRoot {
+            if let wsRoot = model.graphSnapshot.nodesByPID[process.pid]?.workspaceRoot,
+               OperationsWorkspaceSource.hasGitRepository(at: wsRoot) {
                 Button("Open Workspace in Operations") { model.navigateToWorkspace(path: wsRoot) }
             }
             Button("Copy URL") {
@@ -2055,62 +2160,6 @@ private struct IconActionButton: View {
         .disabled(disabled)
         .help(title)
         .accessibilityLabel(title)
-    }
-}
-
-private struct SystemResourceSummary: View {
-    let resources: SystemResourceUsage
-
-    var body: some View {
-        HStack(spacing: 16) {
-            metricPair(label: "CPU", value: cpuText, tint: WorkspaceStyle.inkPrimary)
-                .help("Total system CPU")
-            metricPair(label: "RAM", value: memoryCompactText, tint: WorkspaceStyle.inkPrimary)
-                .help("Physical memory: \(memoryDetail)")
-            metricPair(
-                label: "Swap",
-                value: swapText,
-                tint: resources.swap?.isActive == true ? WorkspaceStyle.caution : WorkspaceStyle.mutedInk
-            )
-            .help(swapDetail)
-        }
-        .font(.system(size: 11.5).monospacedDigit())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("System CPU \(cpuText), physical memory \(memoryDetail), \(swapDetail)")
-    }
-
-    private func metricPair(label: String, value: String, tint: Color) -> some View {
-        HStack(spacing: 5) {
-            Text(label)
-                .foregroundStyle(WorkspaceStyle.subtleInk)
-            Text(verbatim: value)
-                .fontWeight(.medium)
-                .foregroundStyle(tint)
-        }
-    }
-
-    private var cpuText: String {
-        guard let cpu = resources.cpuPercent else { return "--" }
-        return String(format: "%.0f%%", cpu)
-    }
-
-    private var memoryCompactText: String {
-        "\(byteString(resources.memoryUsedBytes))/\(byteString(resources.memoryTotalBytes))"
-    }
-
-    private var memoryDetail: String {
-        "\(byteString(resources.memoryUsedBytes)) of \(byteString(resources.memoryTotalBytes))"
-    }
-
-    private var swapText: String {
-        guard let swap = resources.swap else { return "--" }
-        return swap.usedBytes == 0 ? "0 B" : byteString(swap.usedBytes)
-    }
-
-    private var swapDetail: String {
-        guard let swap = resources.swap else { return "Swap unavailable" }
-        guard swap.isActive else { return "Swap not in use" }
-        return "Swap in use: \(byteString(swap.usedBytes))"
     }
 }
 

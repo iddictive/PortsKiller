@@ -30,17 +30,22 @@ struct PortJumpChip: View {
     }
 }
 
-/// Inline clickable workspace link jumping to Operations -> Workspace for that repo.
+/// Inline clickable folder/workspace link: opens Git workspace in Operations ONLY when `.git` exists,
+/// otherwise reveals the local folder in Finder without dead-ending on a Git error.
 struct WorkspaceJumpChip: View {
     let name: String
     let rootPath: String
     let onTap: () -> Void
     @TreeState private var hovered = false
 
+    private var isGitRepo: Bool {
+        OperationsWorkspaceSource.hasGitRepository(at: rootPath)
+    }
+
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 3) {
-                Image(systemName: "arrow.triangle.branch")
+                Image(systemName: isGitRepo ? "arrow.triangle.branch" : "folder")
                     .font(.system(size: 9, weight: .medium))
                 Text(verbatim: name)
                     .font(.system(size: 11, weight: .medium))
@@ -56,34 +61,46 @@ struct WorkspaceJumpChip: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help("Open workspace \(name)")
-        .accessibilityLabel("Workspace \(name)")
+        .help(isGitRepo ? "Open Git workspace \(name)" : "Reveal \(name) in Finder")
+        .accessibilityLabel(isGitRepo ? "Git workspace \(name)" : "Folder \(name)")
     }
 }
 
-/// Borderless horizontal strip showing active smart anomalies strictly when present.
+/// Single quiet inline bar surfacing actionable anomalies without stacked brown alert banners.
 struct SmartSignalsStrip: View {
     let anomalies: [ProcessAnomaly]
-    var compact: Bool = false
     let onSelectAnomaly: (ProcessAnomaly) -> Void
 
+    private var prioritized: [ProcessAnomaly] {
+        // Prefer actionable anomalies (orphan ports, duplicate servers, growing RAM) over repeating top-row RAM hogs.
+        let actionable = anomalies.filter { $0.kind != .runawayRAM }
+        return Array((actionable.isEmpty ? anomalies.prefix(1) : actionable.prefix(3)))
+    }
+
     var body: some View {
-        if !anomalies.isEmpty {
-            VStack(alignment: .leading, spacing: compact ? 4 : 6) {
-                ForEach(anomalies.prefix(compact ? 2 : 4)) { anomaly in
-                    SmartSignalRow(anomaly: anomaly, compact: compact) {
+        let items = prioritized
+        if !items.isEmpty {
+            HStack(spacing: 12) {
+                ForEach(items) { anomaly in
+                    SmartSignalInlineItem(anomaly: anomaly) {
                         onSelectAnomaly(anomaly)
                     }
                 }
+                Spacer(minLength: 0)
             }
-            .padding(.bottom, compact ? 4 : 10)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .padding(.bottom, 10)
         }
     }
 }
 
-private struct SmartSignalRow: View {
+private struct SmartSignalInlineItem: View {
     let anomaly: ProcessAnomaly
-    let compact: Bool
     let action: () -> Void
     @TreeState private var hovered = false
 
@@ -103,47 +120,16 @@ private struct SmartSignalRow: View {
     var body: some View {
         let canJump = anomaly.targetPID != nil || anomaly.targetPort != nil || anomaly.workspaceRoot != nil
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 5) {
                 Image(systemName: symbol)
-                    .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(tint)
-                    .frame(width: 14)
-                    .accessibilityHidden(true)
-
                 Text(verbatim: anomaly.title)
-                    .font(.system(size: compact ? 11.5 : 12, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.ink)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(hovered && canJump ? WorkspaceStyle.ink : WorkspaceStyle.inkPrimary)
                     .lineLimit(1)
-
-                if !compact {
-                    Text(verbatim: anomaly.detail)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Spacer(minLength: 4)
-
-                if let reclaim = anomaly.reclaimableBytes, reclaim >= 50 * 1_048_576 {
-                    Text(verbatim: formatCompactMemory(reclaim))
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(tint)
-                }
-
-                if canJump {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(hovered ? WorkspaceStyle.ink : WorkspaceStyle.subtleInk)
-                }
             }
-            .padding(.horizontal, compact ? 8 : 10)
-            .frame(height: compact ? 28 : 32)
-            .background(
-                tint.opacity(hovered && canJump ? 0.16 : 0.09),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canJump)
@@ -255,13 +241,13 @@ struct CascadeStopSheet: View {
     }
 }
 
-/// Expandable row in the main Activity Process Graph tree (zero opaque boxes, max 1 depth).
+/// Expandable row in the main Activity Process Graph tree (calm, borderless, zero badge soup).
 struct ProcessTreeRowView: View {
     static let columnSpacing: CGFloat = 10
     static let portsWidth: CGFloat = 86
     static let cpuWidth: CGFloat = 52
     static let ramWidth: CGFloat = 72
-    static let actionWidth: CGFloat = 54
+    static let actionWidth: CGFloat = 44
 
     let node: ProcessNode
     let depth: Int
@@ -276,8 +262,9 @@ struct ProcessTreeRowView: View {
     @TreeState private var hovered = false
 
     private var indent: CGFloat { CGFloat(min(depth, 4)) * 20 }
-    private var displayCPU: Double { depth == 0 && isExpanded ? node.selfCPU : (isExpanded ? node.selfCPU : node.rolledCPU) }
-    private var displayMemory: UInt64 { isExpanded ? node.selfMemoryBytes : node.rolledMemoryBytes }
+    // Keep rolled-up totals stable on parent rows so RAM↓ sort order never jumps visually on expand.
+    private var displayCPU: Double { node.hasChildren ? node.rolledCPU : node.selfCPU }
+    private var displayMemory: UInt64 { node.hasChildren ? node.rolledMemoryBytes : node.selfMemoryBytes }
     private var displayMemoryMB: Double { Double(displayMemory) / 1_048_576 }
 
     var body: some View {
@@ -297,10 +284,8 @@ struct ProcessTreeRowView: View {
         let orderedPorts = isExpanded
             ? node.listeningPorts.map(\.port)
             : (node.listeningPorts.map(\.port) + node.rolledPorts.filter { port in !node.listeningPorts.contains(where: { $0.port == port }) })
-        let portsToShow = orderedPorts
 
         HStack(spacing: Self.columnSpacing) {
-            // Tree indent + hairline connector + disclosure chevron
             HStack(spacing: 4) {
                 if depth > 0 {
                     Rectangle()
@@ -341,16 +326,6 @@ struct ProcessTreeRowView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if node.hasChildren && !isExpanded {
-                        Text(verbatim: "\(node.descendantCount)")
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .padding(.horizontal, 5)
-                            .frame(height: 16)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                            .accessibilityLabel("\(node.descendantCount) child processes")
-                    }
-
                     if node.anomalyFlags.contains(.orphanPortListener) {
                         Text("Orphan")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -367,25 +342,25 @@ struct ProcessTreeRowView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text(verbatim: node.role.title)
-                        .font(.system(size: 11))
-                        .foregroundStyle(WorkspaceStyle.subtleInk)
-                    Text(verbatim: "PID \(node.pid)")
-                        .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                    if node.hasChildren {
+                        Text(verbatim: isExpanded
+                             ? "\(node.descendantCount) children · self \(formatCompactMemory(node.selfMemoryBytes))"
+                             : "\(node.descendantCount) \(node.descendantCount == 1 ? "process" : "processes")")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                    } else {
+                        Text(verbatim: node.role.title)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                    }
                     if let wsName = node.workspaceName, let wsRoot = node.workspaceRoot {
                         WorkspaceJumpChip(name: wsName, rootPath: wsRoot) {
                             onWorkspaceClick(wsRoot)
                         }
                     } else if let fw = node.framework, fw.localizedCaseInsensitiveCompare(node.name) != .orderedSame {
                         Text(verbatim: fw)
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
-                    }
-                    if isExpanded && node.hasChildren {
-                        Text(verbatim: "total \(formatCompactMemory(node.rolledMemoryBytes))")
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.subtleInk)
                     }
                 }
                 .lineLimit(1)
@@ -396,15 +371,14 @@ struct ProcessTreeRowView: View {
                 if node.hasChildren { onToggleExpand() }
             }
 
-            // Listening ports column (clickable cross-links to Ports tab)
             HStack(spacing: 4) {
                 Spacer(minLength: 0)
-                if let firstPort = portsToShow.first {
+                if let firstPort = orderedPorts.first {
                     PortJumpChip(port: firstPort, isOrphan: node.isOrphanListener) {
                         onPortClick(firstPort)
                     }
-                    if portsToShow.count > 1 {
-                        Text(verbatim: "+\(portsToShow.count - 1)")
+                    if orderedPorts.count > 1 {
+                        Text(verbatim: "+\(orderedPorts.count - 1)")
                             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(WorkspaceStyle.subtleInk)
                     }
@@ -426,7 +400,7 @@ struct ProcessTreeRowView: View {
                 .foregroundStyle(WorkspaceStyle.memoryHeatColor(megabytes: displayMemoryMB))
                 .frame(width: Self.ramWidth, alignment: .trailing)
 
-            HStack(spacing: 2) {
+            Group {
                 if let pendingAction {
                     ProgressView()
                         .controlSize(.mini)
@@ -437,7 +411,7 @@ struct ProcessTreeRowView: View {
                         onRequestStop(node)
                     } label: {
                         Image(systemName: "stop.circle")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(hovered ? WorkspaceStyle.negative : WorkspaceStyle.mutedInk)
                             .frame(width: 26, height: 26)
                             .contentShape(Rectangle())
@@ -446,28 +420,7 @@ struct ProcessTreeRowView: View {
                     .help(node.hasChildren ? "Preview cascade stop for \(node.name)" : "Stop \(node.name)")
                     .accessibilityLabel("Stop \(node.name)")
                 } else {
-                    Image(systemName: "lock")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.disabledInk)
-                        .frame(width: 26, height: 26)
-                        .help(node.stopUnavailableReason ?? "Read-only process")
-                }
-
-                if let wsRoot = node.workspaceRoot {
-                    Button {
-                        onWorkspaceClick(wsRoot)
-                    } label: {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                            .frame(width: 24, height: 26)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(WorkspaceButton(cornerRadius: 7))
-                    .help("Open workspace \(node.workspaceName ?? wsRoot)")
-                    .accessibilityLabel("Open workspace")
-                } else {
-                    Color.clear.frame(width: 24, height: 26)
+                    Color.clear.frame(width: 26, height: 26)
                 }
             }
             .frame(width: Self.actionWidth, alignment: .center)
@@ -488,8 +441,10 @@ struct ProcessTreeRowView: View {
                 NSPasteboard.general.setString(String(node.pid), forType: .string)
             }
             if let wsRoot = node.workspaceRoot {
-                Button("Open Workspace in Operations") { onWorkspaceClick(wsRoot) }
-                Button("Reveal Workspace in Finder") {
+                if OperationsWorkspaceSource.hasGitRepository(at: wsRoot) {
+                    Button("Open Workspace in Operations") { onWorkspaceClick(wsRoot) }
+                }
+                Button("Reveal Folder in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: wsRoot, isDirectory: true)])
                 }
             }
@@ -503,7 +458,7 @@ struct ProcessTreeRowView: View {
                 }
             }
         }
-        .help("Uptime \(node.uptime) · Self RAM \(formatCompactMemory(node.selfMemoryBytes)) · Total \(formatCompactMemory(node.rolledMemoryBytes))")
+        .help("PID \(node.pid) · Uptime \(node.uptime) · Self \(formatCompactMemory(node.selfMemoryBytes)) · Total \(formatCompactMemory(node.rolledMemoryBytes))")
     }
 
     private func roleSymbol(_ role: ProcessNodeRole) -> String {
@@ -517,7 +472,110 @@ struct ProcessTreeRowView: View {
         case .simulator: "iphone"
         case .helper: "cube"
         case .tool: "terminal"
-        case .system: "gearshape"
+        case .system: "gearshape.2"
+        }
+    }
+}
+
+/// Sleek native sidebar resource gauge for CPU, RAM, and Swap (clicks through to Activity).
+struct SidebarResourceCard: View {
+    let resources: SystemResourceUsage
+    let onOpenActivity: () -> Void
+    @TreeState private var hovered = false
+
+    private var cpuFraction: Double {
+        min(max((resources.cpuPercent ?? 0) / 100.0, 0), 1)
+    }
+
+    private var ramFraction: Double {
+        min(max(resources.memoryPercent / 100.0, 0), 1)
+    }
+
+    private var swapFraction: Double {
+        guard let swap = resources.swap, swap.totalBytes > 0 else { return 0 }
+        return min(max(Double(swap.usedBytes) / Double(swap.totalBytes), 0), 1)
+    }
+
+    private var ramTint: Color {
+        if resources.memoryPercent >= 88 { return WorkspaceStyle.negative }
+        if resources.memoryPercent >= 72 { return WorkspaceStyle.caution }
+        return WorkspaceStyle.accentBlue
+    }
+
+    private var swapTint: Color {
+        if swapFraction >= 0.85 { return WorkspaceStyle.negative }
+        return WorkspaceStyle.caution
+    }
+
+    var body: some View {
+        Button(action: onOpenActivity) {
+            VStack(alignment: .leading, spacing: 8) {
+                meterRow(
+                    label: "CPU",
+                    value: resources.cpuPercent.map { String(format: "%.0f%%", $0) } ?? "--",
+                    fraction: cpuFraction,
+                    tint: WorkspaceStyle.cpuHeatColor(percent: resources.cpuPercent ?? 0) == WorkspaceStyle.inkPrimary
+                        ? WorkspaceStyle.barFill
+                        : WorkspaceStyle.cpuHeatColor(percent: resources.cpuPercent ?? 0)
+                )
+                meterRow(
+                    label: "RAM",
+                    value: compactRAMLabel,
+                    fraction: ramFraction,
+                    tint: ramTint
+                )
+                if let swap = resources.swap, swap.isActive {
+                    meterRow(
+                        label: "Swap",
+                        value: formatCompactMemory(swap.usedBytes),
+                        fraction: swapFraction,
+                        tint: swapTint
+                    )
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .background(
+                hovered ? WorkspaceStyle.hovered : WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help("Open Resource Activity (⌘4)")
+        .accessibilityLabel("System resources: CPU \(resources.cpuPercent.map { String(format: "%.0f percent", $0) } ?? "unavailable"), RAM \(compactRAMLabel)")
+    }
+
+    private var compactRAMLabel: String {
+        let usedGB = Double(resources.memoryUsedBytes) / 1_073_741_824
+        let totalGB = Double(resources.memoryTotalBytes) / 1_073_741_824
+        return String(format: "%.1f / %.0f GB", usedGB, totalGB)
+    }
+
+    private func meterRow(label: String, value: String, fraction: Double, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                Spacer(minLength: 4)
+                Text(verbatim: value)
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .lineLimit(1)
+            }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(WorkspaceStyle.track)
+                    Capsule(style: .continuous)
+                        .fill(tint)
+                        .frame(width: max(3, proxy.size.width * fraction))
+                }
+            }
+            .frame(height: 3.5)
+            .accessibilityHidden(true)
         }
     }
 }

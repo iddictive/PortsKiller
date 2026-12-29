@@ -146,4 +146,20 @@ final class ProcessGraphTests: XCTestCase {
         XCTAssertEqual(scanner.classifyForTest(combined: "/Users/example/.codex/bin/codex-hooks-rs", cwd: nil), .localService)
         XCTAssertEqual(scanner.classifyForTest(combined: "/Applications/Antigravity.app/Contents/Resources/bin/language_server", cwd: nil), .localService)
     }
+
+    func testWorkspaceGitGuardRejectsNonGitFolder() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("PortsKiller-git-guard-\(UUID().uuidString)", isDirectory: true)
+        let plainDir = base.appendingPathComponent("scratch", isDirectory: true)
+        let repoDir = base.appendingPathComponent("repo", isDirectory: true)
+        let nestedDir = repoDir.appendingPathComponent("apps/web", isDirectory: true)
+        try fm.createDirectory(at: plainDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: repoDir.appendingPathComponent(".git", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        XCTAssertFalse(OperationsWorkspaceSource.hasGitRepository(at: plainDir.path))
+        XCTAssertTrue(OperationsWorkspaceSource.hasGitRepository(at: repoDir.path))
+        XCTAssertTrue(OperationsWorkspaceSource.hasGitRepository(at: nestedDir.path))
+    }
 }

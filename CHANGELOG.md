@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.0
+
+- Put **Dev** first (`⌘1`) as the default primary tab followed by **Agents** (`⌘2`), **Ports** (`⌘3`), **Activity** (`⌘4`), and **Operations** (`⌘5`).
+- Moved the system resource monitor (CPU, RAM, and Swap) into a compact visual meter card in the main sidebar above **Settings**, with one-click jump to **Activity**.
+- Simplified the menu bar indicator to a clean rounded terminal prompt (`>_`) and tabular metric with zero side dots or extra bars.
+- Enriched the quick popover **Apps** tab with live rolled-up RAM, CPU activity, listening ports, expandable child processes, and default `RAM ↓` sorting.
+- De-cluttered **Processes** in the quick popover and **Activity**: removed stacked warning banners and read-only padlock icons, hid macOS system daemons by default in the quick panel (still toggleable), and stabilized parent row RAM totals while expanded.
+- Fixed non-Git folder clicks in **Agents** (revealing folders in Finder instead of opening an Operations Git error) and made agent command rows expand inline to show child processes and paths.
+
 ## 0.13.0
 
 - Added a unified live process graph (`PPID`, process group, working directory, `.app` bundle, Git workspace, and listening ports) with non-double-counted rolled-up RAM and CPU.

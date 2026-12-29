@@ -323,6 +323,15 @@ struct ProcessGraphSnapshot: Equatable, Sendable {
             .map { $0 }
     }
 
+    /// Resolves the ProcessNode owning a running GUI `.app` by PID or enclosing `.app` bundle path.
+    func node(forAppPID pid: Int32, bundlePath: String?) -> ProcessNode? {
+        if let direct = nodesByPID[pid] { return direct }
+        guard let bundlePath else { return nil }
+        let normalized = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
+        return roots.first { $0.appBundlePath == normalized }
+            ?? nodesByPID.values.first { $0.appBundlePath == normalized && $0.role == .app }
+    }
+
     func flatNodes(sortedBy order: ProcessTreeSortOrder, ascending: Bool) -> [ProcessNode] {
         nodesByPID.values.sorted { lhs, rhs in
             switch order {
@@ -456,7 +465,7 @@ enum ProcessGraphBuilder {
                     || info.role == .devServer
                     || info.role == .simulator
                     || (info.role == .service && entry.ownerUID == observerUID)
-                    || (info.role == .app && entry.ownerUID == observerUID && entry.memoryBytes >= 60 * 1_048_576)
+                    || (info.role == .app && entry.ownerUID == observerUID)
                     || growthByPID[entry.pid] != nil
                 if interesting {
                     var cursor: Int32 = entry.pid
