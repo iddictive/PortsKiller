@@ -1912,6 +1912,7 @@ struct AddProjectView: View {
     @ViewState private var port = "3000"
     @ViewState private var packageManager = "npm"
     @ViewState private var scripts: [PackageScript] = []
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ViewState private var selectedScript = ""
     @ViewState private var inspectedFolder: String?
     @ViewState private var suggestedCommand: String?
@@ -2067,7 +2068,7 @@ struct AddProjectView: View {
             }
         }
         .padding(20)
-        .background(WorkspaceStyle.surfaceL0)
+        .background(WorkspaceStyle.canvas(solid: reduceTransparency))
         .screenBoundedPanel(.project)
     }
 
