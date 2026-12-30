@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/app-icon.png" alt="PortsKiller app icon" width="84">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/editorial-hero-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="assets/editorial-hero-light.webp">
+    <img src="assets/editorial-hero-dark.webp" alt="PortsKiller — Kill stuck ports, tame runaway AI agents, and track Mac memory and cloud bills in one menu bar app" width="900">
+  </picture>
 </p>
-
-<h1 align="center">PortsKiller</h1>
-
-<p align="center">Kill stuck ports, tame runaway AI agents, and track Mac memory and cloud bills in one menu bar app.</p>
 
 <p align="center">
   <a href="https://github.com/iddictive/PortsKiller/releases/latest">Download for macOS</a> ·
@@ -31,46 +31,27 @@
   <sub>Watch full 4K60 film with sound on YouTube: <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a> · <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a></sub>
 </p>
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Kill stuck ports, not your flow</strong><br>
-      Spot the exact server holding <code>:3000</code>, open its folder, restart it, or stop it cleanly without touching <code>lsof</code>.
-    </td>
-    <td width="50%" valign="top">
-      <strong>See every AI agent tree</strong><br>
-      Trace Codex, Claude Code, and Antigravity child processes and open ports separately from read-only runtimes.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Track 20 AI &amp; cloud bills privately</strong><br>
-      Watch monthly burn, daily pace, and budgets locally with read-only billing APIs and macOS Keychain storage.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Native macOS menu bar speed</strong><br>
-      Glance at live CPU, RAM, and Swap meters, sort apps by memory, and quit or stop trees in one click.
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bento-en-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bento-en-light.webp">
+    <img src="assets/bento-en-dark.webp" alt="PortsKiller highlights: free stuck ports, inspect AI agent trees, track 20 AI and cloud billing APIs locally, native macOS menu bar speed" width="900">
+  </picture>
+</p>
 
 <a id="quick-start"></a>
 
-## Start in ten seconds
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/popover-spread-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="assets/popover-spread-light.webp">
+    <img src="assets/popover-spread-dark.webp" alt="Start in ten seconds: install to Applications, left-click for the live menu bar popover, right-click for direct tab navigation" width="900">
+  </picture>
+</p>
 
-<table>
-  <tr>
-    <td width="340" align="center" valign="middle">
-      <img src="assets/portskiller-popover.png" alt="PortsKiller menu bar popover with CPU, RAM, and Swap meters and running processes sorted by memory" width="310">
-    </td>
-    <td valign="middle">
-      <p><strong>1. Install.</strong> Download the DMG from <a href="https://github.com/iddictive/PortsKiller/releases/latest">GitHub Releases</a>, drag <strong>PortsKiller</strong> to <strong>Applications</strong>, and open it.</p>
-      <p><strong>2. Left-click the menu bar icon</strong> for the live popover: CPU, RAM, and Swap micro-meters, memory-sorted <strong>Apps</strong> and <strong>Processes</strong>, expandable child trees, normal <strong>Quit</strong>, and confirmed <strong>Stop</strong>.</p>
-      <p><strong>3. Right-click (or Control-click)</strong> for direct access to every tab (<code>⌘1</code>–<code>⌘6</code>), <strong>Repeat Prompts</strong>, <strong>Settings</strong>, or <strong>Quit</strong>.</p>
-      <p><sub>Apple silicon · macOS 13+ · Ad-hoc signed, not notarized (macOS may ask to confirm first launch).</sub></p>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <a href="https://github.com/iddictive/PortsKiller/releases/latest"><strong>Download latest DMG for macOS</strong></a> · <sub>Apple silicon, macOS 13 or later. Drag to Applications; ad-hoc signed, so macOS may ask to confirm first launch.</sub>
+</p>
 
 ## Local servers, zero terminal guesswork
 
@@ -160,29 +141,14 @@ swift run PortsKiller --run-self-tests # standalone CLI verification suite
   <sub>Полное 4K60-видео со звуком на YouTube: <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a> · <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a></sub>
 </p>
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Порты и серверы без терминала</strong><br>
-      Вкладки <strong>Dev</strong> и <strong>Ports</strong> показывают локальные серверы и все TCP-порты с иконками macOS, сортировкой по RAM и перезапуском в один клик.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Агенты и живое дерево памяти</strong><br>
-      <strong>Agents</strong> отслеживает Codex, Claude Code и Antigravity без чтения чатов; <strong>Activity</strong> строит дерево процессов без двойного подсчёта памяти.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Расходы по 20 AI и облачным API</strong><br>
-      <strong>Spending</strong> считает burn, прогноз и бюджет по 20 read-only API, отчётам Google Cloud CSV/BigQuery, FOCUS CSV и подпискам с хранением ключей в Keychain.
-    </td>
-    <td width="50%" valign="top">
-      <strong>Мгновенная панель в меню-баре</strong><br>
-      Левый клик открывает шкалы CPU, RAM и Swap, сортировку по памяти и мягкий <strong>Quit</strong> / подтверждённый <strong>Stop</strong>; правый клик — все вкладки (<code>⌘1</code>–<code>⌘6</code>) и <strong>Workspace</strong>.
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bento-ru-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bento-ru-light.webp">
+    <img src="assets/bento-ru-dark.webp" alt="Ключевые возможности PortsKiller: порты без терминала, агенты и дерево RAM, расходы по 20 AI и облачным API, мгновенная панель в меню-баре" width="900">
+  </picture>
+</p>
 
 <p align="center">
-  <a href="https://github.com/iddictive/PortsKiller/releases/latest"><strong>Скачать DMG для macOS</strong></a> · <sub>Apple silicon · macOS 13+ · перенесите в Applications (при первом запуске macOS может запросить подтверждение).</sub>
+  <a href="https://github.com/iddictive/PortsKiller/releases/latest"><strong>Скачать DMG для macOS</strong></a> · <sub>Apple silicon, macOS 13 или новее. Перенесите в Applications (при первом запуске macOS может запросить подтверждение).</sub>
 </p>
