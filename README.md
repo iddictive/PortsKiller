@@ -1,77 +1,90 @@
-<p align="center">
-  <img src="assets/app-icon.png" alt="PortsKiller app icon" width="88">
+<div align="center">
+
+<img src="assets/app-icon.png" alt="" width="76" />
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/portskiller-wordmark-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/portskiller-wordmark-light.svg" />
+  <img src="assets/portskiller-wordmark-dark.svg" alt="PortsKiller" width="212" />
+</picture>
+
+<p>Free stuck ports, tame AI agents, and track cloud bills from your Mac menu bar.</p>
+
+<p>
+  <a href="https://github.com/iddictive/PortsKiller/releases/latest"><strong>Download DMG</strong></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://www.youtube.com/watch?v=qHrb1v862C4">4K Film</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="#quick-start">Quick start</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="CHANGELOG.md">Changelog</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="#русский">Русский</a>
 </p>
 
-<h1 align="center">PortsKiller</h1>
+<br />
 
-<p align="center">Kill stuck ports, tame runaway AI agents, and track Mac memory and cloud bills in one menu bar app.</p>
+<a href="https://www.youtube.com/watch?v=qHrb1v862C4">
+  <img src="assets/hero-loop-en.webp" alt="PortsKiller animated 3D preview showing a stuck port 3000 dev server cleanly freed from the Mac stack" width="900" />
+</a>
 
-<p align="center">
-  <a href="https://github.com/iddictive/PortsKiller/releases/latest">Download for macOS</a> ·
-  <a href="https://www.youtube.com/watch?v=qHrb1v862C4">4K Film</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#spending">Spending</a> ·
-  <a href="#build-from-source">Build from source</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="#русский">Русский</a>
+<p>
+  <sub><i>Watch full 4K60 film with sound: <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a> · <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a></i></sub>
 </p>
 
-<p align="center">
-  <a href="https://github.com/iddictive/PortsKiller/releases/latest"><img src="https://img.shields.io/github/v/release/iddictive/PortsKiller?label=Release&style=flat-square" alt="Latest release"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-black?style=flat-square" alt="macOS 13+ Apple Silicon"></a>
-</p>
+</div>
 
-<p align="center">
-  <a href="https://www.youtube.com/watch?v=qHrb1v862C4">
-    <img src="assets/hero-loop-en.webp" alt="PortsKiller animated 3D preview showing a stuck port 3000 dev server cleanly freed from the Mac stack" width="900">
-  </a>
-</p>
+<br />
 
-<p align="center">
-  <sub>Watch full 4K60 film with sound on YouTube: <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a> · <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a></sub>
-</p>
+**Kill stuck ports, not your flow.** Spot what owns `:3000`, jump to its folder, restart it, or stop it without `lsof`.
 
-**Kill stuck ports, not your flow.** Spot the exact dev server holding `:3000`, reveal its folder, restart it, or stop it cleanly without touching `lsof`.
+**See every AI agent tree.** Trace Codex, Claude Code, and Antigravity commands separately from read-only runtimes without reading chats.
 
-**See every AI agent tree.** Trace Codex, Claude Code, and Antigravity child processes and open ports separately from read-only runtimes, without ever reading chats.
+**Track 20 AI and cloud bills locally.** Pull read-only usage on demand with budgets, charts, and macOS Keychain storage.
 
-**Track 20 AI and cloud bills privately.** Watch monthly burn, daily pace, and budgets locally with read-only billing APIs and macOS Keychain storage.
+**Native menu bar speed.** Check CPU, RAM, and Swap at a glance, sort by memory, and quit or stop trees in one click.
 
-**Native macOS menu bar speed.** Glance at live CPU, RAM, and Swap micro-meters, sort apps by memory, and quit or stop process trees in one click.
+<br />
 
-## Quick start
+<a id="quick-start"></a>
+
+### Quick start
 
 1. Download the DMG from [GitHub Releases](https://github.com/iddictive/PortsKiller/releases/latest), drag **PortsKiller** to **Applications**, and open it.
-2. **Left-click** the menu bar icon for the live popover with CPU, RAM, and Swap meters, memory-sorted **Apps** and **Processes**, expandable child trees, normal **Quit**, and confirmed **Stop**.
-3. **Right-click** (or Control-click) to jump straight to any tab (`⌘1`–`⌘6`), **Repeat Prompts**, **Settings**, or **Quit**.
+2. **Left-click** the menu bar icon for live CPU, RAM, and Swap meters, memory-sorted **Apps** and **Processes**, normal **Quit**, and confirmed **Stop**.
+3. **Right-click** (or Control-click) to jump directly to any tab (`⌘1`–`⌘6`), **Repeat Prompts**, **Settings**, or **Quit**.
 
-Apple silicon on macOS 13 or later. Ad-hoc signed, not notarized, so macOS may ask you to confirm the first launch.
+<sub>macOS 13 or later · Apple silicon · Ad-hoc signed, not notarized (macOS may ask to confirm first launch).</sub>
 
-## Local servers and menu bar control
+<br />
 
-**Dev (`⌘1`)** lifts active development servers to the top while **Ports (`⌘3`)** lists every open TCP listener with real macOS app icons, sortable memory and CPU columns, localhost links, and one-click restart or confirmed stop. **Agents (`⌘2`)** isolates local AI coding commands, **Workspace (`⌘5`)** checks local Git state and on-demand GitHub Actions via `gh`, and **Saved projects (`⌘,`)** runs detected `package.json` scripts with live logs.
+### Local servers and menu bar
 
-<p align="center">
-  <img src="assets/portskiller-overview.png" alt="PortsKiller Dev window alongside the live menu bar popover showing running servers, listening ports, and CPU, RAM, and Swap meters" width="900">
-</p>
-
-## Process trees, not flat PIDs
-
-**Activity (`⌘4`)** groups related processes into expandable **Tree / Flat** views with rolled-up RAM and CPU that never double count. Click any port or workspace chip to jump straight to its owner, catch high swap or runaway memory signals early, and review a verified stop preview that keeps protected apps safe before stopping a tree.
+**Dev (`⌘1`)** and **Ports (`⌘3`)** surface active servers and TCP listeners with real macOS app icons, sortable memory and CPU, localhost links, and safe restarts, alongside **Agents (`⌘2`)**, **Workspace (`⌘5`)**, and **Saved projects (`⌘,`)**.
 
 <p align="center">
-  <img src="assets/portskiller-activity.png" alt="PortsKiller Activity tab in Tree view showing expandable process groups, listening ports, and memory usage" width="900">
+  <img src="assets/portskiller-overview.png" alt="PortsKiller Dev window alongside the live menu bar popover showing running servers, listening ports, and CPU, RAM, and Swap meters" width="900" />
 </p>
+
+<br />
+
+### Process trees, not flat PIDs
+
+**Activity (`⌘4`)** turns flat PID lists into expandable **Tree / Flat** groups with rolled-up RAM and CPU, clickable port and workspace chips, runaway memory signals, and a safe stop preview that isolates protected apps.
+
+<p align="center">
+  <img src="assets/portskiller-activity.png" alt="PortsKiller Activity tab in Tree view showing expandable process groups, listening ports, and memory usage" width="900" />
+</p>
+
+<br />
 
 <a id="spending"></a>
 
-## Every AI and cloud bill, on your Mac
+### Track developer and AI spend
 
-**Spending (`⌘6`)** brings scattered billing dashboards into one local view with monthly burn, daily pace, a budget gauge, category share, and per-service charts. Pull read-only usage on demand from 20 developer and AI services, import Google Cloud SKU CSVs or an existing 256 MiB-capped BigQuery export via local `gcloud` CLI, load offline FOCUS CSVs, and track fixed subscriptions like Cursor Pro or Claude Max.
+**Spending (`⌘6`)** tracks monthly burn, daily pace, budget progress, and category share across 20 read-only developer and AI APIs, Google Cloud CSV or BigQuery exports (256 MiB cap via local `gcloud`), offline FOCUS CSVs, and fixed plans.
 
 <p align="center">
-  <img src="assets/portskiller-spending.png" alt="PortsKiller Spending tab with monthly burn, budget progress, category donut chart, and connected services" width="900">
+  <img src="assets/portskiller-spending.png" alt="PortsKiller Spending tab with monthly burn, budget progress, category donut chart, and connected services" width="900" />
 </p>
+
+<br />
+
+### Reference
 
 <details>
 <summary>Supported read-only billing APIs (20) &amp; credential privacy</summary>
@@ -83,7 +96,7 @@ Apple silicon on macOS 13 or later. Ad-hoc signed, not notarized, so macOS may a
 | Databases & Infra | Supabase, Neon, Resend |
 | Dev Tools | GitHub Billing, Cursor Team, PostHog (US/EU), Stripe Fees |
 
-API credentials stay in macOS Keychain, a one-shot input, or shell environment variables. Refresh runs only when you ask, tokens never leave your Mac except to the selected provider’s billing API, and cached snapshots can be cleared at any time.
+API keys stay in macOS Keychain, one-shot inputs, or shell environment variables. Refresh runs only on request, tokens go only to the selected provider’s billing API, and cached snapshots can be cleared at any time.
 
 </details>
 
@@ -103,7 +116,7 @@ open .build/PortsKiller.app --args --show-agents
 
 `scripts/build-app.sh` writes `.build/PortsKiller.app` and a versioned DMG in `.build/`. Set `PORTSKILLER_VERSION` to package a specific version locally.
 
-Inspect the same live scanners directly from the terminal without opening a window:
+Inspect the same live scanners from the terminal without opening a window:
 
 ```bash
 swift run PortsKiller --scan-once      # likely development listeners
@@ -117,30 +130,42 @@ swift run PortsKiller --run-self-tests # standalone CLI verification suite
 
 </details>
 
+<br />
+
 ---
+
+<br />
 
 <a id="русский"></a>
 
-## Русский
+### Русский
 
-Убивайте зависшие порты, следите за процессами AI-агентов и контролируйте память и расходы на облака из одного нативного приложения в строке меню macOS.
+Освобождайте занятые порты, контролируйте процессы AI-агентов и следите за памятью и облачными счетами из строки меню macOS.
 
-<p align="center">
-  <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">
-    <img src="assets/hero-loop-ru.webp" alt="Анимированное 3D-демо PortsKiller: освобождение занятого порта 3000 и возврат памяти" width="900">
-  </a>
+<div align="center">
+
+<a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">
+  <img src="assets/hero-loop-ru.webp" alt="Анимированное 3D-демо PortsKiller: освобождение занятого порта 3000 и возврат памяти" width="900" />
+</a>
+
+<p>
+  <sub><i>Полное 4K60-видео со звуком: <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a> · <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a></i></sub>
 </p>
 
+</div>
+
+<br />
+
+**Порты и серверы без терминала.** **Dev** и **Ports** показывают локальные серверы с иконками macOS, сортировкой по RAM и перезапуском.
+
+**Агенты и живое дерево памяти.** **Agents** отслеживает Codex, Claude Code и Antigravity без чтения чатов; **Activity** строит дерево процессов без дублей RAM.
+
+**Расходы по 20 AI и облачным API.** **Spending** считает burn, прогноз и бюджет по 20 read-only API, Google Cloud CSV/BigQuery, FOCUS CSV и подпискам с ключами в Keychain.
+
+**Мгновенная панель в меню-баре.** Левый клик — шкалы CPU, RAM и Swap и мягкий **Quit** или **Stop**; правый клик — все вкладки (`⌘1`–`⌘6`) и **Workspace**.
+
+<br />
+
 <p align="center">
-  <sub>Полное 4K60-видео со звуком на YouTube: <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a> · <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a></sub>
+  <a href="https://github.com/iddictive/PortsKiller/releases/latest"><strong>Скачать DMG для macOS</strong></a>&nbsp;&nbsp;·&nbsp;&nbsp;<sub>Apple silicon · macOS 13+ · перенесите в Applications (при первом запуске macOS может запросить подтверждение).</sub>
 </p>
-
-**Порты и серверы без терминала.** Вкладки **Dev** и **Ports** поднимают локальные серверы разработки наверх с реальными иконками macOS, сортировкой по RAM и перезапуском в один клик.
-
-**Агенты и живое дерево памяти.** **Agents** отслеживает Codex, Claude Code и Antigravity без чтения чатов, а **Activity** строит живое дерево процессов без двойного подсчёта памяти.
-
-**Расходы по 20 AI и облачным API.** **Spending** считает месячный расход, прогноз и бюджет по 20 read-only API, отчётам Google Cloud CSV/BigQuery, FOCUS CSV и подпискам с хранением ключей в Keychain.
-
-**Мгновенная панель в меню-баре.** Левый клик открывает шкалы CPU, RAM и Swap, сортировку по памяти и мягкий **Quit** или подтверждённый **Stop**; правый клик даёт переход ко всем вкладкам (`⌘1`–`⌘6`) и **Workspace**.
-
-[Скачать DMG для macOS](https://github.com/iddictive/PortsKiller/releases/latest) · Apple silicon, macOS 13 или новее. Перенесите приложение в **Applications**; при первом запуске macOS может запросить подтверждение.
