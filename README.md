@@ -4,7 +4,7 @@
 
 <h1 align="center">PortsKiller</h1>
 
-<p align="center">Kill stuck ports, tame runaway AI agents, and watch your Mac’s memory and cloud bills from one native menu bar app.</p>
+<p align="center">Kill stuck ports, tame runaway AI agents, and track Mac memory and cloud bills in one menu bar app.</p>
 
 <p align="center">
   <a href="https://github.com/iddictive/PortsKiller/releases/latest">Download for macOS</a> ·
