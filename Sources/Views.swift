@@ -231,11 +231,7 @@ struct MenuContentView: View {
 
     private var headerCountText: String? {
         if showingSpending {
-            let count = operationsModel.activeConfiguredProviders.count
-                + (operationsModel.billing != nil ? 1 : 0)
-                + (operationsModel.focusBilling != nil ? 1 : 0)
-                + operationsModel.spendingConfig.subscriptions.filter(\.isEnabled).count
-            return count > 0 ? "\(count) \(count == 1 ? "source" : "sources")" : nil
+            return nil
         }
         guard !showingSettings && !showingOperations, model.activeScanCompletedAt != nil else { return nil }
         switch model.processViewMode {

@@ -3,7 +3,7 @@
 set -e
 
 function default_portskiller_version() {
-    echo "0.15.1"
+    echo "0.15.2"
 }
 
 function version_sort_key() {

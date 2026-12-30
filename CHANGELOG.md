@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.2
+
+### Improved
+- Simplified the **Spending** overview into one compact summary card (donut, budget progress, category filter, and daily spend chart) above a single clean list of connected services without duplicate sections or text clutter.
+- Stripped prose, extra cards, and nested headers out of the **Spending** setup modals (**Services**, **Google**, **Plans**, provider setup, and budget) for faster scanning and one-click setup.
+
 ## 0.15.1
 
 ### Added
