@@ -2,29 +2,41 @@
 
 ## 0.15.0
 
-- Promoted **Spending** (`⌘6`) to its own top-level sidebar tab and streamlined **Workspace** (`⌘5`) into a dedicated Git, runtime, and delivery view without duplicate cloud/billing cards.
-- Built a configurable FinOps dashboard with native infographics: Hero Burn & Pace strip with budget gauge, interactive Category Share donut chart, Daily Spend & Top Services bar charts (with Cloud Run and Gemini breakdowns), and expandable connected service rows.
-- Added verified read-only Billing, Credit, Quota, and Usage API integrations for **20 developer & AI services** (OpenAI, Anthropic, OpenRouter, DeepSeek, xAI, fal.ai, ElevenLabs, Firecrawl, Tavily, Vercel FOCUS JSONL, Cloudflare, Railway GraphQL, DigitalOcean, Supabase, Neon, Resend, GitHub Billing, Cursor Team, PostHog US/EU, Stripe Fees), alongside Google Cloud CSV/BigQuery, FOCUS CSV, and customizable fixed monthly subscriptions (Cursor Pro, Claude Max, ChatGPT Pro, Vercel Pro, Supabase Pro, etc.) with macOS Keychain storage.
-- Redesigned the quick popover system strip into a balanced 3-column CPU, RAM, and Swap micro-meter bar, normalized row CPU to the 0–100% host scale (preventing 4-digit wraps), sized the list cleanly to 6 rows, removed the non-native `×` header and footer sparkle buttons, and softened the search focus ring.
+### Added
+- Dedicated **Spending** (`⌘6`) sidebar tab with monthly burn, daily pace, budget gauge, category breakdown chart, daily and per-service bar charts, and expandable provider rows.
+- Read-only billing, credit, quota, and usage tracking for 20 developer and AI services (OpenAI, Anthropic, OpenRouter, DeepSeek, xAI, fal.ai, ElevenLabs, Firecrawl, Tavily, Vercel, Cloudflare, Railway, DigitalOcean, Supabase, Neon, Resend, GitHub Billing, Cursor Team, PostHog, and Stripe), alongside Google Cloud CSV/BigQuery imports, FOCUS CSV imports, and fixed monthly subscriptions stored in macOS Keychain.
+
+### Improved
+- **Workspace** (`⌘5`) now focuses on repository Git state, local runtime links, and GitHub delivery without billing clutter.
+- Redesigned the menu bar popover with a three-column CPU, RAM, and Swap meter strip, clear 0–100% per-row CPU percentages, and a balanced six-row list.
 
 ## 0.14.0
 
-- Put **Dev** first (`⌘1`) as the default primary tab followed by **Agents** (`⌘2`), **Ports** (`⌘3`), **Activity** (`⌘4`), and **Operations** (`⌘5`).
-- Moved the system resource monitor (CPU, RAM, and Swap) into a compact visual meter card in the main sidebar above **Settings**, with one-click jump to **Activity**.
-- Simplified the menu bar indicator to a clean rounded terminal prompt (`>_`) and tabular metric with zero side dots or extra bars.
-- Enriched the quick popover **Apps** tab with live rolled-up RAM, CPU activity, listening ports, expandable child processes, and default `RAM ↓` sorting.
-- De-cluttered **Processes** in the quick popover and **Activity**: removed stacked warning banners and read-only padlock icons, hid macOS system daemons by default in the quick panel (still toggleable), and stabilized parent row RAM totals while expanded.
-- Fixed non-Git folder clicks in **Agents** (revealing folders in Finder instead of opening an Operations Git error) and made agent command rows expand inline to show child processes and paths.
+### Added
+- Compact CPU, RAM, and Swap meter card in the main sidebar above **Settings**, with one-click jump to **Activity**.
+- Rolled-up RAM, CPU, listening ports, expandable child processes, and default RAM sorting in the menu bar **Apps** tab.
+
+### Improved
+- Promoted **Dev** (`⌘1`) to the default opening tab, followed by **Agents** (`⌘2`), **Ports** (`⌘3`), **Activity** (`⌘4`), and **Workspace** (`⌘5`).
+- Simplified the menu bar item to a clean terminal icon and live tabular metric.
+- Hid background macOS system daemons by default in the menu bar popover, with a toggle when you need to inspect them.
+
+### Fixed
+- Opening a non-Git folder from **Agents** now reveals it in Finder instead of showing a Git repository error.
+- Agent command rows expand inline to show child processes and paths, and parent RAM totals stay stable while expanded.
 
 ## 0.13.0
 
-- Added a unified live process graph (`PPID`, process group, working directory, `.app` bundle, Git workspace, and listening ports) with non-double-counted rolled-up RAM and CPU.
-- Replaced flat process lists in **Activity** and the quick menu bar popover with expandable parent-to-child trees, real macOS app icons, inline clickable port and workspace chips, and a **Tree / Flat** toggle.
-- Added smart anomaly signals (high swap pressure, runaway or growing RAM, orphan port listeners, duplicate dev servers) and a verified cascade-stop preview that isolates protected children before sending `SIGTERM`.
-- Added cross-tab navigation across **Activity**, **Agents**, **Dev**, **Ports**, and **Operations → Workspace**.
-- Replaced the ambiguous white swap dot and red warning dot in the menu bar with a custom monochrome template glyph, crisp tabular readout, compact semantic pressure bar, and detailed tooltip.
-- Improved classification of local helper daemons (such as `codex-hooks-rs` and bundled language servers) so they stop appearing as unknown listeners.
-- Added `--scan-graph` and CLT-safe `--run-self-tests` CLI diagnostics.
+### Added
+- Expandable parent-to-child process trees in **Activity** and the menu bar popover, with real macOS app icons, clickable port and workspace chips, and a **Tree / Flat** switch.
+- Attention signals for high swap pressure, runaway or growing RAM, orphan port listeners, and duplicate dev servers.
+- Verified stop preview that separates stoppable child processes from protected apps before stopping a process tree.
+- One-click navigation across **Activity**, **Agents**, **Dev**, **Ports**, and **Workspace**.
+
+### Improved
+- Rolled-up RAM and CPU totals across parent-child process trees without double counting.
+- Clearer labels for local helper processes and background language servers so they no longer show up as unknown listeners.
+- Replaced ambiguous menu bar status dots with a clean monochrome icon, tabular readout, and detailed hover summary.
 
 ## 0.6.0
 

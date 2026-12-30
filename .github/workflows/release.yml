@@ -4,6 +4,13 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "TASKS.md"
+      - "docs/**"
+      - "assets/**"
+      - ".github/**"
     tags:
       - "v*"
   workflow_dispatch:
