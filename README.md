@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/iddictive/PortsKiller/releases/latest">Download for macOS</a> ·
+  <a href="https://www.youtube.com/watch?v=qHrb1v862C4">4K Video</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#spending">Spending</a> ·
   <a href="#build-from-source">Build from source</a> ·
@@ -35,6 +36,18 @@ The release DMG targets Apple silicon on macOS 13 or later. Because the app is a
 
 <p align="center">
   <img src="assets/portskiller-popover.png" alt="PortsKiller menu bar popover with CPU, RAM, and Swap meters and running processes sorted by memory" width="360">
+</p>
+
+## 4K product demo
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=qHrb1v862C4">
+    <img src="assets/promo-video-en.webp" alt="Watch the PortsKiller 4K60 product demo on YouTube" width="900">
+  </a>
+</p>
+
+<p align="center">
+  Watch in 4K60 on YouTube: <a href="https://www.youtube.com/watch?v=qHrb1v862C4">English</a> · <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">Русский</a>
 </p>
 
 ## Monitor ports, agents, and process trees
@@ -115,6 +128,12 @@ swift run PortsKiller --run-self-tests # standalone CLI verification suite
 ## Русский
 
 PortsKiller — нативное приложение в строке меню macOS для контроля локальных dev-серверов, TCP-портов, процессов AI-агентов, дерева процессов и расходов на облака и AI-API.
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=YwbK9ANoWa4">
+    <img src="assets/promo-video-ru.webp" alt="Смотреть видео-демо PortsKiller в 4K60 на YouTube" width="900">
+  </a>
+</p>
 
 **Левый клик** по иконке в строке меню открывает быструю панель с вкладками **Apps** и **Processes**, шкалами нагрузки, сортировкой по памяти, раскрытием дочерних процессов, обычным завершением приложений (**Quit**) и подтверждённой остановкой (**Stop**). **Правый клик** открывает меню перехода к любой вкладке окна (`⌘1`–`⌘6`), **Repeat Prompts** и **Settings**.
 
