@@ -16,11 +16,73 @@ final class OperationsModel: ObservableObject {
     @Published var spendingConfig: SpendingConfiguration = SpendingConfiguration()
     @Published var openSpendingCatalogRequest = 0
     @Published private(set) var cloudProjects: [OperationsCloudProject]?
+    @Published private(set) var cloudAccount: OperationsCloudAccount?
+    @Published private(set) var cloudSDKInstalled: Bool = OperationsCloudSource.isSDKInstalled()
+    @Published private(set) var signingInCloud = false
+    @Published private(set) var discoveringBillingTables = false
+    @Published private(set) var didSearchBillingTables = false
+    @Published private(set) var discoveredBillingTables: [String] = []
+    @Published private(set) var lastRefreshWasExport = false
 
     func requestOpenSpendingCatalog() {
         openSpendingCatalogRequest &+= 1
     }
-    @Published private(set) var lastRefreshWasExport = false
+
+    func refreshCloudAccountStatus() {
+        cloudSDKInstalled = OperationsCloudSource.isSDKInstalled()
+        guard cloudSDKInstalled else {
+            cloudAccount = nil
+            return
+        }
+        Task {
+            if let accounts = try? await OperationsCloudSource.authAccounts() {
+                self.cloudAccount = accounts.first(where: \.isActive) ?? accounts.first
+            }
+            if self.cloudAccount != nil, self.cloudProjects == nil {
+                self.cloudProjects = try? await OperationsCloudSource.connectedProjects()
+            }
+        }
+    }
+
+    func signInToGoogleCloud() {
+        guard !signingInCloud else { return }
+        let switching = cloudAccount != nil
+        signingInCloud = true
+        issue = nil
+        Task {
+            defer { signingInCloud = false }
+            do {
+                try await OperationsCloudSource.signInWithGoogle(force: switching)
+                let accounts = try await OperationsCloudSource.authAccounts()
+                self.cloudAccount = accounts.first(where: \.isActive) ?? accounts.first
+                self.cloudProjects = try? await OperationsCloudSource.connectedProjects()
+                if let projects = self.cloudProjects, !projects.isEmpty {
+                    self.discoverGoogleBillingTables()
+                }
+            } catch {
+                self.issue = error.localizedDescription
+            }
+        }
+    }
+
+    func discoverGoogleBillingTables() {
+        guard !discoveringBillingTables else { return }
+        discoveringBillingTables = true
+        Task {
+            defer { discoveringBillingTables = false }
+            let projects: [OperationsCloudProject]
+            if let existing = self.cloudProjects {
+                projects = existing
+            } else if let fetched = try? await OperationsCloudSource.connectedProjects() {
+                self.cloudProjects = fetched
+                projects = fetched
+            } else {
+                return
+            }
+            self.discoveredBillingTables = await OperationsCloudSource.discoverBillingTables(in: projects)
+            self.didSearchBillingTables = true
+        }
+    }
     @Published private(set) var busy = false
     @Published private(set) var issue: String?
     private var loaded = false
@@ -266,6 +328,10 @@ final class OperationsModel: ObservableObject {
         providerReports: [OperationsCostProvider: OperationsProviderCostSnapshot] = [:],
         spendingConfig: SpendingConfiguration = SpendingConfiguration(),
         cloudProjects: [OperationsCloudProject]? = nil,
+        cloudAccount: OperationsCloudAccount? = nil,
+        cloudSDKInstalled: Bool = true,
+        discoveredBillingTables: [String] = [],
+        didSearchBillingTables: Bool = false,
         lastRefreshWasExport: Bool = false,
         issue: String? = nil
     ) {
@@ -278,6 +344,10 @@ final class OperationsModel: ObservableObject {
         self.providerReports = providerReports
         self.spendingConfig = spendingConfig
         self.cloudProjects = cloudProjects
+        self.cloudAccount = cloudAccount
+        self.cloudSDKInstalled = cloudSDKInstalled
+        self.discoveredBillingTables = discoveredBillingTables
+        self.didSearchBillingTables = didSearchBillingTables
         self.lastRefreshWasExport = lastRefreshWasExport
         self.issue = issue
     }
@@ -374,9 +444,17 @@ struct OperationsView: View {
                         .font(.system(size: 12, weight: .medium))
                     }
                 }
-                SecureField(provider.credentialHint, text: $providerToken).textFieldStyle(.roundedBorder)
-                Toggle("Save token in macOS Keychain", isOn: $saveProviderToken)
-                    .font(.callout)
+                WorkspaceSecureField(placeholder: provider.credentialHint, text: $providerToken, height: 34)
+                HStack(spacing: 10) {
+                    Text("Save token in macOS Keychain")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.ink)
+                    Spacer()
+                    Toggle("", isOn: $saveProviderToken)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
                 Text(saveProviderToken
                      ? "Stored locally in your macOS Login Keychain for future refreshes."
                      : "Used once to read this provider’s costs. Not saved.")
@@ -387,9 +465,17 @@ struct OperationsView: View {
                             OperationsKeychain.deleteToken(for: provider)
                             providerToConnect = nil
                         }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.negative)
+                        .buttonStyle(WorkspaceButton(restingFill: true))
                     }
                     Spacer()
-                    Button("Cancel") { providerToConnect = nil }.keyboardShortcut(.cancelAction)
+                    Button("Cancel") { providerToConnect = nil }
+                        .keyboardShortcut(.cancelAction)
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .buttonStyle(WorkspaceButton(restingFill: true))
                     Button("Read costs") {
                         let token = providerToken.trimmingCharacters(in: .whitespacesAndNewlines)
                         if saveProviderToken {
@@ -398,8 +484,13 @@ struct OperationsView: View {
                         providerToken = ""
                         providerToConnect = nil
                         model.refreshProvider(provider, token: token)
-                    }.keyboardShortcut(.defaultAction)
-                        .disabled(providerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .frame(height: 30)
+                    .buttonStyle(WorkspacePrimaryButton())
+                    .disabled(providerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }.padding(WorkspaceStyle.gutter).frame(width: 390)
         }
@@ -603,15 +694,32 @@ struct OperationsView: View {
                 Text("Existing billing export").font(.headline)
                 Text("Use an existing standard billing export. PortsKiller uses the local Google CLI sign-in and doesn’t create tables or save access tokens. A query is limited to 256 MiB and may count toward BigQuery usage.")
                     .font(.callout).foregroundStyle(WorkspaceStyle.mutedInk).fixedSize(horizontal: false, vertical: true)
-                TextField("project.dataset.table", text: $exportTable).textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("operations.export-table")
+                WorkspaceTextField(
+                    placeholder: "project.dataset.table",
+                    text: $exportTable,
+                    symbol: "cylinder",
+                    monospaced: true,
+                    height: 34,
+                    identifier: "operations.export-table"
+                )
                 HStack {
                     Spacer()
-                    Button("Done") { showConnection = false }.keyboardShortcut(.cancelAction)
+                    Button("Done") { showConnection = false }
+                        .keyboardShortcut(.cancelAction)
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .buttonStyle(WorkspaceButton(restingFill: true))
                     Button("Read this month") {
                         showConnection = false
                         model.refreshExport(exportTable.trimmingCharacters(in: .whitespacesAndNewlines))
-                    }.keyboardShortcut(.defaultAction).disabled(exportTable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .frame(height: 30)
+                    .buttonStyle(WorkspacePrimaryButton())
+                    .disabled(exportTable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .padding(WorkspaceStyle.gutter)

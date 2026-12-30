@@ -280,6 +280,152 @@ struct WorkspaceButton: ButtonStyle {
     }
 }
 
+/// High-contrast primary action button for modals and setup flows (replaces raw AppKit blue buttons).
+struct WorkspacePrimaryButton: ButtonStyle {
+    var cornerRadius: CGFloat = WorkspaceStyle.controlRadius
+
+    private static let primaryInk = WorkspaceStyle.adaptive(dark: (0.06, 0.06, 0.07), light: (0.98, 0.98, 0.99))
+    private static let primaryFill = WorkspaceStyle.adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.88), light: (0.10, 0.10, 0.12, 0.92))
+    private static let primaryHover = WorkspaceStyle.adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.96), light: (0.10, 0.10, 0.12, 0.98))
+    private static let primaryPressed = WorkspaceStyle.adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.76), light: (0.10, 0.10, 0.12, 0.80))
+
+    func makeBody(configuration: Configuration) -> some View {
+        PrimaryContent(label: configuration.label, pressed: configuration.isPressed, cornerRadius: cornerRadius)
+    }
+
+    private struct PrimaryContent<Label: View>: View {
+        let label: Label
+        let pressed: Bool
+        let cornerRadius: CGFloat
+        @Environment(\.isEnabled) private var enabled
+        @WorkspaceState private var hovered = false
+
+        var body: some View {
+            label
+                .foregroundStyle(enabled ? WorkspacePrimaryButton.primaryInk : WorkspaceStyle.subtleInk)
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .onHover { hovered = $0 }
+        }
+
+        private var fill: Color {
+            guard enabled else { return WorkspaceStyle.control }
+            if pressed { return WorkspacePrimaryButton.primaryPressed }
+            if hovered { return WorkspacePrimaryButton.primaryHover }
+            return WorkspacePrimaryButton.primaryFill
+        }
+    }
+}
+
+/// Recessed translucent text input matching PortsKiller's glass surface system (zero raw AppKit roundedBorder chrome).
+struct WorkspaceTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var symbol: String? = nil
+    var monospaced: Bool = false
+    var height: CGFloat = 32
+    var identifier: String? = nil
+    @FocusState private var focused: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        HStack(spacing: 7) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(focused ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+            }
+            TextField(placeholder, text: $text, prompt: Text(""))
+                .textFieldStyle(.plain)
+                .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                .foregroundStyle(WorkspaceStyle.ink)
+                .focused($focused)
+                .overlay(alignment: .leading) {
+                    if text.isEmpty {
+                        Text(verbatim: placeholder)
+                            .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityIdentifier(identifier ?? "")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: height)
+        .background(
+            WorkspaceStyle.surfaceInput,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+        )
+        .overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+                    .strokeBorder(
+                        contrast == .increased ? Color(nsColor: .keyboardFocusIndicatorColor) : Color.primary.opacity(0.22),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// Recessed translucent secure API key field matching PortsKiller's glass surface system.
+struct WorkspaceSecureField: View {
+    let placeholder: String
+    @Binding var text: String
+    var symbol: String? = "key"
+    var height: CGFloat = 32
+    @FocusState private var focused: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        HStack(spacing: 7) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(focused ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+            }
+            SecureField(placeholder, text: $text, prompt: Text(""))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(WorkspaceStyle.ink)
+                .focused($focused)
+                .overlay(alignment: .leading) {
+                    if text.isEmpty {
+                        Text(verbatim: placeholder)
+                            .font(.system(size: 12))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: height)
+        .background(
+            WorkspaceStyle.surfaceInput,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+        )
+        .overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous)
+                    .strokeBorder(
+                        contrast == .increased ? Color(nsColor: .keyboardFocusIndicatorColor) : Color.primary.opacity(0.22),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 /// One stable search control on both the workspace canvas and the quick popover.
 struct WorkspaceFilterField: View {
     @Binding var query: String

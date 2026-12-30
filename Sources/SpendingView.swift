@@ -1264,31 +1264,45 @@ struct SpendingView: View {
             Text("Monthly budget (USD)")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(WorkspaceStyle.ink)
-            Text("Track your combined monthly API, cloud, and fixed-plan burn against a target.")
+            Text("Track combined API, cloud, and fixed-plan spend against your monthly target.")
                 .font(.system(size: 12))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
-            TextField("e.g. 250", text: $budgetDraft)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 13).monospacedDigit())
-            HStack {
+                .fixedSize(horizontal: false, vertical: true)
+            WorkspaceTextField(placeholder: "250", text: $budgetDraft, symbol: "dollarsign", monospaced: true, height: 34)
+            HStack(spacing: 8) {
                 if !monthlyBudgetText.isEmpty {
                     Button("Clear", role: .destructive) {
                         monthlyBudgetText = ""
                         editingBudget = false
                     }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.negative)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .buttonStyle(WorkspaceButton(destructive: true, cornerRadius: 8))
                 }
                 Spacer()
                 Button("Cancel") { editingBudget = false }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     monthlyBudgetText = budgetDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     editingBudget = false
                 }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 14)
+                .frame(height: 30)
+                .buttonStyle(WorkspacePrimaryButton(cornerRadius: 8))
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 340)
+        .frame(width: 360)
+        .background(WorkspaceStyle.canvas(solid: false))
     }
 
     private func issueBanner(_ message: String) -> some View {
@@ -1427,7 +1441,7 @@ struct SpendingHeaderActions: View {
 struct SpendingCatalogSheet: View {
     enum Tab: String, CaseIterable, Identifiable {
         case apis = "Live APIs"
-        case cloudCSV = "Cloud & CSV"
+        case cloudCSV = "Google & CSV"
         case plans = "Fixed Plans"
         var id: Self { self }
     }
@@ -1446,6 +1460,8 @@ struct SpendingCatalogSheet: View {
     @SpendingState private var scopeInput = ""
     @SpendingState private var budgetInput = ""
     @SpendingState private var saveToKeychain = true
+    @SpendingState private var hoveredProvider: OperationsCostProvider?
+    @FocusState private var searchFocused: Bool
 
     @SpendingState private var customPlanName = ""
     @SpendingState private var customPlanPrice = ""
@@ -1472,7 +1488,7 @@ struct SpendingCatalogSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                 Text("Configure spending")
                     .font(.system(size: 16, weight: .semibold))
@@ -1488,8 +1504,15 @@ struct SpendingCatalogSheet: View {
                     activeColor: WorkspaceStyle.selected
                 )
                 .fixedSize()
-                Button("Done", action: onClose)
-                    .keyboardShortcut(.cancelAction)
+                Button(action: onClose) {
+                    Text("Done")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.inkPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                }
+                .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
+                .keyboardShortcut(.cancelAction)
             }
 
             switch activeTab {
@@ -1506,11 +1529,19 @@ struct SpendingCatalogSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 620, height: 500)
+        .frame(width: 640, height: 540)
         .background(WorkspaceStyle.canvas(solid: reduceTransparency))
         .onAppear {
             if let provider = selectedProvider {
                 loadDraft(for: provider)
+            }
+            if activeTab == .cloudCSV {
+                model.refreshCloudAccountStatus()
+            }
+        }
+        .onChange(of: activeTab) { next in
+            if next == .cloudCSV {
+                model.refreshCloudAccountStatus()
             }
         }
         .onChange(of: selectedProvider) { next in
@@ -1525,6 +1556,8 @@ struct SpendingCatalogSheet: View {
         saveToKeychain = true
     }
 
+    // MARK: Tab 1 — Live APIs Catalog
+
     private var providerCatalogList: some View {
         let filtered = OperationsCostProvider.allCases.filter { provider in
             if let filterCategory, provider.category != filterCategory { return false }
@@ -1536,37 +1569,29 @@ struct SpendingCatalogSheet: View {
         }
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                TextField("Search 20 providers (Vercel, OpenAI, Supabase, Claude…)", text: $searchQuery)
-                    .textFieldStyle(.roundedBorder)
+            WorkspaceFilterField(
+                query: $searchQuery,
+                focus: $searchFocused,
+                prompt: "Search 20 providers (Vercel, OpenAI, Supabase, Claude…)",
+                label: "Search spending providers",
+                identifier: "spending.catalog-search",
+                height: 32,
+                clearsOnEscape: true
+            )
 
-                Menu {
-                    Button("All categories") { filterCategory = nil }
-                    Divider()
-                    ForEach(SpendingProviderCategory.allCases) { cat in
-                        Button(cat.rawValue) { filterCategory = cat }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(filterCategory?.rawValue ?? "All")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(WorkspaceStyle.surfaceInput, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            HStack(spacing: 6) {
+                categoryChip(title: "All", selected: filterCategory == nil) { filterCategory = nil }
+                ForEach(SpendingProviderCategory.allCases) { cat in
+                    categoryChip(title: cat.rawValue, selected: filterCategory == cat) { filterCategory = cat }
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                Spacer(minLength: 0)
             }
 
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(filtered.enumerated()), id: \.element.id) { index, provider in
                         let connected = OperationsProviderCosts.configured(provider) || model.spendingConfig.isEnabled(provider)
+                        let hovered = hoveredProvider == provider
                         Button {
                             selectedProvider = provider
                         } label: {
@@ -1575,36 +1600,40 @@ struct SpendingCatalogSheet: View {
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(provider.category.accentColor)
                                     .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 1) {
+                                VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(provider.title)
                                             .font(.system(size: 13, weight: .semibold))
                                             .foregroundStyle(WorkspaceStyle.ink)
-                                        Text(provider.category.rawValue)
-                                            .font(.system(size: 11))
+                                        Text(provider.dataModeLabel)
+                                            .font(.system(size: 10.5, weight: .medium))
                                             .foregroundStyle(WorkspaceStyle.subtleInk)
                                     }
                                     Text(provider.credentialHint)
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 11.5))
                                         .foregroundStyle(WorkspaceStyle.mutedInk)
                                         .lineLimit(1)
                                 }
-                                Spacer(minLength: 6)
-                                Text(provider.dataModeLabel)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(WorkspaceStyle.subtleInk)
-                                Text(connected ? "Connected" : "Connect")
+                                Spacer(minLength: 8)
+                                Text(connected ? "Connected" : "Set up")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(connected ? WorkspaceStyle.positive : WorkspaceStyle.inkPrimary)
-                                    .frame(width: 72, alignment: .trailing)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(WorkspaceStyle.subtleInk)
                             }
-                            .padding(.horizontal, 8)
-                            .frame(height: 46)
+                            .padding(.horizontal, 10)
+                            .frame(height: 48)
+                            .background(
+                                hovered ? WorkspaceStyle.rowHovered : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .onHover { hoveredProvider = $0 ? provider : (hoveredProvider == provider ? nil : hoveredProvider) }
                         if index + 1 < filtered.count {
-                            WorkspaceSeparator().padding(.leading, 42)
+                            WorkspaceSeparator().padding(.leading, 44)
                         }
                     }
                 }
@@ -1612,13 +1641,26 @@ struct SpendingCatalogSheet: View {
         }
     }
 
+    private func categoryChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+        }
+        .buttonStyle(WorkspaceButton(selected: selected, restingFill: !selected, cornerRadius: 7))
+    }
+
+    // MARK: Tab 1b — Provider Setup Step Form
+
     private func providerSetupForm(_ provider: OperationsCostProvider) -> some View {
         let hasSaved = OperationsKeychain.hasSavedToken(for: provider)
         let needsScope = provider.scopeRequired && scopeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let needsToken = !hasSaved && tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
                 Button {
                     selectedProvider = nil
                 } label: {
@@ -1629,82 +1671,122 @@ struct SpendingCatalogSheet: View {
                     }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButton(cornerRadius: 7))
 
                 Spacer()
 
                 Link(destination: provider.tokenPortalURL) {
-                    HStack(spacing: 4) {
-                        Text("Get API key")
+                    HStack(spacing: 5) {
+                        Text("Open \(provider.title) keys")
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 9.5, weight: .semibold))
                     }
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.accentBlue)
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .padding(.horizontal, 11)
+                    .frame(height: 28)
+                    .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: provider.symbolName)
-                    .font(.system(size: 18, weight: .medium))
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(provider.category.accentColor)
-                    .frame(width: 30)
+                    .frame(width: 34, height: 34)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(provider.title)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.ink)
-                    Text("\(provider.category.rawValue) · \(provider.dataModeLabel)")
-                        .font(.system(size: 11.5))
+                    Text("\(provider.category.rawValue) · \(provider.dataModeLabel) · Read-only sync")
+                        .font(.system(size: 12))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                 }
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(hasSaved ? "API key (leave blank to keep saved Keychain key)" : "API key")
+                Spacer()
+                if hasSaved {
+                    Text("Key saved in Keychain")
                         .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.positive)
+                }
+            }
+            .padding(14)
+            .background(
+                WorkspaceStyle.surfaceL2,
+                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+            )
+
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(hasSaved ? "API key (leave blank to keep saved key)" : "API key")
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
-                    SecureField(provider.credentialHint, text: $tokenInput)
-                        .textFieldStyle(.roundedBorder)
+                    WorkspaceSecureField(placeholder: provider.credentialHint, text: $tokenInput, height: 34)
                 }
 
                 if let scopeLabel = provider.scopeFieldLabel {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(provider.scopeRequired ? "\(scopeLabel) (required)" : "\(scopeLabel) (optional)")
-                            .font(.system(size: 11.5, weight: .medium))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(provider.scopeRequired ? "\(scopeLabel) · required" : "\(scopeLabel) · optional")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
-                        TextField(provider.scopeFieldPlaceholder ?? scopeLabel, text: $scopeInput)
-                            .textFieldStyle(.roundedBorder)
+                        WorkspaceTextField(
+                            placeholder: provider.scopeFieldPlaceholder ?? scopeLabel,
+                            text: $scopeInput,
+                            symbol: "building.2",
+                            monospaced: true,
+                            height: 34
+                        )
                     }
                 }
 
                 if provider.supportsUSDTotal {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Monthly alert limit in USD (optional)")
-                            .font(.system(size: 11.5, weight: .medium))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Monthly alert limit in USD · optional")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
-                        TextField("e.g. 50", text: $budgetInput)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 140)
+                        WorkspaceTextField(placeholder: "50", text: $budgetInput, symbol: "dollarsign", monospaced: true, height: 34)
+                            .frame(width: 160)
                     }
                 }
 
-                Toggle("Save API key in macOS Login Keychain", isOn: $saveToKeychain)
-                    .font(.system(size: 12.5))
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save key in macOS Keychain")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                        Text("Stored locally in Login Keychain; never written to disk or git.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $saveToKeychain)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+                .padding(.top, 2)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            HStack {
+            HStack(spacing: 10) {
                 if hasSaved || model.spendingConfig.isEnabled(provider) {
-                    Button("Disconnect", role: .destructive) {
+                    Button {
                         model.disconnectProvider(provider)
                         selectedProvider = nil
+                    } label: {
+                        Text("Disconnect")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(WorkspaceStyle.negative)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
                     }
+                    .buttonStyle(WorkspaceButton(destructive: true, cornerRadius: 8))
                 }
                 Spacer()
-                Button("Save & Sync") {
+                Button {
                     let cleanToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanScope = scopeInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     let budgetDecimal = Decimal(string: budgetInput.trimmingCharacters(in: .whitespacesAndNewlines), locale: Locale(identifier: "en_US_POSIX"))
@@ -1716,104 +1798,342 @@ struct SpendingCatalogSheet: View {
                         monthlyBudget: budgetDecimal
                     )
                     onClose()
+                } label: {
+                    Text("Save & Sync")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(.horizontal, 16)
+                        .frame(height: 32)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(WorkspacePrimaryButton(cornerRadius: 8))
                 .disabled(needsToken || needsScope)
             }
         }
     }
 
+    // MARK: Tab 2 — Google Cloud Sign-In, Auto-Discovery & CSV
+
     private var cloudAndCSVTab: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Google Cloud (Cloud Run, Gemini, Vertex AI)")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.ink)
-                    Text("Import a Billing Reports CSV grouped by SKU/Service or query an existing BigQuery billing export (256 MiB read cap, uses your local gcloud sign-in).")
-                        .font(.system(size: 12))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
+            VStack(alignment: .leading, spacing: 14) {
+                // Section 1: Google Cloud Account & Sign-in
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "cloud.fill")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(SpendingProviderCategory.cloudHosting.accentColor)
+                            .frame(width: 28, height: 28)
 
-                    HStack(spacing: 8) {
-                        TextField("project.dataset.table (BigQuery export)", text: $exportTable)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("operations.export-table")
-                        Button("Read BigQuery") {
-                            model.refreshExport(exportTable.trimmingCharacters(in: .whitespacesAndNewlines))
-                            onClose()
-                        }
-                        .disabled(exportTable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
-                    }
-
-                    HStack(spacing: 8) {
-                        Button("Import Billing CSV…") {
-                            pickCSV { url in
-                                model.importReport(url)
-                                onClose()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Google Cloud")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(WorkspaceStyle.ink)
+                            if let account = model.cloudAccount {
+                                let projectSuffix = model.cloudProjects.map { " · \($0.count) \($0.count == 1 ? "project" : "projects")" } ?? ""
+                                Text(verbatim: "Signed in as \(account.account)\(projectSuffix)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(WorkspaceStyle.positive)
+                                    .lineLimit(1)
+                            } else if !model.cloudSDKInstalled {
+                                Text("Google Cloud CLI not installed · use CSV import below or install gcloud")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                            } else {
+                                Text("Sign in with your Google account to query Cloud Run, Gemini, and billing exports.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(WorkspaceStyle.mutedInk)
                             }
                         }
-                        Button("Check gcloud CLI") {
-                            model.connectCloud()
+
+                        Spacer(minLength: 8)
+
+                        if model.cloudSDKInstalled {
+                            if model.cloudAccount == nil {
+                                Button {
+                                    model.signInToGoogleCloud()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if model.signingInCloud {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "person.badge.key")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                        }
+                                        Text("Sign in with Google")
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 30)
+                                }
+                                .buttonStyle(WorkspacePrimaryButton(cornerRadius: 8))
+                                .disabled(model.signingInCloud)
+                                .help("Opens Google OAuth sign-in in your browser via local gcloud CLI")
+                            } else {
+                                Button {
+                                    model.signInToGoogleCloud()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if model.signingInCloud {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "arrow.triangle.2.circlepath")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        Text("Switch account")
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 28)
+                                }
+                                .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
+                                .disabled(model.signingInCloud)
+                                .help("Sign in with another Google account via local gcloud CLI")
+                            }
+                        } else {
+                            Link(destination: URL(string: "https://cloud.google.com/sdk/docs/install")!) {
+                                HStack(spacing: 4) {
+                                    Text("Install gcloud")
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                .padding(.horizontal, 11)
+                                .frame(height: 28)
+                                .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
                         }
-                        Link("Google Cloud Console ↗", destination: URL(string: "https://console.cloud.google.com/billing")!)
-                            .font(.system(size: 12))
                     }
 
-                    if let projects = model.cloudProjects {
-                        Text("gcloud CLI connected (\(projects.count) visible \(projects.count == 1 ? "project" : "projects")).")
+                    if let issue = model.issue, !issue.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WorkspaceStyle.caution)
+                            Text(issue)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(WorkspaceStyle.caution)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    WorkspaceSeparator()
+
+                    // BigQuery Export discovery + sync
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("BigQuery billing export (Cloud Run, Vertex AI, Gemini)")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            Spacer()
+                            if model.cloudAccount != nil {
+                                Button {
+                                    model.discoverGoogleBillingTables()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if model.discoveringBillingTables {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "sparkle.magnifyingglass")
+                                                .font(.system(size: 10.5, weight: .medium))
+                                        }
+                                        Text(model.discoveringBillingTables ? "Scanning…" : "Auto-find table")
+                                    }
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 24)
+                                }
+                                .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 6))
+                                .disabled(model.discoveringBillingTables)
+                                .help("Free metadata scan for gcp_billing_export_* tables across your projects (0 bytes billed)")
+                            }
+                        }
+
+                        if !model.discoveredBillingTables.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(model.discoveredBillingTables, id: \.self) { table in
+                                    Button {
+                                        exportTable = table
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: exportTable == table ? "checkmark.circle.fill" : "tablecells")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(exportTable == table ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
+                                            Text(verbatim: table)
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 26)
+                                        .background(
+                                            exportTable == table ? WorkspaceStyle.selected : WorkspaceStyle.surfaceWell,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } else if model.didSearchBillingTables && !model.discoveringBillingTables {
+                            Text("No billing export tables found across your projects. Import a Billing CSV or paste a table path manually.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        HStack(spacing: 8) {
+                            WorkspaceTextField(
+                                placeholder: "project.dataset.gcp_billing_export_v1_...",
+                                text: $exportTable,
+                                symbol: "cylinder",
+                                monospaced: true,
+                                height: 32,
+                                identifier: "operations.export-table"
+                            )
+                            Button {
+                                model.refreshExport(exportTable.trimmingCharacters(in: .whitespacesAndNewlines))
+                                onClose()
+                            } label: {
+                                Text("Sync month")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 32)
+                            }
+                            .buttonStyle(WorkspacePrimaryButton(cornerRadius: 8))
+                            .disabled(exportTable.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                pickCSV { url in
+                                    model.importReport(url)
+                                    onClose()
+                                }
+                            } label: {
+                                Label("Import Billing CSV…", systemImage: "square.and.arrow.down")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 30)
+                            }
+                            .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
+
+                            Link(destination: URL(string: "https://console.cloud.google.com/billing")!) {
+                                HStack(spacing: 4) {
+                                    Text("Billing Console")
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                            }
+
+                            Spacer()
+                            Text("256 MiB query cap")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                        }
+                    }
+
+                    WorkspaceSeparator()
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Exclude Gemini charges")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            Text("Keep Cloud Run, Storage, and other Vertex AI separate from Gemini SKUs.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
+                        }
+                        Spacer()
+                        Toggle("", isOn: $excludeGemini)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(16)
+                .background(
+                    WorkspaceStyle.surfaceL2,
+                    in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+                )
+
+                // Section 2: FOCUS CSV & Monthly Budget side-by-side
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("FOCUS CSV import")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.ink)
+                        Text("Offline multi-cloud CSV (Vercel, Cloudflare, AWS, Azure).")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(WorkspaceStyle.positive)
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            pickCSV { url in
+                                model.importFocusReport(url)
+                                onClose()
+                            }
+                        } label: {
+                            Label("Import FOCUS CSV…", systemImage: "doc.badge.plus")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                        }
+                        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
                     }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        WorkspaceStyle.surfaceL2,
+                        in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+                    )
 
-                    Toggle("Exclude identified Gemini charges from Google Cloud total", isOn: $excludeGemini)
-                        .font(.system(size: 12))
-                        .padding(.top, 2)
-                }
-
-                WorkspaceSeparator()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("FOCUS CSV (Vercel, Cloudflare, AWS, Azure, multi-cloud)")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.ink)
-                    Text("Import any standard FOCUS v1.0+ cost CSV for a single billing period and currency.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                    Button("Import FOCUS CSV…") {
-                        pickCSV { url in
-                            model.importFocusReport(url)
-                            onClose()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Monthly budget")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.ink)
+                        Text("Target total USD burn across APIs, cloud, and plans.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 8) {
+                            WorkspaceTextField(placeholder: "250", text: $monthlyBudgetText, symbol: "dollarsign", monospaced: true, height: 30)
+                                .frame(width: 110)
+                            Text("USD / mo")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(WorkspaceStyle.subtleInk)
                         }
                     }
-                }
-
-                WorkspaceSeparator()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Monthly USD budget")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.ink)
-                    HStack(spacing: 8) {
-                        TextField("e.g. 250", text: $monthlyBudgetText)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 140)
-                        Text("USD / month")
-                            .font(.system(size: 12))
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
-                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        WorkspaceStyle.surfaceL2,
+                        in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+                    )
                 }
             }
         }
     }
 
+    // MARK: Tab 3 — Fixed Plans
+
     private var fixedPlansTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Add fixed developer subscriptions (services without a public personal billing API, such as Cursor Pro, Claude Max, ChatGPT Pro, Hetzner, or Fly.io).")
+                Text("Add fixed developer plans that do not offer a personal billing API (Cursor Pro, Claude Max, ChatGPT Pro, Hetzner, Fly.io, Render).")
                     .font(.system(size: 12))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 8)], spacing: 8) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 8)], spacing: 8) {
                     ForEach(SpendingSubscription.presets) { preset in
                         let alreadyAdded = model.spendingConfig.subscriptions.contains {
                             $0.name.localizedCaseInsensitiveCompare(preset.name) == .orderedSame
@@ -1821,7 +2141,10 @@ struct SpendingCatalogSheet: View {
                         Button {
                             if !alreadyAdded { model.addSubscription(preset) }
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
+                                Image(systemName: alreadyAdded ? "checkmark.circle.fill" : preset.category.symbolName)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(alreadyAdded ? WorkspaceStyle.positive : preset.category.accentColor)
                                 Text(verbatim: preset.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(WorkspaceStyle.ink)
@@ -1830,11 +2153,13 @@ struct SpendingCatalogSheet: View {
                                 Text(verbatim: preset.monthlyAmount.formatted(.currency(code: preset.currency)))
                                     .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(alreadyAdded ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .padding(.horizontal, 10)
-                            .frame(height: 34)
+                            .frame(height: 36)
                             .background(
-                                alreadyAdded ? WorkspaceStyle.positive.opacity(0.10) : WorkspaceStyle.surfaceInput,
+                                alreadyAdded ? WorkspaceStyle.positive.opacity(0.10) : WorkspaceStyle.surfaceL2,
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                             )
                         }
@@ -1845,24 +2170,16 @@ struct SpendingCatalogSheet: View {
 
                 WorkspaceSeparator()
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     Text("Custom monthly plan")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.ink)
+
                     HStack(spacing: 8) {
-                        TextField("Name (e.g. Hetzner VPS)", text: $customPlanName)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("USD/mo", text: $customPlanPrice)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 82)
-                        Picker("", selection: $customPlanCategory) {
-                            ForEach(SpendingProviderCategory.allCases) { cat in
-                                Text(cat.rawValue).tag(cat)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 135)
-                        Button("Add") {
+                        WorkspaceTextField(placeholder: "Name (e.g. Hetzner VPS)", text: $customPlanName, height: 32)
+                        WorkspaceTextField(placeholder: "20", text: $customPlanPrice, symbol: "dollarsign", monospaced: true, height: 32)
+                            .frame(width: 96)
+                        Button {
                             let name = customPlanName.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !name.isEmpty,
                                   let amount = Decimal(string: customPlanPrice.trimmingCharacters(in: .whitespacesAndNewlines), locale: Locale(identifier: "en_US_POSIX")),
@@ -1875,9 +2192,26 @@ struct SpendingCatalogSheet: View {
                             ))
                             customPlanName = ""
                             customPlanPrice = ""
+                        } label: {
+                            Text("Add plan")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .frame(height: 32)
                         }
+                        .buttonStyle(WorkspacePrimaryButton(cornerRadius: 8))
                         .disabled(customPlanName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || Decimal(string: customPlanPrice.trimmingCharacters(in: .whitespacesAndNewlines), locale: Locale(identifier: "en_US_POSIX")) == nil)
                     }
+
+                    WorkspaceSegmentedControl(
+                        options: SpendingProviderCategory.allCases,
+                        selection: $customPlanCategory,
+                        title: \.rawValue,
+                        horizontalPadding: 9,
+                        height: 24,
+                        trackColor: WorkspaceStyle.surfaceRail,
+                        activeColor: WorkspaceStyle.selected,
+                        expand: true
+                    )
                 }
             }
         }

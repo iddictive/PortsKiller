@@ -22,6 +22,12 @@ struct OperationsBillingSnapshot: Codable, Sendable {
     var totalNet: Decimal { rows.reduce(0) { $0 + $1.net } }
 }
 
+struct OperationsCloudAccount: Decodable, Equatable, Sendable {
+    let account: String
+    let status: String
+    var isActive: Bool { status.uppercased() == "ACTIVE" }
+}
+
 struct OperationsCloudProject: Decodable, Sendable, Identifiable {
     let id: String
     let name: String
@@ -149,6 +155,71 @@ enum OperationsCloudSource {
         return rows
     }
 
+    private static var sdkDirs: [String] {
+        [
+            "/opt/homebrew/share/google-cloud-sdk/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/local/share/google-cloud-sdk/bin",
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("google-cloud-sdk/bin").path
+        ]
+    }
+
+    static func isSDKInstalled() -> Bool {
+        sdkDirs.map { $0 + "/gcloud" }.contains(where: FileManager.default.isExecutableFile(atPath:))
+    }
+
+    static func authAccounts() async throws -> [OperationsCloudAccount] {
+        let data = try await run("gcloud", ["auth", "list", "--format=json"], failure: .disconnected)
+        return (try? JSONDecoder().decode([OperationsCloudAccount].self, from: data)) ?? []
+    }
+
+    static func signInWithGoogle(force: Bool = false) async throws {
+        // Opens the user's default macOS browser for standard Google OAuth via local gcloud CLI.
+        // Zero tokens are stored inside PortsKiller.
+        var args = ["auth", "login", "--quiet"]
+        if force { args.append("--force") }
+        _ = try await run("gcloud", args, failure: .disconnected, timeoutSeconds: 120)
+    }
+
+    /// Free metadata-only discovery (`bq ls`, 0 bytes billed) of standard `gcp_billing_export_*` tables.
+    static func discoverBillingTables(in projects: [OperationsCloudProject]) async -> [String] {
+        struct DatasetEntry: Decodable {
+            struct Ref: Decodable { let datasetId: String; let projectId: String }
+            let datasetReference: Ref
+        }
+        struct TableEntry: Decodable {
+            struct Ref: Decodable { let projectId: String; let datasetId: String; let tableId: String }
+            let tableReference: Ref
+        }
+        var found: [String] = []
+        for project in projects.prefix(8) {
+            guard let dsData = try? await run("bq", ["ls", "--format=json", "--max_results=20", "--project_id=\(project.id)"], failure: .exportFailed, timeoutSeconds: 8),
+                  let datasets = try? JSONDecoder().decode([DatasetEntry].self, from: dsData) else { continue }
+            let prioritized = datasets.sorted { lhs, rhs in
+                let lHit = isLikelyBillingName(lhs.datasetReference.datasetId)
+                let rHit = isLikelyBillingName(rhs.datasetReference.datasetId)
+                if lHit != rHit { return lHit }
+                return lhs.datasetReference.datasetId < rhs.datasetReference.datasetId
+            }
+            for ds in prioritized.prefix(4) {
+                let spec = "\(ds.datasetReference.projectId):\(ds.datasetReference.datasetId)"
+                guard let tblData = try? await run("bq", ["ls", "--format=json", "--max_results=30", spec], failure: .exportFailed, timeoutSeconds: 8),
+                      let tables = try? JSONDecoder().decode([TableEntry].self, from: tblData) else { continue }
+                for tbl in tables where tbl.tableReference.tableId.lowercased().hasPrefix("gcp_billing_export_") {
+                    let full = "\(tbl.tableReference.projectId).\(tbl.tableReference.datasetId).\(tbl.tableReference.tableId)"
+                    if !found.contains(full) { found.append(full) }
+                }
+            }
+        }
+        return found.sorted()
+    }
+
+    private static func isLikelyBillingName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("billing") || lower.contains("cost") || lower.contains("finops") || lower.contains("export")
+    }
+
     static func connectedProjects() async throws -> [OperationsCloudProject] {
         let data = try await run("gcloud",
             ["projects", "list", "--quiet", "--limit=200", "--format=json(projectId,name)"],
@@ -198,16 +269,19 @@ enum OperationsCloudSource {
         return .init(importedAt: Date(), currency: currencies.first, period: "Current month · UTC", rows: rows)
     }
 
-    private static func run(_ command: String, _ args: [String], failure: Failure) async throws -> Data {
+    private static func run(_ command: String, _ args: [String], failure: Failure, timeoutSeconds: Double = 20) async throws -> Data {
         try await Task.detached(priority: .utility) {
-            let dirs = ["/opt/homebrew/share/google-cloud-sdk/bin", "/opt/homebrew/bin",
-                        "/usr/local/bin", "/usr/local/share/google-cloud-sdk/bin"]
-            guard let cli = dirs.map({ $0 + "/" + command }).first(where: FileManager.default.isExecutableFile(atPath:)) else {
+            guard let cli = sdkDirs.map({ $0 + "/" + command }).first(where: FileManager.default.isExecutableFile(atPath:)) else {
                 throw Failure.sdkMissing
             }
             let process = Process(), output = Pipe()
             process.executableURL = URL(fileURLWithPath: cli)
             process.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            let existingPath = env["PATH"] ?? "/usr/bin:/bin"
+            let extraPaths = sdkDirs.joined(separator: ":")
+            env["PATH"] = "\(extraPaths):\(existingPath)"
+            process.environment = env
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
             process.standardInput = FileHandle.nullDevice
@@ -215,7 +289,7 @@ enum OperationsCloudSource {
             let timeout = DispatchWorkItem {
                 if process.isRunning { process.terminate() }
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: timeout)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
             defer { timeout.cancel() }
             let handle = output.fileHandleForReading
             var data = Data()

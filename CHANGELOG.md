@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.1
+
+### Added
+- Sign in to Google Cloud directly from **Spending → Google & CSV** using your local Google account, with automatic active-account detection and one-click BigQuery billing table discovery (`Auto-find table`, metadata-only with zero query cost).
+
+### Improved
+- Redesigned all **Spending** setup modals (**Live APIs**, **Google & CSV**, **Fixed Plans**, provider connection, and monthly budget) to match PortsKiller’s translucent glass window design with consistent inputs, switches, and clear button hierarchy.
+
 ## 0.15.0
 
 ### Added
