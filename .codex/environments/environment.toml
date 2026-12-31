@@ -19,3 +19,8 @@ command = "swift run PortsKiller --scan-agents"
 name = "Package App"
 icon = "tool"
 command = "scripts/build-app.sh"
+
+[[actions]]
+name = "Run Native Automation Lab"
+icon = "test"
+command = "PORTSKILLER_APP_ONLY=1 bash scripts/build-app.sh && .build/PortsKiller.app/Contents/MacOS/PortsKiller --native-automation-lab"

@@ -12,6 +12,27 @@ enum PortsKillerMain {
         if CommandLine.arguments == [CommandLine.arguments[0], "--run-mcp-worker"] {
             MCPWorker.runAndExit()
         }
+        if CommandLine.arguments == [CommandLine.arguments[0], "--native-plan-validate"] {
+            // Local contract validation only; never dispatches an operation.
+            // Bound input before parsing and do not echo plan contents.
+            let input = FileHandle.standardInput.readData(ofLength: OWNAutomationPlanWire.maximumPayloadBytes + 1)
+            do {
+                let plan = try OWNAutomationPlanWire.decode(input)
+                print("{\"valid\":true,\"steps\":\(plan.steps.count)}")
+                exit(0)
+            } catch {
+                print("{\"valid\":false}")
+                exit(2)
+            }
+        }
+        if CommandLine.arguments == [CommandLine.arguments[0], "--native-automation-fixture"] {
+            OWNAutomationLab.runFixtureAndExit()
+        }
+        if CommandLine.arguments == [CommandLine.arguments[0], "--native-automation-lab"] {
+            Task { @MainActor in await OWNAutomationLab.runAndExit() }
+            RunLoop.main.run()
+            exit(1)
+        }
         if CommandLine.arguments.contains("--run-self-tests") {
             SelfTests.runAllAndExit()
         }

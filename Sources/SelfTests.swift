@@ -19,6 +19,7 @@ enum SelfTests {
         testSpendingDecodersAndAggregator()
         testLiveScanProducesConsistentGraph()
         testConnectorConfigurationAndURLGuard()
+        testNativeAutomationWireGuard()
 
         if failures.isEmpty {
             print("[PASS] PortsKiller self-tests: all checks passed")
@@ -42,6 +43,19 @@ enum SelfTests {
         let config = try? JSONDecoder().decode(GeminiBridgeConfiguration.self, from: old)
         expect(config?.oauthRedirectURIs == [], "Old configuration reads without OAuth overrides")
         expect(GeminiBridgeSnapshot.empty.canRestart == false, "Unknown launchd owner not controllable")
+    }
+
+    private static func testNativeAutomationWireGuard() {
+        let valid = Data(#"{"version":1,"timeout_ms":5000,"steps":[{"op":"press","selector":{"role":"AXButton","label":"Commit"}}]}"#.utf8)
+        expect((try? OWNAutomationPlanWire.decode(valid))?.steps.count == 1, "Native local plan schema")
+        let invalid = [
+            #"{"version":1,"timeout_ms":5000,"steps":[{"op":"shell","selector":{"id":"x"}}]}"#,
+            #"{"version":1,"version":1,"timeout_ms":5000,"steps":[{"op":"press","selector":{"id":"x"}}]}"#,
+            #"{"version":1,"timeout_ms":5000,"target":"foreign","steps":[{"op":"press","selector":{"id":"x"}}]}"#
+        ]
+        for value in invalid {
+            expect((try? OWNAutomationPlanWire.decode(Data(value.utf8))) == nil, "Unapproved native plan rejected")
+        }
     }
 
     private static func expect(_ condition: Bool, _ message: String) {
