@@ -199,7 +199,7 @@ def _read_runtime_settings() -> dict[str, Any]:
     except (ValueError, UnicodeError) as exc:
         raise ValueError("Invalid runtime_settings.json.") from exc
     required = {"allowed_roots", "command_profile", "agy_enabled"}
-    optional = {"oauth_redirect_uris","capabilities",*LIMIT_RANGES.keys()}
+    optional = {"oauth_redirect_uris","allow_native_loopback_callbacks","capabilities",*LIMIT_RANGES.keys()}
     if not isinstance(obj, dict) or not required <= set(obj) or set(obj) - required - optional:
         raise ValueError("Invalid runtime settings keys.")
     if "capabilities" in obj:
@@ -209,6 +209,8 @@ def _read_runtime_settings() -> dict[str, Any]:
     for limit,(low,high) in LIMIT_RANGES.items():
         if limit in obj and (type(obj[limit]) is not int or not low <= obj[limit] <= high):
             raise ValueError(f"Invalid {limit}.")
+    if "allow_native_loopback_callbacks" in obj and type(obj["allow_native_loopback_callbacks"]) is not bool:
+        raise ValueError("allow_native_loopback_callbacks must be boolean.")
     if "oauth_redirect_uris" in obj:
         redirects = obj["oauth_redirect_uris"]
         if not isinstance(redirects, list) or len(redirects) > 32 or any(not _is_valid_redirect_uri(uri) or "?" in uri for uri in redirects):
@@ -318,6 +320,7 @@ def _build_config() -> dict[str, Any]:
         "oauth_state_path": oauth_state_path,
         "public_base_url": public_url.rstrip("/"),
         "own_legacy_client_alias": _legacy_alias({"own_legacy_client_alias":os.getenv("OWN_LEGACY_CLIENT_ALIAS","").strip()}),
+        "allow_native_loopback_callbacks": runtime.get("allow_native_loopback_callbacks", _env_bool("OAUTH_ALLOW_NATIVE_LOOPBACK_CALLBACKS", False)),
         "oauth_allowed_redirect_uris": list(dict.fromkeys(
             [v.strip() for v in os.getenv("OAUTH_ALLOWED_REDIRECT_URIS", "").split(",") if v.strip()]
             + runtime.get("oauth_redirect_uris", [])
@@ -2270,6 +2273,7 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         state_path=cfg.get("oauth_state_path"),
         public_base_url=cfg.get("public_base_url", ""),
         allowed_redirect_uris=cfg.get("oauth_allowed_redirect_uris"),
+        allow_native_loopback_callbacks=cfg.get("allow_native_loopback_callbacks", False),
     )
     activity_path = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent / "bridge_activity.json"
     try:

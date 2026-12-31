@@ -117,6 +117,8 @@ class GeminiMacMcpTests(unittest.TestCase):
             "agy_bin": str(self.fake_agy),
         }
         test_name = self._testMethodName
+        if test_name == "test_native_loopback_dcr_exact_pkce":
+            self.config["allow_native_loopback_callbacks"] = True
         if test_name == "test_default_trash_permission_denied_preserves_file":
             self.config.pop("trash_dir")
         if test_name.startswith(("test_turbo_", "test_capability_")):
@@ -332,6 +334,64 @@ class GeminiMacMcpTests(unittest.TestCase):
         tokens = self.client.post(f"{self.base_http}/token", data=grant)
         self.assertEqual(tokens.status_code, 200)
         self.assertIn("result", self._rpc("tools/list", {}, token=tokens.json()["access_token"]))
+
+    def test_native_loopback_dcr_exact_pkce(self) -> None:
+        from oauth_proxy import OAuth21Store
+        default = OAuth21Store(self.owner_pw, self.token, public_base_url=self.base_http)
+        self.assertFalse(default.redirect_allowed("http://127.0.0.1:57358/callback"))
+        invalid = (
+            "http://127.0.0.1:57358/other",
+            "http://127.0.0.1:57358/callback/not-a-valid-id",
+            "http://127.0.0.1:57358/callback?x=y",
+            "http://127.0.0.1:57358/callback#fragment",
+            "http://localhost:57358/callback",
+            "http://127.0.0.2:57358/callback",
+            "http://127.0.0.1.evil.invalid:57358/callback",
+            "http://user@127.0.0.1:57358/callback",
+            "http://127.0.0.1:0/callback",
+        )
+        for uri in invalid:
+            self.assertEqual(self.client.post(f"{self.base_http}/register", json={"redirect_uris":[uri]}).status_code,400,uri)
+        for redirect in ("http://127.0.0.1:57358/callback", "http://127.0.0.1:57387/callback/XuuuHAzzHOni"):
+            reg = self.client.post(f"{self.base_http}/register", json={"redirect_uris":[redirect], "token_endpoint_auth_method":"none"})
+            self.assertEqual(reg.status_code,201,reg.text)
+            cid = reg.json()["client_id"]
+            verifier, challenge = _pkce_pair()
+            params = {"response_type":"code","client_id":cid,"redirect_uri":redirect,
+                      "code_challenge":challenge,"code_challenge_method":"S256","state":"native-fixture","resource":self.base_url}
+            parsed = urlparse(redirect)
+            different = redirect.replace(f":{parsed.port}",":57399")
+            for bad in ({**params,"redirect_uri":different}, {**params,"state":""}, {**params,"code_challenge_method":"plain"}):
+                self.assertEqual(self.client.get(f"{self.base_http}/authorize",params=bad).status_code,400)
+            page = self.client.get(f"{self.base_http}/authorize",params=params)
+            self.assertEqual(page.status_code,200)
+            csp = page.headers["content-security-policy"]
+            self.assertIn(f"form-action 'self' http://127.0.0.1:{parsed.port}",csp)
+            self.assertNotIn("http://127.0.0.1:*",csp)
+            nonce = re.search(r'name="nonce" value="([^"]+)"',page.text).group(1)
+            # DCR alone cannot exchange tokens; owner approval required.
+            self.assertEqual(self.client.post(f"{self.base_http}/token",data={
+                "grant_type":"authorization_code","code":"unknown","client_id":cid,
+                "redirect_uri":redirect,"code_verifier":verifier,"resource":self.base_url}).status_code,400)
+            approved = self.client.post(f"{self.base_http}/authorize",data={"nonce":nonce,"owner_secret":self.owner_pw},follow_redirects=False)
+            self.assertEqual(approved.status_code,303)
+            loc = urlparse(approved.headers["location"])
+            self.assertEqual(loc._replace(query="",fragment="").geturl(),redirect)
+            vals = parse_qs(loc.query)
+            self.assertEqual(vals["state"],["native-fixture"])
+            self.assertEqual(vals["iss"],[self.base_http])
+            grant = {"grant_type":"authorization_code","client_id":cid,"redirect_uri":redirect,
+                     "code":vals["code"][0],"code_verifier":verifier,"resource":self.base_url}
+            self.assertEqual(self.client.post(f"{self.base_http}/token",data={**grant,"redirect_uri":different}).status_code,400)
+            self.assertEqual(self.client.post(f"{self.base_http}/token",data={**grant,"code_verifier":"z"*43}).status_code,400)
+            tokens = self.client.post(f"{self.base_http}/token",data=grant)
+            self.assertEqual(tokens.status_code,200)
+            access = tokens.json()["access_token"]
+            self.assertIn("result",self._rpc("tools/list",{},token=access))
+            denied = self._rpc("tools/call",{"name":"system_status","arguments":{}},token=access)
+            result = denied["result"]
+            payload = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+            self.assertFalse(payload["ok"])
 
     def test_agy_wrappers_end_to_end(self) -> None:
         r_run = self._call_tool("agy_run", {"prompt": "fix shader", "mode": "plan"})
@@ -613,7 +673,7 @@ class GeminiMacMcpTests(unittest.TestCase):
                 runtime.write_text(json.dumps({**good, **invalid}))
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     server._read_runtime_settings()
-            callbacks = {**good, "oauth_redirect_uris": [self.custom_callback, "https://client.example.org/oauth/callback"]}
+            callbacks = {**good, "allow_native_loopback_callbacks": True, "oauth_redirect_uris": [self.custom_callback, "https://client.example.org/oauth/callback"]}
             runtime.write_text(json.dumps(callbacks))
             self.assertEqual(server._read_runtime_settings(), callbacks)
             unsafe = ["https://*.example.org/callback", "https://user@example.org/callback",
@@ -625,7 +685,7 @@ class GeminiMacMcpTests(unittest.TestCase):
                 runtime.write_text(json.dumps({**good, "oauth_redirect_uris": [uri]}))
                 with self.subTest(uri=uri), self.assertRaises(ValueError):
                     server._read_runtime_settings()
-            for bad in ({**good, "unknown_setting": True}, {**good, "agy_enabled": "false"},
+            for bad in ({**good, "allow_native_loopback_callbacks": 1}, {**good, "unknown_setting": True}, {**good, "agy_enabled": "false"},
                         {**good, "command_profile": "anything"}, {**good, "allowed_roots": ["relative"]}):
                 runtime.write_text(json.dumps(bad))
                 with self.assertRaises(ValueError):

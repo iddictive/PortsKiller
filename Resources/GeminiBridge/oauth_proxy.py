@@ -105,6 +105,28 @@ def _is_valid_redirect_uri(uri: str) -> bool:
         return False
 
 
+def _native_loopback_callback(uri: str) -> bool:
+    # Native Codex uses /callback (issuer-bound) or a 12-character
+    # URL-safe ID (first nine SHA-256 bytes of the MCP server URL).
+    # Explicit port, literal IPv4 loopback, exact unencoded path only.
+    return _is_valid_redirect_uri(uri) and bool(re.fullmatch(
+        r"http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/callback(?:/[A-Za-z0-9_-]{12})?", uri
+    ))
+
+
+def _authorization_headers(redirect: str) -> dict[str, str]:
+    # A browser may enforce form-action across the owner's POST->303.
+    # Permit only the previously validated transaction's exact origin.
+    # Never include callback IDs, raw query data, or arbitrary origins.
+    if not _is_valid_redirect_uri(redirect):
+        return SECURITY_HEADERS
+    parsed = urlparse(redirect)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return {**SECURITY_HEADERS, "Content-Security-Policy":
+            SECURITY_HEADERS["Content-Security-Policy"].replace(
+                "form-action 'self'", f"form-action 'self' {origin}", 1)}
+
+
 class OAuth21Store:
     """Single-owner OAuth 2.1 state store (clients, auth codes, hashed tokens)."""
 
@@ -115,6 +137,7 @@ class OAuth21Store:
         state_path: Path | None = None,
         public_base_url: str = "",
         allowed_redirect_uris: list[str] | None = None,
+        allow_native_loopback_callbacks: bool = False,
     ) -> None:
         self._owner_secret_bytes = owner_secret.encode("utf-8")
         self._static_token_bytes = static_mcp_token.encode("utf-8")
@@ -125,6 +148,9 @@ class OAuth21Store:
         ))
         if any(not _is_valid_redirect_uri(uri) for uri in self._redirect_allowlist):
             raise ValueError("Invalid OAUTH_ALLOWED_REDIRECT_URIS")
+        if type(allow_native_loopback_callbacks) is not bool:
+            raise ValueError("Invalid allow_native_loopback_callbacks")
+        self._allow_native_loopback_callbacks = allow_native_loopback_callbacks
         self._allow_gemini_dcr = os.getenv("OAUTH_ALLOW_GEMINI_DCR", "").strip() == "1"
         self.pending: dict[str, dict[str, Any]] = {}
         self.rate: dict[str, deque] = {
@@ -142,6 +168,8 @@ class OAuth21Store:
         if not _is_valid_redirect_uri(uri):
             return False
         return uri in self._redirect_allowlist or (
+            self._allow_native_loopback_callbacks and _native_loopback_callback(uri)
+        ) or (
             self._allow_gemini_dcr and
             bool(re.fullmatch(r"https://oauth-redirect(?:-sandbox|-test)?[.]googleusercontent[.]com/[ra]/[A-Za-z0-9_-]{1,512}", uri))
         )
@@ -432,7 +460,7 @@ button{{width:100%;padding:12px;border:0;border-radius:12px;background:#111;colo
 <body>
 <div class="card">
   <h1>Подключение к gemini-mac-mcp</h1>
-  <p>Клиент <strong>{client_name}</strong> запрашивает полный доступ к разрешённым инструментам Mac (MCP). Возврат: {html.escape(params.get("redirect_uri", ""))}.</p>
+  <p>Клиент <strong>{client_name}</strong> запрашивает подключение к Mac (MCP). Для нового клиента права на инструменты и приглашение на доску назначаются владельцем отдельно. Возврат: {html.escape(params.get("redirect_uri", ""))}.</p>
   {err_html}
   <form method="post" action="/authorize">
     {hidden}
@@ -518,12 +546,13 @@ async def handle_oauth_request(store: OAuth21Store, request: Request) -> Respons
             return json_reply({"error": "invalid_request"}, 400)
         if (params.get("response_type") != "code" or params.get("code_challenge_method") != "S256"
                 or not PKCE_CHALLENGE.fullmatch(params.get("code_challenge", "")) or params.get("scope", "mcp") != "mcp"
-                or params.get("resource", resource) != resource):
+                or params.get("resource", resource) != resource
+                or (store._allow_native_loopback_callbacks and _native_loopback_callback(redirect) and not params.get("state"))):
             return json_reply({"error": "invalid_request"}, 400)
         nonce = secrets.token_urlsafe(32)
         params["resource"] = resource
         store.pending[nonce] = {"params": params, "exp": time.time() + AUTH_CODE_TTL}
-        page = HTMLResponse(store.render_authorize_page({"nonce": nonce, "client_id": params["client_id"], "redirect_uri": redirect}), headers=SECURITY_HEADERS)
+        page = HTMLResponse(store.render_authorize_page({"nonce": nonce, "client_id": params["client_id"], "redirect_uri": redirect}), headers=_authorization_headers(redirect))
         page.set_cookie("oauth_tx", nonce, max_age=AUTH_CODE_TTL, path="/authorize", httponly=True, secure=base.startswith("https://"), samesite="strict")
         return page
 
@@ -543,7 +572,7 @@ async def handle_oauth_request(store: OAuth21Store, request: Request) -> Respons
             return json_reply({"error": "invalid_request"}, 400)
         params = transaction["params"]
         if not store.verify_owner_secret(form.get("owner_secret", "")):
-            return HTMLResponse(store.render_authorize_page({"nonce": nonce, "client_id": params["client_id"], "redirect_uri": params["redirect_uri"]}, error="Неверный пароль владельца."), status_code=403, headers=SECURITY_HEADERS)
+            return HTMLResponse(store.render_authorize_page({"nonce": nonce, "client_id": params["client_id"], "redirect_uri": params["redirect_uri"]}, error="Неверный пароль владельца."), status_code=403, headers=_authorization_headers(params["redirect_uri"]))
         store.pending.pop(nonce)
         code = store.create_auth_code(params["client_id"], params["redirect_uri"], params["code_challenge"], "mcp", resource)
         qs = {"code": code, "iss": base}
