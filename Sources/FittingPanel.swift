@@ -26,7 +26,7 @@ enum UtilityPanelSize {
 
     var initialSize: CGSize {
         switch self {
-        case .processes: CGSize(width: 780, height: 520)
+        case .processes: CGSize(width: 1080, height: 680)
         case .preferences: CGSize(width: 600, height: 440)
         case .project: CGSize(width: 620, height: 400)
         case .prompts: CGSize(width: 410, height: 250)

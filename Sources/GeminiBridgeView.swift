@@ -69,7 +69,6 @@ struct GeminiBridgeRefreshButton: View {
 enum GeminiBridgeSection: String, CaseIterable, Identifiable {
     case status = "Overview"
     case activity = "Clients"
-    case tasks = "Board"
     case settings = "Permissions"
     case setup = "Setup"
     var id: Self { self }
@@ -81,7 +80,6 @@ struct GeminiBridgeView: View {
     @Binding var configurationDraft: GeminiBridgeConfiguration?
     @Binding var configurationBaseline: GeminiBridgeConfiguration?
     let onSelectSection: (GeminiBridgeSection) -> Void
-    var registeredProjects: [ManualProject] = []
 
     @BridgeState private var showCustom = false
     @BridgeState private var redirectDraft = ""
@@ -98,11 +96,6 @@ struct GeminiBridgeView: View {
                     serviceRunning: snapshot.serviceLoaded && snapshot.serviceIdentityVerified && snapshot.pid != nil,
                     approvedClients: snapshot.approvedClients
                 )
-            } else if section == .tasks {
-                OWNTaskBoardView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
-                    && snapshot.serviceIdentityVerified && snapshot.pid != nil
-                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified,
-                    registeredProjects: registeredProjects)
             } else if section == .settings {
                 settingsContent
             }

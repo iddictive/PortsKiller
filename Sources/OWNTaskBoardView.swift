@@ -21,7 +21,7 @@ struct OWNTaskBoardView: View {
     @BoardState private var titleDraft = ""
     @BoardState private var detailDraft = ""
     @BoardState private var showCreate = false
-    @BoardState private var projection: Projection = .list
+    @BoardState private var projection: Projection = .kanban
     @BoardState private var runtimeWorkspaces: [OWNRuntimeRegisteredWorkspace] = []
     @BoardState private var runtimeWorkspaceScanAt: Date?
     @BoardState private var runtimeProjectIDs: [UUID] = []
@@ -112,8 +112,8 @@ struct OWNTaskBoardView: View {
                 }
                 .buttonStyle(WorkspaceButton(selected: showSettings, restingFill: true))
                 .accessibilityLabel("Board settings")
-                .help("Project and sharing settings")
-                .disabled(!model.canMutate)
+                .help("Project, sharing and participants")
+                .disabled(model.board == nil)
                 Button {
                     showCreate.toggle()
                     if showCreate { showWakeProfiles = false }
@@ -134,7 +134,10 @@ struct OWNTaskBoardView: View {
                     .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
                     .accessibilityIdentifier("own-board.wake-profile-settings")
             }
-            if showSettings, model.board != nil { settings }
+            if showSettings, let board = model.board {
+                settings
+                participants(board)
+            }
             if showCreate { createForm }
 
             if let error = model.error {
@@ -149,7 +152,6 @@ struct OWNTaskBoardView: View {
                 ProgressView().controlSize(.small)
                     .frame(maxWidth: .infinity, minHeight: 72)
             } else if let board = model.board {
-                participants(board)
                 taskProjectionToolbar
                 if board.tasks.isEmpty && projection == .list {
                     empty(

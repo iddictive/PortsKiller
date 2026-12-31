@@ -73,7 +73,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         windowMenu.addItem(.separator())
-        windowMenu.addItem(withTitle: "Open Activity", action: #selector(showProcesses), keyEquivalent: "").target = self
+        windowMenu.addItem(withTitle: "Open Board", action: #selector(showBoard), keyEquivalent: "").target = self
         windowMenu.addItem(withTitle: "Open Repeat Prompts", action: #selector(showPromptRepeater), keyEquivalent: "").target = self
         windowItem.submenu = windowMenu
         menu.addItem(windowItem)
@@ -85,7 +85,10 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         if showBridgeAtLaunch {
             model.navigate(to: .geminiBridge)
             showProcesses()
-        } else if showAgentsAtLaunch { showProcesses() }
+        } else if showAgentsAtLaunch {
+            model.navigate(to: .agents)
+            showProcesses()
+        }
     }
 
     private func updateStatus() {
@@ -157,13 +160,14 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         menu.addItem(.separator())
 
         let routes: [(String, Selector, String)] = [
-            ("Dev", #selector(openDevFromStatusMenu), "1"),
-            ("Agents", #selector(openAgentsFromStatusMenu), "2"),
-            ("Ports", #selector(openPortsFromStatusMenu), "3"),
-            ("Activity", #selector(openActivityFromStatusMenu), "4"),
-            ("Workspace", #selector(openOperationsFromStatusMenu), "5"),
-            ("Spending", #selector(openSpendingFromStatusMenu), "6"),
-            ("Remote Access", #selector(openBridgeFromStatusMenu), "7"),
+            ("Board", #selector(showProcessesFromStatusMenu), "1"),
+            ("Dev", #selector(openDevFromStatusMenu), "2"),
+            ("Agents", #selector(openAgentsFromStatusMenu), "3"),
+            ("Ports", #selector(openPortsFromStatusMenu), "4"),
+            ("Activity", #selector(openActivityFromStatusMenu), "5"),
+            ("Workspace", #selector(openOperationsFromStatusMenu), "6"),
+            ("Spending", #selector(openSpendingFromStatusMenu), "7"),
+            ("Remote Access", #selector(openBridgeFromStatusMenu), "8"),
         ]
         for (title, selector, key) in routes {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
@@ -199,9 +203,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     @objc private func openBridgeFromStatusMenu() { openDestinationFromStatusMenu(.geminiBridge) }
     @objc private func openSettingsFromStatusMenu() { openDestinationFromStatusMenu(.settings) }
 
-    @objc private func showProcessesFromStatusMenu() {
-        DispatchQueue.main.async { [weak self] in self?.revealProcesses(fromStatusItem: true) }
-    }
+    @objc private func showProcessesFromStatusMenu() { openDestinationFromStatusMenu(.board) }
 
     @objc private func showPromptsFromStatusMenu() {
         DispatchQueue.main.async { [weak self] in self?.revealPromptRepeater(fromStatusItem: true) }
@@ -349,6 +351,11 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         restoreFocusAfterQuickApps = false
     }
 
+    @objc private func showBoard() {
+        model.navigate(to: .board)
+        showProcesses()
+    }
+
     @objc private func showProcesses() {
         afterQuickAppsClose { [weak self] in self?.revealProcesses() }
     }
@@ -360,7 +367,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         }
         let content = MenuContentView(addProjectAction: { [weak self] process in self?.showProject(process) })
             .environmentObject(model)
-        let window = makeWindow("Activity", role: .processes, frameName: "PortsKiller.PortsKiller", content: content)
+        let window = makeWindow("OWN", role: .processes, frameName: "PortsKiller.PortsKiller", content: content)
         mainWindow = window
         reveal(window, fromStatusItem: fromStatusItem)
         // A fresh workspace opens for viewing, not editing. Native Tab and
@@ -408,8 +415,15 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     }
 
     private func makeWindow<Content: View>(_ title: String, role: UtilityPanelSize, frameName: String? = nil, content: Content) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: role.initialSize),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let defaultSize: CGSize = {
+            guard let visible = NSScreen.main?.visibleFrame else { return role.initialSize }
+            let content = NSWindow.contentRect(forFrameRect: visible.insetBy(dx: 12, dy: 12), styleMask: style).size
+            return CGSize(width: min(role.initialSize.width, max(role.minimumSize.width, content.width)),
+                          height: min(role.initialSize.height, max(role.minimumSize.height, content.height)))
+        }()
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: defaultSize),
+                              styleMask: style,
                               backing: .buffered, defer: false)
         window.title = title
         window.appearance = NSAppearance(named: .darkAqua)
@@ -425,7 +439,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             window.titleVisibility = .hidden
             window.titlebarSeparatorStyle = .none
             window.titlebarAppearsTransparent = true
-            let material = NSVisualEffectView(frame: NSRect(origin: .zero, size: role.initialSize))
+            let material = NSVisualEffectView(frame: NSRect(origin: .zero, size: defaultSize))
             material.blendingMode = .behindWindow
             material.material = .hudWindow
             material.state = .followsWindowActiveState
@@ -446,7 +460,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             window.contentView = host
         }
         window.contentMinSize = role.minimumSize
-        window.setContentSize(role.initialSize)
+        window.setContentSize(defaultSize)
         window.center()
         let savedFrame = frameName ?? "PortsKiller.\(title)"
         window.setFrameAutosaveName(savedFrame)
@@ -492,6 +506,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             afterQuickAppsClose { [weak self, weak window] in
                 if let window { self?.reveal(window) }
             }
+        } else {
+            showBoard()
         }
         return false
     }

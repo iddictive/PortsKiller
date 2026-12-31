@@ -205,9 +205,12 @@ struct QuickAppsView: View {
             }
 
             HStack(spacing: 6) {
-                Button(action: onOpenWorkspace) {
+                Button {
+                    model.navigate(to: .board)
+                    onOpenWorkspace()
+                } label: {
                     HStack(spacing: 8) {
-                        Text("Open PortsKiller")
+                        Text("Open OWN")
                         Spacer(minLength: 4)
                         if model.graphSnapshot.allPortsCount > 0 {
                             Text(verbatim: "\(model.graphSnapshot.allPortsCount) ports")

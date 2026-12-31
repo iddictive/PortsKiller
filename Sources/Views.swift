@@ -16,10 +16,12 @@ private enum ActivityDisplayStyle: String, CaseIterable, Identifiable {
 
 struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
-    @ViewState private var showingSettings: Bool
-    @ViewState private var showingOperations: Bool
-    @ViewState private var showingSpending: Bool
-    @ViewState private var showingGeminiBridge = false
+    @ViewState private var destination: WorkspaceDestination
+    private var showingBoard: Bool { destination == .board }
+    private var showingSettings: Bool { destination == .settings }
+    private var showingOperations: Bool { destination == .operations }
+    private var showingSpending: Bool { destination == .spending }
+    private var showingGeminiBridge: Bool { destination == .geminiBridge }
     @ObservedObject private var geminiBridgeModel = GeminiBridgeModel.shared
     @ObservedObject private var connectorProfilesModel = ConnectorProfilesModel.shared
     @ViewState private var connectorSelection: ConnectorSelection = .managedGemini
@@ -48,9 +50,9 @@ struct MenuContentView: View {
         operationsModel: OperationsModel? = nil
     ) {
         self.addProjectAction = addProjectAction
-        _showingOperations = ViewState(initialValue: initialShowingOperations && initialOperationsSection == .workspace)
-        _showingSpending = ViewState(initialValue: initialShowingSpending || (initialShowingOperations && initialOperationsSection == .spending))
-        _showingSettings = ViewState(initialValue: initialShowingSettings)
+        _destination = ViewState(initialValue: initialShowingSettings ? .settings
+            : initialShowingSpending || (initialShowingOperations && initialOperationsSection == .spending) ? .spending
+            : initialShowingOperations ? .operations : .board)
         _operationsSection = ViewState(initialValue: initialOperationsSection)
         _operationsModel = StateObject(wrappedValue: operationsModel ?? OperationsModel())
     }
@@ -59,15 +61,28 @@ struct MenuContentView: View {
         HStack(spacing: 0) {
             navigation
             VStack(alignment: .leading, spacing: 0) {
-                headerBar
-                if showingSettings {
+                if !showingBoard { headerBar }
+                if showingBoard {
+                    ScrollView {
+                        OWNTaskBoardView(
+                            serviceRunning: geminiBridgeModel.snapshot.isCanonicalInstallation && geminiBridgeModel.snapshot.serviceLoaded
+                                && geminiBridgeModel.snapshot.serviceIdentityVerified && geminiBridgeModel.snapshot.pid != nil
+                                && geminiBridgeModel.snapshot.listenerVerified == true && geminiBridgeModel.snapshot.localIdentityVerified,
+                            registeredProjects: model.projects
+                        )
+                        .padding(.horizontal, WorkspaceStyle.gutter)
+                        .padding(.top, 20)
+                        .padding(.bottom, 22)
+                    }
+                    .workspaceScrollEdges()
+                    .task { await geminiBridgeModel.refresh() }
+                } else if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
                 } else if showingGeminiBridge {
                     ConnectorsView(
                         bridgeModel: geminiBridgeModel,
                         profilesModel: connectorProfilesModel,
-                        selection: $connectorSelection,
-                        registeredProjects: model.projects
+                        selection: $connectorSelection
                     )
                     .task { await geminiBridgeModel.refresh() }
                 } else if showingSpending {
@@ -84,9 +99,8 @@ struct MenuContentView: View {
                             model: operationsModel,
                             section: .constant(.workspace),
                             openRuntimeSection: { mode in
-                                showingOperations = false
                                 if model.processViewMode == mode { model.refresh() }
-                                else { model.processViewMode = mode }
+                                selectDestination(WorkspaceDestination(processMode: mode))
                             }
                         )
                         .environmentObject(model)
@@ -162,33 +176,16 @@ struct MenuContentView: View {
         }
     }
 
-    private func applyRequestedDestination(_ destination: WorkspaceDestination?) {
-        guard let destination else { return }
+    private func selectDestination(_ selected: WorkspaceDestination) {
         searchFocused = false
-        showingGeminiBridge = destination == .geminiBridge
-        switch destination {
-        case .agents, .dev, .ports, .activity:
-            showingSettings = false
-            showingOperations = false
-            showingSpending = false
-        case .operations:
-            showingSettings = false
-            showingSpending = false
-            showingOperations = true
-        case .spending:
-            showingSettings = false
-            showingOperations = false
-            showingSpending = true
-        case .geminiBridge:
-            showingSettings = false
-            showingOperations = false
-            showingSpending = false
-            connectorSelection = .managedGemini
-        case .settings:
-            showingOperations = false
-            showingSpending = false
-            showingSettings = true
-        }
+        if selected == .geminiBridge && destination != selected { connectorSelection = .managedGemini }
+        if let mode = selected.processMode, model.processViewMode != mode { model.processViewMode = mode }
+        destination = selected
+    }
+
+    private func applyRequestedDestination(_ selected: WorkspaceDestination?) {
+        guard let selected else { return }
+        selectDestination(selected)
         model.requestedDestination = nil
     }
 
@@ -315,6 +312,7 @@ struct MenuContentView: View {
     }
 
     private var navigationAnchor: String {
+        if showingBoard { return "board" }
         if showingSettings { return "settings" }
         if showingGeminiBridge { return "remote-access" }
         if showingSpending { return "spending" }
@@ -350,16 +348,22 @@ struct MenuContentView: View {
 
     private func navigationItems(contentWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 3) {
+            Button { selectDestination(.board) } label: {
+                navLabel("Board", symbol: "rectangle.3.group", shortcut: "⌘1", selected: showingBoard)
+            }
+            .buttonStyle(WorkspaceButton(selected: showingBoard))
+            .keyboardShortcut("1", modifiers: .command)
+            .help("Board (⌘1)")
+            .accessibilityAddTraits(showingBoard ? .isSelected : [])
+            .accessibilityIdentifier("workspace.board-tab")
+            .id("board")
+            .padding(.bottom, 6)
+
             ForEach(ProcessViewMode.allCases) { mode in
-                let selected = !showingSettings && !showingOperations && !showingSpending && !showingGeminiBridge && model.processViewMode == mode
+                let selected = destination == WorkspaceDestination(processMode: mode)
                 let route = navigationRoute(for: mode)
                 Button {
-                    searchFocused = false
-                    showingGeminiBridge = false
-                    showingSettings = false
-                    showingOperations = false
-                    showingSpending = false
-                    if model.processViewMode != mode { model.processViewMode = mode }
+                    selectDestination(WorkspaceDestination(processMode: mode))
                 } label: {
                     navLabel(mode.title, symbol: route.symbol, shortcut: route.hint, selected: selected)
                 }
@@ -371,81 +375,60 @@ struct MenuContentView: View {
                 .id("process-" + mode.rawValue)
             }
             Button {
-                searchFocused = false
-                showingGeminiBridge = false
-                showingSettings = false
-                showingSpending = false
-                showingOperations = true
+                selectDestination(.operations)
             } label: {
-                navLabel("Workspace", symbol: "arrow.triangle.branch", shortcut: "⌘5", selected: showingOperations)
+                navLabel("Workspace", symbol: "arrow.triangle.branch", shortcut: "⌘6", selected: showingOperations)
             }
             .buttonStyle(WorkspaceButton(selected: showingOperations))
-            .keyboardShortcut("5", modifiers: .command)
+            .keyboardShortcut("6", modifiers: .command)
             .accessibilityAddTraits(showingOperations ? .isSelected : [])
             .accessibilityIdentifier("workspace.operations-tab")
             .id("workspace")
 
             Button {
-                searchFocused = false
-                showingGeminiBridge = false
-                showingSettings = false
-                showingOperations = false
-                showingSpending = true
+                selectDestination(.spending)
             } label: {
                 navLabel(
                     "Spending",
                     symbol: showingSpending ? "chart.pie.fill" : "chart.pie",
-                    shortcut: "⌘6",
+                    shortcut: "⌘7",
                     selected: showingSpending
                 )
             }
             .buttonStyle(WorkspaceButton(selected: showingSpending))
-            .keyboardShortcut("6", modifiers: .command)
+            .keyboardShortcut("7", modifiers: .command)
             .accessibilityAddTraits(showingSpending ? .isSelected : [])
             .accessibilityIdentifier("workspace.spending-tab")
             .id("spending")
 
             Button {
-                searchFocused = false
-                showingSettings = false
-                showingOperations = false
-                showingSpending = false
-                showingGeminiBridge = true
+                selectDestination(.geminiBridge)
             } label: {
                 navLabel(
                     "Remote Access",
                     symbol: "link",
-                    shortcut: "⌘7",
+                    shortcut: "⌘8",
                     selected: showingGeminiBridge,
                     iconTint: GeminiBridgePresentation.color(for: geminiBridgeModel.snapshot.state)
                 )
             }
             .buttonStyle(WorkspaceButton(selected: showingGeminiBridge))
-            .keyboardShortcut("7", modifiers: .command)
+            .keyboardShortcut("8", modifiers: .command)
             .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
             .accessibilityIdentifier("workspace.gemini-bridge-tab")
             .id("remote-access")
             .accessibilityValue("Mac access: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
-            .help("Remote Access (⌘7)")
+            .help("Remote Access (⌘8)")
 
             Spacer(minLength: 12)
 
             SidebarResourceCard(resources: model.systemResources) {
-                searchFocused = false
-                showingGeminiBridge = false
-                showingSettings = false
-                showingOperations = false
-                showingSpending = false
-                model.processViewMode = .activity
+                selectDestination(.activity)
             }
             .padding(.bottom, 6)
 
             Button {
-                searchFocused = false
-                showingGeminiBridge = false
-                showingOperations = false
-                showingSpending = false
-                showingSettings.toggle()
+                selectDestination(showingSettings ? .board : .settings)
             } label: {
                 navLabel(
                     "Settings",
@@ -495,10 +478,10 @@ struct MenuContentView: View {
 
     private func navigationRoute(for mode: ProcessViewMode) -> (symbol: String, key: KeyEquivalent, hint: String) {
         switch mode {
-        case .dev: ("chevron.left.forwardslash.chevron.right", "1", "⌘1")
-        case .agents: ("terminal", "2", "⌘2")
-        case .all: ("network", "3", "⌘3")
-        case .activity: ("waveform.path", "4", "⌘4")
+        case .dev: ("chevron.left.forwardslash.chevron.right", "2", "⌘2")
+        case .agents: ("terminal", "3", "⌘3")
+        case .all: ("network", "4", "⌘4")
+        case .activity: ("waveform.path", "5", "⌘5")
         }
     }
 

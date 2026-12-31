@@ -18,7 +18,26 @@ private enum SessionRecoveryPreference {
 }
 
 enum WorkspaceDestination: Equatable, Sendable {
-    case agents, dev, ports, activity, operations, spending, geminiBridge, settings
+    case board, agents, dev, ports, activity, operations, spending, geminiBridge, settings
+
+    init(processMode: ProcessViewMode) {
+        switch processMode {
+        case .agents: self = .agents
+        case .dev: self = .dev
+        case .all: self = .ports
+        case .activity: self = .activity
+        }
+    }
+
+    var processMode: ProcessViewMode? {
+        switch self {
+        case .agents: .agents
+        case .dev: .dev
+        case .ports: .all
+        case .activity: .activity
+        default: nil
+        }
+    }
 }
 
 @MainActor
@@ -66,14 +85,8 @@ final class AppModel: ObservableObject {
     @Published var requestedDestination: WorkspaceDestination?
 
     func navigate(to destination: WorkspaceDestination) {
+        if let mode = destination.processMode { processViewMode = mode }
         requestedDestination = destination
-        switch destination {
-        case .agents: processViewMode = .agents
-        case .dev: processViewMode = .dev
-        case .ports: processViewMode = .all
-        case .activity: processViewMode = .activity
-        case .operations, .spending, .geminiBridge, .settings: break
-        }
     }
 
     func navigateToProcess(pid: Int32) {
