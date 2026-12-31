@@ -149,6 +149,16 @@ struct SystemResourceUsage: Hashable, Sendable {
     let memoryUsedBytes: UInt64
     let memoryTotalBytes: UInt64
     let swap: SwapUsage?
+    let battery: BatteryUsage?
+
+    init(cpuPercent: Double?, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64,
+         swap: SwapUsage?, battery: BatteryUsage? = nil) {
+        self.cpuPercent = cpuPercent
+        self.memoryUsedBytes = memoryUsedBytes
+        self.memoryTotalBytes = memoryTotalBytes
+        self.swap = swap
+        self.battery = battery
+    }
 
     static let unavailable = SystemResourceUsage(
         cpuPercent: nil,
@@ -160,6 +170,38 @@ struct SystemResourceUsage: Hashable, Sendable {
     var memoryPercent: Double {
         guard memoryTotalBytes > 0 else { return 0 }
         return min(Double(memoryUsedBytes) / Double(memoryTotalBytes) * 100, 100)
+    }
+}
+
+struct BatteryUsage: Hashable, Sendable {
+    enum PowerSource: Hashable, Sendable {
+        case ac
+        case battery
+        case unknown
+    }
+
+    let percent: Int
+    let powerSource: PowerSource
+    let isCharging: Bool?
+
+    /// A compact label for the fixed-width sidebar. AC power does not imply
+    /// charging (e.g. optimized charging may hold the battery at 80%).
+    var compactValue: String {
+        if isCharging == true { return "\(percent)% Charging" }
+        if powerSource == .ac { return "\(percent)% AC" }
+        return "\(percent)%"
+    }
+
+    var statusDescription: String {
+        var parts = ["Battery \(percent)%"]
+        switch powerSource {
+        case .ac: parts.append("AC power")
+        case .battery: parts.append("on battery")
+        case .unknown: parts.append("power source unknown")
+        }
+        if let isCharging { parts.append(isCharging ? "charging" : "not charging") }
+        else { parts.append("charging status unknown") }
+        return parts.joined(separator: ", ")
     }
 }
 

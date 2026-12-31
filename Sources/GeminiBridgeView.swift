@@ -69,244 +69,262 @@ struct GeminiBridgeRefreshButton: View {
 enum GeminiBridgeSection: String, CaseIterable, Identifiable {
     case status = "Overview"
     case activity = "Clients"
+    case tasks = "Board"
     case settings = "Permissions"
+    case setup = "Setup"
     var id: Self { self }
 }
 
 struct GeminiBridgeView: View {
     @ObservedObject var model: GeminiBridgeModel
     let section: GeminiBridgeSection
-    let openSetup: () -> Void
+    @Binding var configurationDraft: GeminiBridgeConfiguration?
+    @Binding var configurationBaseline: GeminiBridgeConfiguration?
+    let onSelectSection: (GeminiBridgeSection) -> Void
+
     @BridgeState private var showCustom = false
-    @BridgeState private var pendingAction: BridgeControl?
-    @BridgeState private var configurationDraft: GeminiBridgeConfiguration?
-    @BridgeState private var configurationBaseline: GeminiBridgeConfiguration?
     @BridgeState private var redirectDraft = ""
 
-    private enum BridgeControl: String, Identifiable {
-        case start = "Start"
-        case stop = "Stop"
-        case restart = "Restart"
-        case apply = "Apply & Restart"
-
-        var id: Self { self }
-        var symbol: String {
-            switch self {
-            case .start: "play.fill"
-            case .stop: "stop.fill"
-            case .restart, .apply: "arrow.clockwise"
-            }
-        }
-    }
-
     private var snapshot: GeminiBridgeSnapshot { model.snapshot }
+    private var configurationConflict: Bool { configurationBaseline != model.configuration }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 16) {
             if section == .status {
-                status
-                sharing
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 24) {
-                        connection.frame(minWidth: 410, maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 18) {
-                            access
-                            utilities
-                        }
-                        .frame(minWidth: 220, idealWidth: 230, maxWidth: 280, alignment: .leading)
-                    }
-                    VStack(alignment: .leading, spacing: 18) {
-                        connection
-                        access
-                        utilities
-                    }
-                }
+                overviewContent
             } else if section == .activity {
-                MCPActivityView(serviceRunning: snapshot.serviceLoaded && snapshot.serviceIdentityVerified && snapshot.pid != nil)
-            } else {
-                settings
+                MCPActivityView(
+                    serviceRunning: snapshot.serviceLoaded && snapshot.serviceIdentityVerified && snapshot.pid != nil,
+                    approvedClients: snapshot.approvedClients
+                )
+            } else if section == .tasks {
+                OWNTaskBoardView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
+                    && snapshot.serviceIdentityVerified && snapshot.pid != nil
+                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified)
+            } else if section == .settings {
+                settingsContent
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("workspace.gemini-bridge")
-        .onAppear { updateConfiguration(model.configuration) }
-        .onChange(of: model.configuration) { updated in updateConfiguration(updated) }
-        .alert(
-            pendingAction == .apply ? "Apply permissions and restart?" :
-                pendingAction == .stop ? "Stop Gemini Bridge?" : "Restart Gemini Bridge?",
-            isPresented: Binding(
-                get: { pendingAction != nil },
-                set: { if !$0 { pendingAction = nil } }
-            ),
-            presenting: pendingAction
-        ) { action in
-            Button("Cancel", role: .cancel) { pendingAction = nil }
-            Button(action.rawValue, role: .destructive) {
-                pendingAction = nil
-                perform(action)
-            }
-        } message: { action in
-            if action == .apply {
-                Text("The saved permissions take effect after the bridge restarts. Existing OAuth grants are retained. In-flight requests may be interrupted.")
-            } else if let count = snapshot.activeCallCount, count > 0 {
-                Text("This may interrupt \(count) active \(count == 1 ? "request" : "requests"). Existing OAuth grants are retained.")
-            } else {
-                Text("In-flight requests cannot be counted and may be interrupted. Existing OAuth grants are retained.")
-            }
-        }
     }
 
-    private var status: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    // MARK: - Overview
+
+    private var overviewContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            connectionPipeline
+            tunnelEndpointCard
+
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    statusIdentity.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 4)
-                    serviceActions
+                HStack(alignment: .top, spacing: 14) {
+                    bridgeHealthCard.frame(minWidth: 340, maxWidth: .infinity, alignment: .leading)
+                    quickLinksColumn.frame(minWidth: 230, idealWidth: 260, maxWidth: 300, alignment: .leading)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    statusIdentity
-                    serviceActions
+                VStack(alignment: .leading, spacing: 14) {
+                    bridgeHealthCard
+                    quickLinksColumn
                 }
-            }
-            if snapshot.installationPresent && !snapshot.isCanonicalInstallation {
-                Text("Legacy installation: migrate to PortsKiller Storage to manage it here.")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.caution)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let notice = model.notice, !notice.isEmpty {
-                Text(verbatim: notice)
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("gemini-bridge.notice")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
     }
 
-    private var statusIdentity: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 5) {
-                // A service health glyph, not an app or process list icon.
-                // macos-ui-slop: allow-swiftui_missing_app_icons
-                Image(systemName: GeminiBridgePresentation.symbol(for: snapshot.state))
-                    .font(.system(size: 13.5, weight: .semibold))
+    private struct PipelineHop: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let subdetail: String
+        let symbol: String
+        let tint: Color
+    }
+
+    private var pipelineHops: [PipelineHop] {
+        let clientsValue: String = {
+            guard let count = snapshot.approvedClientCount else { return "—" }
+            return "\(count) approved"
+        }()
+        let activeSub: String = {
+            if let active = snapshot.activeCallCount { return "\(active) in flight" }
+            if let tokens = snapshot.activeTokenCount { return "\(tokens) active tokens · live N/A" }
+            return "In-flight count N/A"
+        }()
+        let clientsTint: Color = (snapshot.approvedClientCount ?? 0) > 0 ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk
+
+        let funnelDetail: String = {
+            if snapshot.funnelActive == true {
+                return snapshot.publicHTTPStatus == 401 && snapshot.publicIdentityVerified
+                    ? "HTTPS 401"
+                    : (snapshot.publicHTTPStatus.map { "HTTP \($0)" } ?? "Active")
+            }
+            if snapshot.funnelActive == false { return "Inactive" }
+            return "Unknown"
+        }()
+        let funnelSub: String = snapshot.publicURL == nil ? "Not configured" : (snapshot.publicIdentityVerified ? "Verified" : "Unverified")
+        let funnelTint: Color = {
+            if snapshot.funnelActive == true && snapshot.publicIdentityVerified && snapshot.publicHTTPStatus == 401 {
+                return WorkspaceStyle.positive
+            }
+            if snapshot.funnelActive == false { return WorkspaceStyle.caution }
+            return snapshot.publicHTTPStatus == nil ? WorkspaceStyle.mutedInk : WorkspaceStyle.negative
+        }()
+
+        let workerDetail: String = {
+            if let pid = snapshot.pid { return "MCP \(pid)" }
+            if snapshot.serviceLoaded { return snapshot.serviceIdentityVerified ? "Starting" : "Unverified" }
+            return snapshot.installationPresent ? "Stopped" : "Missing"
+        }()
+        let workerSub: String = {
+            if let launch = snapshot.launchPID, launch != snapshot.pid { return "Worker \(launch)" }
+            return snapshot.isCanonicalInstallation ? "PortsKiller worker" : (snapshot.installationPresent ? "Legacy install" : "Not installed")
+        }()
+        let workerTint: Color = {
+            if snapshot.pid != nil && snapshot.serviceIdentityVerified { return WorkspaceStyle.positive }
+            if snapshot.serviceLoaded && !snapshot.serviceIdentityVerified { return WorkspaceStyle.negative }
+            if snapshot.serviceLoaded { return WorkspaceStyle.caution }
+            return WorkspaceStyle.mutedInk
+        }()
+
+        let toolsDetail: String = {
+            guard let code = snapshot.localHTTPStatus else { return "Unreachable" }
+            if code == 401 && snapshot.localIdentityVerified && snapshot.listenerVerified == true {
+                return "127.0.0.1:8787"
+            }
+            return "HTTP \(code)"
+        }()
+        let toolsSub: String = {
+            if snapshot.discoveryVerified && snapshot.discoveryHTTPStatus == 200 {
+                return "OAuth 200 · Ready"
+            }
+            if snapshot.localIdentityVerified && snapshot.listenerVerified == true {
+                return "Local protected"
+            }
+            return "Awaiting check"
+        }()
+        let toolsTint: Color = {
+            if snapshot.listenerVerified == true && snapshot.localHTTPStatus == 401 && snapshot.localIdentityVerified {
+                return WorkspaceStyle.positive
+            }
+            if snapshot.localHTTPStatus != nil { return WorkspaceStyle.caution }
+            return WorkspaceStyle.mutedInk
+        }()
+
+        return [
+            PipelineHop(id: "clients", title: "Clients", detail: clientsValue, subdetail: activeSub, symbol: "person.2", tint: clientsTint),
+            PipelineHop(id: "funnel", title: "Tailscale Funnel", detail: funnelDetail, subdetail: funnelSub, symbol: "globe", tint: funnelTint),
+            PipelineHop(id: "worker", title: "PortsKiller Worker", detail: workerDetail, subdetail: workerSub, symbol: "cpu", tint: workerTint),
+            PipelineHop(id: "tools", title: "Tools", detail: toolsDetail, subdetail: toolsSub, symbol: "wrench.and.screwdriver", tint: toolsTint)
+        ]
+    }
+
+    private var connectionPipeline: some View {
+        let hops = pipelineHops
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("Connection Pipeline")
+                Spacer(minLength: 4)
+                Text("Live hop status")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(Array(hops.enumerated()), id: \.element.id) { index, hop in
+                        pipelineNode(hop)
+                        if index < hops.count - 1 {
+                            pipelineArrow(tint: hops[index + 1].tint)
+                        }
+                    }
+                }
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(hops) { hop in
+                        pipelineNode(hop)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
+    }
+
+    private func pipelineNode(_ hop: PipelineHop) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: hop.symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(hop.tint)
                     .accessibilityHidden(true)
-                Text(GeminiBridgePresentation.title(for: snapshot.state))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(GeminiBridgePresentation.color(for: snapshot.state))
-            .accessibilityIdentifier("gemini-bridge.status")
-
-            if let pid = snapshot.pid {
-                Text("MCP \(pid)")
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                Text(hop.title)
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .lineLimit(1)
-                    .help("Mac MCP server process")
-            } else if snapshot.installationPresent {
-                Text(snapshot.serviceLoaded ? "Loaded" : "Unloaded")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Circle()
+                    .fill(hop.tint)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
             }
-            if let worker = snapshot.launchPID, worker != snapshot.pid {
-                Text("Worker \(worker)")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .lineLimit(1)
-                    .help("PortsKiller background supervisor")
-            }
-            if let checkedAt = snapshot.checkedAt {
-                TimelineView(.periodic(from: checkedAt, by: 5)) { context in
-                    let age = Int(max(0, context.date.timeIntervalSince(checkedAt)))
-                    Text(age < 60 ? "Checked \(age)s ago" : "Checked \(age / 60)m ago")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(age > 90 ? WorkspaceStyle.caution : WorkspaceStyle.subtleInk)
-                        .lineLimit(1)
-                        .help("Last completed health check")
-                }
-            }
+
+            Text(verbatim: hop.detail)
+                .font(.system(size: 12.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                .foregroundStyle(WorkspaceStyle.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Text(verbatim: hop.subdetail)
+                .font(.system(size: 10.5))
+                .foregroundStyle(WorkspaceStyle.subtleInk)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            WorkspaceStyle.surfaceWell,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
     }
 
-    private var serviceActions: some View {
-        HStack(spacing: 4) {
-            control(.start, available: snapshot.canStart)
-            control(.stop, available: snapshot.canStop)
-            control(.restart, available: snapshot.canRestart)
-        }
-        .fixedSize()
+    private func pipelineArrow(tint: Color) -> some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(tint == WorkspaceStyle.mutedInk ? WorkspaceStyle.subtleInk.opacity(0.45) : tint.opacity(0.7))
+            .frame(width: 12)
+            .accessibilityHidden(true)
     }
 
-    private func control(_ action: BridgeControl, available: Bool) -> some View {
-        let disabled = !available || model.isBusy
-        return Button {
-            if action != .start && snapshot.activeCallCount != 0 {
-                pendingAction = action
-            } else {
-                perform(action)
-            }
-        } label: {
-            Image(systemName: action.symbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(disabled ? WorkspaceStyle.disabledInk : WorkspaceStyle.inkPrimary)
-                .frame(width: 30, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(WorkspaceButton(restingFill: true, destructive: action == .stop, cornerRadius: 7))
-        .disabled(disabled)
-        .accessibilityLabel(action.rawValue)
-        .accessibilityIdentifier("gemini-bridge.\(action.rawValue.lowercased())")
-        .help(action.rawValue + " Mac MCP")
-    }
-
-    private func perform(_ action: BridgeControl) {
-        Task {
-            switch action {
-            case .start: await model.start()
-            case .stop: await model.stop()
-            case .restart: await model.restart()
-            case .apply: await saveDraft(restart: true)
-            }
-        }
-    }
-
-    private var sharing: some View {
+    private var tunnelEndpointCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Share this Mac")
+            sectionTitle("Tunnel Endpoint")
             HStack(alignment: .center, spacing: 10) {
-                WorkspaceIconSlot(symbol: "globe", size: 28, iconSize: 16, tint: WorkspaceStyle.mutedInk)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Public endpoint")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                WorkspaceIconSlot(symbol: "globe", size: 30, iconSize: 15, tint: snapshot.publicIdentityVerified ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
+                VStack(alignment: .leading, spacing: 4) {
                     if let url = snapshot.publicURL {
                         Text(verbatim: url.absoluteString)
                             .font(.system(size: 13, weight: .medium, design: .monospaced))
                             .foregroundStyle(WorkspaceStyle.ink)
-                            .lineLimit(2)
+                            .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                             .help(url.absoluteString)
                             .accessibilityIdentifier("remote-access.public-url")
-                    } else {
-                        Text("HTTPS not configured")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(WorkspaceStyle.inkPrimary)
-                    }
-                    if snapshot.publicURL != nil {
                         Text(httpLabel(snapshot.publicHTTPStatus, expected: 401, verified: snapshot.publicIdentityVerified))
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(httpTint(snapshot.publicHTTPStatus, expected: 401, verified: snapshot.publicIdentityVerified))
                             .help("Expected HTTP 401 without an OAuth token")
+                    } else {
+                        Text("HTTPS not configured")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                        Text("Enable Tailscale Funnel in Setup to connect remote AI agents.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(WorkspaceStyle.mutedInk)
                     }
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
                 if let url = snapshot.publicURL {
                     Button {
                         copyURL(url)
@@ -316,37 +334,33 @@ struct GeminiBridgeView: View {
                             Text("Copy URL").font(.system(size: 12, weight: .semibold))
                         }
                         .padding(.horizontal, 12)
-                        .frame(height: 32)
+                        .frame(height: 30)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(WorkspacePrimaryButton())
                     .accessibilityIdentifier("gemini-bridge.copy-url")
                 } else {
-                    Button(action: openSetup) {
+                    Button {
+                        onSelectSection(.setup)
+                    } label: {
                         Text("Set up HTTPS")
                             .font(.system(size: 12, weight: .semibold))
                             .padding(.horizontal, 12)
-                            .frame(height: 32)
+                            .frame(height: 30)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(WorkspacePrimaryButton())
                     .accessibilityIdentifier("remote-access.setup-https")
                 }
             }
-            .padding(11)
-            .background(WorkspaceStyle.surfaceWell, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
 
             if let url = snapshot.publicURL {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        sharingActions(url)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        sharingActions(url)
-                    }
+                    HStack(spacing: 6) { sharingActions(url) }
+                    VStack(alignment: .leading, spacing: 6) { sharingActions(url) }
                 }
                 if showCustom {
-                    Text("Use the copied URL as a remote Streamable HTTP MCP server. Complete the client's OAuth prompt. If it requires a custom redirect, add its exact callback URL in Permissions.")
+                    Text("Use the copied URL as a remote Streamable HTTP MCP server for Gemini, Codex, Antigravity, or other clients. Complete the client's OAuth prompt. If it requires a custom redirect, add its exact callback URL in Permissions.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -354,18 +368,23 @@ struct GeminiBridgeView: View {
                 }
             }
         }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 
     @ViewBuilder
     private func sharingActions(_ url: URL) -> some View {
-        sharingButton("Connect Gemini", symbol: "arrow.up.right.square", identifier: "remote-access.connect-gemini") {
+        sharingButton("Connect Gemini", symbol: "arrow.up.right.square", clientName: "Gemini", identifier: "remote-access.connect-gemini") {
             copyURL(url)
             if let target = URL(string: "https://gemini.google.com/customize/connectors") {
                 NSWorkspace.shared.open(target)
             }
         }
         .help("Copy this Mac's MCP URL and open Gemini connectors")
-        sharingButton("Copy Codex command", symbol: "terminal", identifier: "gemini-bridge.copy-codex") {
+        sharingButton("Copy Codex command", symbol: "terminal", clientName: "Codex", identifier: "gemini-bridge.copy-codex") {
             ConnectorCommandCopy.copyCodex(url: url, name: "mac-mcp", requiresOAuth: true)
         }
         .help("Copy Codex MCP add and login commands")
@@ -375,15 +394,147 @@ struct GeminiBridgeView: View {
         .accessibilityAddTraits(showCustom ? .isSelected : [])
     }
 
+    private var bridgeHealthCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Active Bridge Health")
+            VStack(alignment: .leading, spacing: 4) {
+                endpointRow(
+                    "Local MCP",
+                    symbol: "desktopcomputer",
+                    subtitle: "http://127.0.0.1:8787/mcp",
+                    code: snapshot.localHTTPStatus,
+                    verified: snapshot.localIdentityVerified && snapshot.listenerVerified == true,
+                    copy: snapshot.localIdentityVerified ? URL(string: "http://127.0.0.1:8787/mcp") : nil
+                )
+                WorkspaceSeparator()
+                connectionRow(
+                    "OAuth discovery",
+                    symbol: "lock.shield",
+                    value: httpLabel(snapshot.discoveryHTTPStatus, expected: 200, verified: snapshot.discoveryVerified),
+                    tint: httpTint(snapshot.discoveryHTTPStatus, expected: 200, verified: snapshot.discoveryVerified)
+                )
+                WorkspaceSeparator()
+                connectionRow(
+                    "Tailscale Funnel",
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    value: snapshot.funnelActive.map { $0 ? "Active" : "Inactive" } ?? "Unknown",
+                    tint: snapshot.funnelActive == true ? WorkspaceStyle.positive : snapshot.funnelActive == false ? WorkspaceStyle.caution : WorkspaceStyle.mutedInk
+                )
+            }
+        }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
+    }
+
+    private var quickLinksColumn: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            quickJumpCard(
+                title: "Clients",
+                symbol: "person.2",
+                primary: snapshot.approvedClientCount.map { "\($0) approved OAuth \($0 == 1 ? "agent" : "agents")" } ?? "Authorization unavailable",
+                secondary: latestActivitySummary,
+                actionLabel: "Inspect activity"
+            ) {
+                onSelectSection(.activity)
+            }
+
+            quickJumpCard(
+                title: "Permissions",
+                symbol: "shield.lefthalf.filled",
+                primary: model.configuration.map { "Profile: \($0.commandProfile.rawValue.capitalized) · Multi-tool" } ?? "Profile unavailable",
+                secondary: model.configuration.map { "\($0.allowedRoots.count) allowed \($0.allowedRoots.count == 1 ? "folder" : "folders") · \($0.oauthRedirectURIs.count) callbacks" } ?? "Read-only",
+                actionLabel: "Configure access"
+            ) {
+                onSelectSection(.settings)
+            }
+        }
+    }
+
+    private var latestActivitySummary: String {
+        guard let last = snapshot.lastActivity else { return "No recent tool calls recorded" }
+        let outcome = last.succeeded ? "ok" : "failed"
+        return "Last: \(last.tool) (\(outcome))"
+    }
+
+    private func quickJumpCard(
+        title: String,
+        symbol: String,
+        primary: String,
+        secondary: String,
+        actionLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.ink)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 3) {
+                        Text(actionLabel)
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(WorkspaceStyle.accentBlue)
+                }
+
+                Text(verbatim: primary)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .lineLimit(1)
+
+                Text(verbatim: secondary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous))
+        }
+        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: WorkspaceStyle.groupRadius))
+    }
+
+    // MARK: - Shared Helpers
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(WorkspaceStyle.inkPrimary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func statusBadge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+
     private func copyURL(_ url: URL) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
     }
 
-    private func sharingButton(_ label: String, symbol: String, identifier: String, perform: @escaping () -> Void) -> some View {
+    private func sharingButton(_ label: String, symbol: String, clientName: String? = nil, identifier: String, perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
             HStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                if let clientName {
+                    OWNClientMark(name: clientName, size: 18, fallback: symbol)
+                } else {
+                    Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                }
                 Text(label).font(.system(size: 12, weight: .medium))
             }
             .foregroundStyle(WorkspaceStyle.inkPrimary)
@@ -396,33 +547,9 @@ struct GeminiBridgeView: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private var connection: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            sectionTitle("Connection")
-            VStack(alignment: .leading, spacing: 3) {
-                endpointRow("Local MCP", symbol: "desktopcomputer", subtitle: "http://127.0.0.1:8787/mcp", code: snapshot.localHTTPStatus,
-                            verified: snapshot.localIdentityVerified && snapshot.listenerVerified == true,
-                            copy: snapshot.localIdentityVerified ? URL(string: "http://127.0.0.1:8787/mcp") : nil)
-                connectionRow("OAuth discovery", symbol: "lock.shield",
-                              value: httpLabel(snapshot.discoveryHTTPStatus, expected: 200, verified: snapshot.discoveryVerified),
-                              tint: httpTint(snapshot.discoveryHTTPStatus, expected: 200, verified: snapshot.discoveryVerified))
-                connectionRow("Tailscale Funnel", symbol: "point.3.connected.trianglepath.dotted",
-                              value: snapshot.funnelActive.map { $0 ? "Active" : "Inactive" } ?? "Unknown",
-                              tint: snapshot.funnelActive == true ? WorkspaceStyle.positive : snapshot.funnelActive == false ? WorkspaceStyle.caution : WorkspaceStyle.mutedInk)
-            }
-        }
-    }
-
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(WorkspaceStyle.inkPrimary)
-            .accessibilityAddTraits(.isHeader)
-    }
-
     private func connectionRow(_ name: String, symbol: String, value: String, tint: Color) -> some View {
         HStack(spacing: 8) {
-            WorkspaceIconSlot(symbol: symbol, size: 24, iconSize: 13, tint: WorkspaceStyle.mutedInk)
+            WorkspaceIconSlot(symbol: symbol, size: 24, iconSize: 12.5, tint: WorkspaceStyle.mutedInk)
             Text(name)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.inkPrimary)
@@ -431,60 +558,48 @@ struct GeminiBridgeView: View {
                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(tint)
                 .lineLimit(1)
-            Color.clear.frame(width: 60, height: 1).accessibilityHidden(true)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .frame(minHeight: 34)
     }
 
-    private func endpointRow(_ name: String, symbol: String, subtitle: String?, code: Int?, verified: Bool, copy: URL? = nil) -> some View {
+    private func endpointRow(_ name: String, symbol: String, subtitle: String, code: Int?, verified: Bool, copy: URL? = nil) -> some View {
         HStack(spacing: 8) {
-            WorkspaceIconSlot(symbol: symbol, size: 24, iconSize: 14, tint: WorkspaceStyle.mutedInk)
-            VStack(alignment: .leading, spacing: 4) {
+            WorkspaceIconSlot(symbol: symbol, size: 24, iconSize: 13, tint: WorkspaceStyle.mutedInk)
+            VStack(alignment: .leading, spacing: 2) {
                 Text(name)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
-                if let subtitle {
-                    Text(verbatim: subtitle)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(subtitle)
-                } else {
-                    Text("Not configured")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.subtleInk)
-                }
+                Text(verbatim: subtitle)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(subtitle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(httpLabel(code, expected: 401, verified: verified))
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .foregroundStyle(httpTint(code, expected: 401, verified: verified))
                 .lineLimit(1)
                 .fixedSize()
                 .help(code == 401 && verified ? "Unauthenticated requests rejected by the verified bridge" : "Expected HTTP 401 without an OAuth token")
+
             HStack(spacing: 4) {
-                endpointAction("Copy MCP URL", symbol: "doc.on.doc", available: copy != nil,
-                               identifier: name == "Local MCP" ? "gemini-bridge.copy-local-url" : "gemini-bridge.copy-url") {
-                    if let copy {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(copy.absoluteString, forType: .string)
-                    }
+                endpointAction("Copy MCP URL", symbol: "doc.on.doc", available: copy != nil, identifier: "gemini-bridge.copy-local-url") {
+                    if let copy { copyURL(copy) }
                 }
-                endpointAction("Copy Codex setup command", symbol: "terminal", available: copy != nil,
-                               identifier: name == "Local MCP" ? "gemini-bridge.copy-local-codex" : "gemini-bridge.copy-codex") {
+                endpointAction("Copy Codex setup command", symbol: "terminal", available: copy != nil, identifier: "gemini-bridge.copy-local-codex") {
                     if let copy { ConnectorCommandCopy.copyCodex(url: copy, name: "mac-mcp", requiresOAuth: true) }
                 }
             }
             .fixedSize()
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .frame(minHeight: 48)
-        .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .frame(minHeight: 44)
     }
 
     private func endpointAction(_ title: String, symbol: String, available: Bool, identifier: String, perform: @escaping () -> Void) -> some View {
@@ -515,137 +630,249 @@ struct GeminiBridgeView: View {
         return verified ? WorkspaceStyle.positive : WorkspaceStyle.caution
     }
 
-    private var access: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Authorization")
-            HStack(alignment: .top, spacing: 14) {
-                metric("Approved clients", value: snapshot.approvedClientCount.map(String.init) ?? "—")
-                metric("Access tokens", value: snapshot.activeTokenCount.map(String.init) ?? "—")
-            }
-            .padding(.vertical, 4)
-            if let last = snapshot.lastActivity {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Latest tool call")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                    HStack(spacing: 6) {
-                        Image(systemName: last.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(last.succeeded ? WorkspaceStyle.positive : WorkspaceStyle.negative)
-                            .accessibilityLabel(last.succeeded ? "Succeeded" : "Failed")
-                        Text(verbatim: last.tool)
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(WorkspaceStyle.inkPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(last.tool)
-                        Spacer(minLength: 0)
-                        Text(last.timestamp, style: .relative)
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.subtleInk)
-                            .lineLimit(1)
-                            .help(last.timestamp.formatted(date: .abbreviated, time: .standard))
-                    }
-                }
-                .padding(.vertical, 5)
-            } else {
-                dataRow("Latest tool call", value: "None recorded")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func metric(_ title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .lineLimit(1)
-            Text(verbatim: value)
-                .font(.system(size: 24, weight: .semibold).monospacedDigit())
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-                .lineLimit(1)
-                .accessibilityLabel(value == "—" ? "Unknown" : value)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func dataRow(_ label: String, value: String, tint: Color = WorkspaceStyle.mutedInk) -> some View {
         HStack(spacing: 10) {
             Text(label)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.inkPrimary)
             Spacer(minLength: 6)
             Text(verbatim: value)
                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(tint)
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func updateConfiguration(_ configuration: GeminiBridgeConfiguration?) {
-        // Keep unsaved edits during automatic health polling.
-        if configurationDraft == configurationBaseline {
-            configurationDraft = configuration
-            configurationBaseline = configuration
-        }
-    }
-
-    private var draftChanged: Bool {
-        configurationDraft != configurationBaseline
-    }
-
-    private var configurationConflict: Bool {
-        configurationBaseline != model.configuration
-    }
+    // MARK: - Permissions
 
     @ViewBuilder
-    private var settings: some View {
+    private var settingsContent: some View {
         if let draft = configurationDraft {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                executionProfileCard(draft)
+                gatewayModeCard
+
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 24) {
-                        VStack(alignment: .leading, spacing: 18) {
-                            rootSettings(draft)
-                            oauthSettings(draft)
+                    HStack(alignment: .top, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            allowedFoldersCard(draft)
+                            oauthCallbacksCard(draft)
                         }
                         .frame(minWidth: 330, maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 18) {
-                            commandSettings(draft)
-                            permissionSettings
-                            utilities
+
+                        VStack(alignment: .leading, spacing: 14) {
+                            capabilitiesCard(draft)
+                            macOSPermissionsCard
+                            storageCard
                         }
                         .frame(minWidth: 300, maxWidth: .infinity, alignment: .leading)
                     }
-                    VStack(alignment: .leading, spacing: 18) {
-                        rootSettings(draft)
-                        commandSettings(draft)
-                        oauthSettings(draft)
-                        permissionSettings
-                        utilities
+                    VStack(alignment: .leading, spacing: 14) {
+                        allowedFoldersCard(draft)
+                        capabilitiesCard(draft)
+                        oauthCallbacksCard(draft)
+                        macOSPermissionsCard
+                        storageCard
                     }
                 }
-                applySettings
             }
         } else {
             Text(model.isBusy ? "Reading settings…" : "Settings unavailable")
                 .font(.system(size: 12.5))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
-            if let notice = model.notice {
-                Text(verbatim: notice)
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-            }
         }
     }
 
-    private func rootSettings(_ draft: GeminiBridgeConfiguration) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+    private func executionProfileCard(_ draft: GeminiBridgeConfiguration) -> some View {
+        let selectedProfile = configurationDraft?.commandProfile ?? draft.commandProfile
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Allowed folders")
-                    .font(.system(size: 13, weight: .semibold))
+                sectionTitle("Execution Profile")
+                Spacer(minLength: 4)
+                Text(selectedProfile == .restricted ? "Read-only default" : "Elevated commands")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(selectedProfile == .restricted ? WorkspaceStyle.positive : WorkspaceStyle.caution)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(GeminiBridgeCommandProfile.allCases) { profile in
+                        profileOption(profile, selected: selectedProfile == profile)
+                    }
+                }
+                VStack(spacing: 8) {
+                    ForEach(GeminiBridgeCommandProfile.allCases) { profile in
+                        profileOption(profile, selected: selectedProfile == profile)
+                    }
+                }
+            }
+            .accessibilityIdentifier("gemini-bridge.command-profile")
+
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 6) {
+                    limitRow("Timeout (seconds)", keyPath: \.maxCommandTimeout, range: 1...600)
+                    limitRow("Max output (bytes)", keyPath: \.maxOutputBytes, range: 1024...1_000_000)
+                    limitRow("Max file read (bytes)", keyPath: \.maxFileReadBytes, range: 1024...10_000_000)
+                    Text("Blank inherits the bridge environment default.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                }
+                .padding(.top, 7)
+            } label: {
+                Text("Limits")
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
+            }
+        }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
+        .disabled(model.isBusy || configurationConflict || !snapshot.isCanonicalInstallation)
+    }
+
+    private var gatewayModeCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                sectionTitle("Gateway Mode")
+                Spacer(minLength: 4)
+                Text("Tool exposure strategy")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    gatewayOption(
+                        title: "Multi-tool MCP",
+                        badge: "Live",
+                        badgeTint: WorkspaceStyle.positive,
+                        summary: "Exposes separate MCP tools (files, commands, browser, agy). Active today.",
+                        selected: true,
+                        disabled: false
+                    )
+                    gatewayOption(
+                        title: "Single-tool / Code Mode",
+                        badge: "Planned",
+                        badgeTint: WorkspaceStyle.mutedInk,
+                        summary: "One approved gateway tool instead of approving 14 separate MCP tools. Backend not yet wired.",
+                        selected: false,
+                        disabled: true
+                    )
+                }
+                VStack(spacing: 8) {
+                    gatewayOption(
+                        title: "Multi-tool MCP",
+                        badge: "Live",
+                        badgeTint: WorkspaceStyle.positive,
+                        summary: "Exposes separate MCP tools (files, commands, browser, agy). Active today.",
+                        selected: true,
+                        disabled: false
+                    )
+                    gatewayOption(
+                        title: "Single-tool / Code Mode",
+                        badge: "Planned",
+                        badgeTint: WorkspaceStyle.mutedInk,
+                        summary: "One approved gateway tool instead of approving 14 separate MCP tools. Backend not yet wired.",
+                        selected: false,
+                        disabled: true
+                    )
+                }
+            }
+            .accessibilityIdentifier("gemini-bridge.gateway-mode")
+        }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
+    }
+
+    private func gatewayOption(
+        title: String,
+        badge: String,
+        badgeTint: Color,
+        summary: String,
+        selected: Bool,
+        disabled: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(selected ? WorkspaceStyle.positive : WorkspaceStyle.track)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(disabled ? WorkspaceStyle.mutedInk : WorkspaceStyle.ink)
+                Spacer(minLength: 4)
+                statusBadge(badge, tint: badgeTint)
+            }
+            Text(summary)
+                .font(.system(size: 10.5))
+                .foregroundStyle(disabled ? WorkspaceStyle.subtleInk : WorkspaceStyle.mutedInk)
+                .lineLimit(2, reservesSpace: true)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            selected ? WorkspaceStyle.selected.opacity(0.7) : WorkspaceStyle.surfaceWell.opacity(0.75),
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+        )
+        .opacity(disabled ? 0.72 : 1)
+        .help(disabled ? "Planned for Phase 2. The current bridge exposes individual MCP tools." : "Currently active gateway mode.")
+    }
+
+    private func profileOption(_ profile: GeminiBridgeCommandProfile, selected: Bool) -> some View {
+        Button {
+            configurationDraft?.commandProfile = profile
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(selected ? (profile == .restricted ? WorkspaceStyle.positive : WorkspaceStyle.caution) : WorkspaceStyle.track)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(profile.rawValue.capitalized)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(selected ? WorkspaceStyle.ink : WorkspaceStyle.inkPrimary)
+                    Spacer(minLength: 0)
+                }
+                Text(commandSummary(profile))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .lineLimit(2, reservesSpace: true)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+        }
+        .buttonStyle(WorkspaceButton(selected: selected, restingFill: true, cornerRadius: WorkspaceStyle.wellRadius))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func commandSummary(_ profile: GeminiBridgeCommandProfile) -> String {
+        switch profile {
+        case .restricted: "Read-only commands. File tools follow capability toggles."
+        case .workspace: "Adds constrained create, copy, and move. No arbitrary shell."
+        case .turbo: "Adds bounded stat, SHA-256, sort, uniq, and diff. No shell or network."
+        }
+    }
+
+    private func allowedFoldersCard(_ draft: GeminiBridgeConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("Allowed Folders")
+                Text("\(draft.allowedRoots.count)")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(WorkspaceStyle.surfaceWell, in: Capsule())
                 Spacer(minLength: 4)
                 Button {
                     chooseRoot()
@@ -662,11 +889,13 @@ struct GeminiBridgeView: View {
                 .accessibilityIdentifier("gemini-bridge.add-root")
                 .help("Add allowed folder")
             }
+
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(draft.allowedRoots, id: \.self) { root in
+                ForEach(Array(draft.allowedRoots.enumerated()), id: \.element) { index, root in
+                    if index > 0 { WorkspaceSeparator() }
                     HStack(spacing: 8) {
                         Image(systemName: "folder")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                         Text(verbatim: root)
                             .font(.system(size: 11.5, design: .monospaced))
@@ -692,16 +921,18 @@ struct GeminiBridgeView: View {
                     .padding(.vertical, 3)
                 }
             }
-            .padding(.vertical, 2)
-            Text("Approved clients can use file tools across these roots. Broad folders include multiple projects; bridge source and docs stay read-only.")
-                .font(.system(size: 11.5))
+            Text("Approved agents share these roots today. Per-client scoping is planned.")
+                .font(.system(size: 11))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
         }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 
     private func chooseRoot() {
-        // This screen is a persistent AppKit workspace window, not the
-        // transient status-item popover.
         guard let window = NSApp.keyWindow else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -721,28 +952,91 @@ struct GeminiBridgeView: View {
         }
     }
 
-    private func commandSettings(_ draft: GeminiBridgeConfiguration) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            sectionTitle("Remote execution")
-            WorkspaceSegmentedControl(
-                options: GeminiBridgeCommandProfile.allCases,
-                selection: Binding(
-                    get: { configurationDraft?.commandProfile ?? draft.commandProfile },
-                    set: { configurationDraft?.commandProfile = $0 }
-                ),
-                title: { $0.rawValue.capitalized },
-                horizontalPadding: 9,
-                height: 24,
-                trackColor: WorkspaceStyle.surfaceRail,
-                activeColor: WorkspaceStyle.selected
-            )
-            .fixedSize()
-            .accessibilityIdentifier("gemini-bridge.command-profile")
-            Text(commandSummary(draft.commandProfile))
-                .font(.system(size: 11.5))
-                .foregroundStyle(draft.commandProfile == .restricted ? WorkspaceStyle.mutedInk : WorkspaceStyle.caution)
-                .fixedSize(horizontal: false, vertical: true)
+    private func oauthCallbacksCard(_ draft: GeminiBridgeConfiguration) -> some View {
+        let callback = ConnectorProfile.validatedCallback(redirectDraft)
+        let isDuplicate = callback.map { draft.oauthRedirectURIs.contains($0) } ?? false
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("OAuth Callbacks")
+                Text("\(draft.oauthRedirectURIs.count)")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(WorkspaceStyle.surfaceWell, in: Capsule())
+                Spacer(minLength: 4)
+            }
 
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(draft.oauthRedirectURIs, id: \.self) { uri in
+                    HStack(spacing: 8) {
+                        Text(verbatim: uri)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(uri)
+                        Spacer(minLength: 0)
+                        Button {
+                            configurationDraft?.oauthRedirectURIs.removeAll { $0 == uri }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(WorkspaceButton(destructive: true, cornerRadius: 7))
+                        .accessibilityLabel("Remove OAuth callback")
+                    }
+                }
+                HStack(spacing: 6) {
+                    WorkspaceTextField(
+                        placeholder: "https://…/callback",
+                        text: $redirectDraft,
+                        monospaced: true,
+                        height: 30,
+                        identifier: "gemini-bridge.callback"
+                    )
+                    Button {
+                        guard let uri = callback, !isDuplicate else { return }
+                        configurationDraft?.oauthRedirectURIs.append(uri)
+                        redirectDraft = ""
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
+                    .accessibilityLabel("Add exact OAuth callback")
+                    .accessibilityIdentifier("gemini-bridge.add-callback")
+                    .disabled(callback == nil || isDuplicate)
+                }
+                if !redirectDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (callback == nil || isDuplicate) {
+                    Text(isDuplicate ? "Callback already added." : "Use an exact HTTPS callback, or loopback HTTP with an explicit port and path.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceStyle.caution)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(model.isBusy || configurationConflict)
+
+            Text("No wildcards. Existing Google callbacks remain supported.")
+                .font(.system(size: 11))
+                .foregroundStyle(WorkspaceStyle.mutedInk)
+        }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
+    }
+
+    private func capabilitiesCard(_ draft: GeminiBridgeConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Capabilities")
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], alignment: .leading, spacing: 9) {
                 capabilityToggle("Read files", keyPath: \.fileRead, draft: draft)
                 capabilityToggle("Write files", keyPath: \.fileWrite, draft: draft)
@@ -767,33 +1061,13 @@ struct GeminiBridgeView: View {
                     .foregroundStyle(WorkspaceStyle.caution)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 6) {
-                    limitRow("Timeout (seconds)", keyPath: \.maxCommandTimeout, range: 1...600)
-                    limitRow("Max output (bytes)", keyPath: \.maxOutputBytes, range: 1024...1_000_000)
-                    limitRow("Max file read (bytes)", keyPath: \.maxFileReadBytes, range: 1024...10_000_000)
-                    Text("Blank inherits the bridge environment default.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                }
-                .padding(.top, 7)
-            } label: {
-                Text("Limits")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-            }
-            .padding(.top, 3)
         }
-        .padding(.vertical, 4)
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
         .disabled(model.isBusy || configurationConflict || !snapshot.isCanonicalInstallation)
-    }
-
-    private func commandSummary(_ profile: GeminiBridgeCommandProfile) -> String {
-        switch profile {
-        case .restricted: "Read-only commands; scoped file tools depend on their permissions."
-        case .workspace: "Adds constrained create, copy and move commands. No arbitrary shell."
-        case .turbo: "Adds bounded stat, SHA-256, sort, unique and diff operations. No arbitrary shell, network, or process control."
-        }
     }
 
     private func agyRequirements(_ draft: GeminiBridgeConfiguration) -> Bool {
@@ -833,93 +1107,26 @@ struct GeminiBridgeView: View {
         }
     }
 
-    private var validLimits: Bool {
-        guard let config = configurationDraft else { return false }
-        return (config.maxCommandTimeout.map { (1...600).contains($0) } ?? true)
-            && (config.maxOutputBytes.map { (1024...1_000_000).contains($0) } ?? true)
-            && (config.maxFileReadBytes.map { (1024...10_000_000).contains($0) } ?? true)
-    }
-
-    private func oauthSettings(_ draft: GeminiBridgeConfiguration) -> some View {
-        let callback = ConnectorProfile.validatedCallback(redirectDraft)
-        let isDuplicate = callback.map { draft.oauthRedirectURIs.contains($0) } ?? false
-        return VStack(alignment: .leading, spacing: 7) {
-            Text("Additional OAuth callbacks")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(draft.oauthRedirectURIs, id: \.self) { uri in
-                    HStack(spacing: 8) {
-                        Text(verbatim: uri)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(WorkspaceStyle.inkPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(uri)
-                        Spacer(minLength: 0)
-                        Button {
-                            configurationDraft?.oauthRedirectURIs.removeAll { $0 == uri }
-                        } label: {
-                            Image(systemName: "minus.circle")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(WorkspaceStyle.mutedInk)
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(WorkspaceButton(destructive: true, cornerRadius: 7))
-                        .accessibilityLabel("Remove OAuth callback")
-                    }
-                }
-                HStack(spacing: 6) {
-                    WorkspaceTextField(placeholder: "https://…/callback", text: $redirectDraft,
-                                       monospaced: true, height: 30, identifier: "gemini-bridge.callback")
-                    Button {
-                        guard let uri = callback, !isDuplicate else { return }
-                        configurationDraft?.oauthRedirectURIs.append(uri)
-                        redirectDraft = ""
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(WorkspaceStyle.inkPrimary)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
-                    .accessibilityLabel("Add exact OAuth callback")
-                    .accessibilityIdentifier("gemini-bridge.add-callback")
-                    .disabled(callback == nil || isDuplicate)
-                }
-                if !redirectDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (callback == nil || isDuplicate) {
-                    Text(isDuplicate ? "Callback already added." : "Use an exact HTTPS callback, or loopback HTTP with an explicit port and path.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.caution)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(.vertical, 4)
-            .disabled(model.isBusy || configurationConflict)
-            Text("Allow only the exact HTTPS or loopback callback of a trusted client. No wildcards; existing Google callbacks remain supported.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var permissionSettings: some View {
+    private var macOSPermissionsCard: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("macOS permissions")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
+            sectionTitle("macOS Permissions")
             VStack(alignment: .leading, spacing: 0) {
                 dataRow("Remote GUI over HTTPS", value: "Disabled")
-                dataRow("PortsKiller Accessibility",
-                        value: snapshot.accessibilityGranted ? "Granted" : "Not granted",
-                        tint: snapshot.accessibilityGranted ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
-                dataRow("PortsKiller Screen Recording",
-                        value: snapshot.screenRecordingGranted ? "Granted" : "Not granted",
-                        tint: snapshot.screenRecordingGranted ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
+                WorkspaceSeparator()
+                dataRow("Resource / GUI lease locking", value: "Planned", tint: WorkspaceStyle.subtleInk)
+                WorkspaceSeparator()
+                dataRow(
+                    "Accessibility",
+                    value: snapshot.accessibilityGranted ? "Granted" : "Not granted",
+                    tint: snapshot.accessibilityGranted ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk
+                )
+                WorkspaceSeparator()
+                dataRow(
+                    "Screen Recording",
+                    value: snapshot.screenRecordingGranted ? "Granted" : "Not granted",
+                    tint: snapshot.screenRecordingGranted ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk
+                )
             }
-            .padding(.vertical, 2)
             Button {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
                     NSWorkspace.shared.open(url)
@@ -930,95 +1137,31 @@ struct GeminiBridgeView: View {
             }
             .buttonStyle(.link)
             .accessibilityIdentifier("remote-access.privacy-settings")
-            Text("macOS remembers system permissions separately from MCP authorization. Protected files or the system Trash may require approval for PortsKiller. Remote GUI stays disabled.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(12)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 
-    private var applySettings: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !snapshot.isCanonicalInstallation {
-                Text("This installation is read-only until it is migrated to PortsKiller Storage.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.caution)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !validLimits {
-                Text("A limit is outside its allowed range.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.caution)
-            }
-            if configurationConflict {
-                Text("Settings changed outside this view. Reload before applying.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.caution)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let notice = model.notice, !notice.isEmpty {
-                Text(verbatim: notice)
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 8) {
-                Button {
-                    configurationDraft = model.configuration
-                    configurationBaseline = model.configuration
-                } label: {
-                    Text(configurationConflict ? "Reload" : "Revert")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WorkspaceButton(restingFill: true))
-                .disabled(!draftChanged && !configurationConflict || model.isBusy)
-                Spacer(minLength: 4)
-                if draftChanged && !configurationConflict {
-                    Text("Unsaved changes")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                }
-                Button {
-                    if snapshot.canRestart {
-                        pendingAction = .apply
-                    } else {
-                        Task { await saveDraft(restart: false) }
-                    }
-                } label: {
-                    Text(snapshot.canRestart ? "Apply & Restart" : "Save settings")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 14)
-                        .frame(height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WorkspacePrimaryButton())
-                .disabled(!draftChanged || configurationConflict || model.isBusy || snapshot.checkedAt == nil || !validLimits || !snapshot.isCanonicalInstallation)
-                .accessibilityIdentifier("gemini-bridge.apply-settings")
-            }
-        }
-    }
-
-    private func saveDraft(restart: Bool) async {
-        guard let draft = configurationDraft, !configurationConflict else { return }
-        guard await model.saveConfiguration(draft) else { return }
-        configurationDraft = model.configuration
-        configurationBaseline = model.configuration
-        if restart { await model.restart() }
-    }
-
-    private var utilities: some View {
+    /// Single consolidated Storage surface for the entire Remote Access tab.
+    private var storageCard: some View {
         VStack(alignment: .leading, spacing: 7) {
             sectionTitle("Storage")
-            folderButton("Bridge state", url: snapshot.stateFolder)
-            folderButton("Installation", url: snapshot.configurationFolder)
+            folderButton("PortsKiller Storage", url: PortsKillerStorage.appDirectory, identifier: "connectors.storage")
+            folderButton("Bridge state", url: snapshot.stateFolder, identifier: "gemini-bridge.storage-state")
+            folderButton("Installation", url: snapshot.configurationFolder, identifier: "gemini-bridge.storage-install")
         }
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            WorkspaceStyle.surfaceL2,
+            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
+        )
     }
 
-    private func folderButton(_ title: String, url: URL?) -> some View {
+    private func folderButton(_ title: String, url: URL?, identifier: String) -> some View {
         let available = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         return Button {
             if let url { NSWorkspace.shared.open(url) }
@@ -1032,14 +1175,15 @@ struct GeminiBridgeView: View {
                 Image(systemName: "arrow.up.right.square")
                     .font(.system(size: 10.5, weight: .medium))
             }
-            .foregroundStyle(available ? WorkspaceStyle.mutedInk : WorkspaceStyle.disabledInk)
-            .padding(.horizontal, 7)
-            .frame(height: 27)
+            .foregroundStyle(available ? WorkspaceStyle.inkPrimary : WorkspaceStyle.disabledInk)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(WorkspaceButton(restingFill: true))
+        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
         .disabled(!available)
         .accessibilityLabel("Open \(title.lowercased()) folder")
+        .accessibilityIdentifier(identifier)
         .help("Open \(title.lowercased()) folder in Finder")
     }
 }

@@ -30,18 +30,20 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from oauth_proxy import OAUTH_PATHS, OAuth21Store, handle_oauth_request, _is_valid_redirect_uri
 from bridge_paths import INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, state_dir, ensure_state_dir, state_file
-from bridge_activity import BridgeActivity
+from bridge_activity import BridgeActivity, authenticated_identity, eligible_oauth_clients
+from own_board import OWNBoard, BoardPrincipal, BoardError
 
 try:
     import psutil  # type: ignore
@@ -591,6 +593,8 @@ class BearerAndOAuthMiddleware:
         allowed_hosts: list[str] | None = None,
         public_base_url: str = "",
         activity: BridgeActivity | None = None,
+        board: OWNBoard | None = None,
+        board_audit_path: Path | None = None,
     ) -> None:
         self.app = app
         self.oauth_store = oauth_store
@@ -599,6 +603,8 @@ class BearerAndOAuthMiddleware:
         self._allowed_hosts = allowed_hosts or ["127.0.0.1:*", "localhost:*"]
         self._public_base_url = public_base_url
         self.activity = activity
+        self.board = board
+        self.board_audit_path = board_audit_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -652,10 +658,85 @@ class BearerAndOAuthMiddleware:
             await self._send_401(send, "Invalid or expired Bearer token", base)
             return
 
-        if path == "/mcp" and self.activity is not None:
+        # Request-local identity is attached only AFTER existing Bearer auth.
+        # FastMCP's request context carries this actual ASGI request, not a
+        # session-global client name or caller-supplied principal.
+        direct_owner = allow_static and scope.get("scheme") == "http" and not any(
+            headers.get(key) is not None for key in ("forwarded","x-forwarded-for","x-forwarded-host","x-forwarded-proto")
+        )
+        principal = self._board_principal(provided, direct_owner)
+        scope = dict(scope)
+        scope["own_board_principal"] = principal
+        if path == "/own/board":
+            await self._owner_board(scope, receive, send, principal)
+        elif path == "/mcp" and self.activity is not None:
             await self.activity.observe(self.app, scope, receive, send, self.oauth_store, provided)
         else:
             await self.app(scope, receive, send)
+
+    def _board_principal(self, provided: bytes, allow_static: bool) -> BoardPrincipal | None:
+        static_key = self.oauth_store._static_token_bytes
+        identity = authenticated_identity(self.oauth_store, provided, static_key)
+        if identity is None:
+            return None
+        alias, _, kind = identity
+        owner = kind == "local" and allow_static
+        if kind == "local" and not owner:
+            return None
+        record = self.oauth_store.access_tokens.get(hashlib.sha256(provided).hexdigest(), {})
+        raw_cid = record.get("client_id", "") if isinstance(record,dict) else ""
+        try:
+            forbidden = (provided.decode("utf-8"),static_key.decode("utf-8"),
+                         self.oauth_store._owner_secret_bytes.decode("utf-8"),
+                         raw_cid if isinstance(raw_cid,str) else "")
+        except UnicodeError:
+            return None
+        return BoardPrincipal("owner" if owner else alias, owner, forbidden)
+
+    async def _owner_board(self,scope:Scope,receive:Receive,send:Send,principal:BoardPrincipal|None) -> None:
+        started = time.monotonic()
+        action = "owner"
+        status = 200
+        try:
+            if principal is None or not principal.owner:
+                raise BoardError("denied","Only the local owner can use this board endpoint.")
+            if self.board is None:
+                raise BoardError("storage","Board unavailable.")
+            candidates = eligible_oauth_clients(self.oauth_store,self.oauth_store._static_token_bytes)
+            if scope.get("method") == "GET":
+                result = self.board.list(principal)
+            elif scope.get("method") == "POST":
+                req = Request(scope,receive)
+                if req.headers.get("content-type","").split(";")[0].strip().lower() != "application/json":
+                    raise BoardError("invalid","JSON required.")
+                data = bytearray()
+                async for chunk in req.stream():
+                    if len(data)+len(chunk) > 8192:
+                        raise BoardError("invalid","Board request exceeds size budget.")
+                    data.extend(chunk)
+                try:
+                    payload = json.loads(data)
+                except (ValueError,UnicodeError):
+                    raise BoardError("invalid","Invalid board JSON.") from None
+                if isinstance(payload,dict) and isinstance(payload.get("action"),str) and payload.get("action") in {
+                    "configure","create","update","assign","claim","release","complete","handoff","block","reopen"
+                }:
+                    action = payload["action"]
+                result = self.board.manage(principal,payload,{c["alias"] for c in candidates})
+            else:
+                raise BoardError("invalid","Use GET or POST.")
+            body = {"ok":True,"board":result,"eligible_clients":candidates}
+        except BoardError as exc:
+            status = {"denied":403,"invalid":400,"conflict":409,"storage":503}.get(exc.code,400)
+            body = {"ok":False,"code":exc.code,"error":exc.message}
+        except Exception:
+            status = 503
+            body = {"ok":False,"code":"storage","error":"Board unavailable."}
+        if self.board_audit_path is not None and scope.get("method") == "POST":
+            _append_audit_log(self.board_audit_path,"","board_"+action,{},0 if status==200 else 1,
+                              (time.monotonic()-started)*1000,status==200)
+        response = JSONResponse(body,status_code=status,headers={"Cache-Control":"no-store"})
+        await response(scope,receive,send)
 
     async def _send_401(self, send: Send, message: str, base_url: str) -> None:
         if self.oauth_enabled:
@@ -680,7 +761,7 @@ class BearerAndOAuthMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
-def create_mcp_server(config: dict[str, Any]) -> FastMCP:
+def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None) -> FastMCP:
     """Create and configure the FastMCP server with scoped tools, agy wrappers, and isolated browser."""
     allowed_hosts = config["allowed_hosts"]
     if "*" in allowed_hosts:
@@ -700,7 +781,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
             "Unified remote-control MCP server for macOS. Provides Antigravity CLI (agy) "
             "headless execution, isolated Playwright Chromium browser automation (never touches Safari), "
             "scoped shell/file operations within ALLOWED_ROOTS, system status, screenshot capture, "
-            "and optional GUI actions when ENABLE_GUI=1."
+            "and optional GUI actions when ENABLE_GUI=1. The cooperative OWN task board is available "
+            "only to the explicitly invited authenticated OAuth client or local owner."
         ),
         host=config["host"],
         port=config["port"],
@@ -1722,6 +1804,50 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                 except OSError:
                     pass
 
+    def _board_actor(ctx:Context) -> BoardPrincipal:
+        try:
+            request = ctx.request_context.request
+            principal = request.scope.get("own_board_principal") if request is not None else None
+        except (AttributeError,ValueError):
+            principal = None
+        if not isinstance(principal,BoardPrincipal):
+            raise BoardError("denied","No authenticated board request identity.")
+        return principal
+
+    @mcp.tool()
+    def board_list(ctx:Context) -> dict[str,Any]:
+        """Read OWN's explicitly enabled cooperative task board. Lease expiry is time-derived; no file access is granted."""
+        try:
+            if board is None: raise BoardError("storage","Board unavailable.")
+            return {"ok":True,"board":board.list(_board_actor(ctx))}
+        except BoardError as exc:
+            return {"ok":False,"code":exc.code,"error":exc.message}
+
+    @mcp.tool()
+    def board_manage(
+        ctx:Context,
+        action:Literal["create","update","claim","release","complete","handoff","block"],
+        expected_revision:int,
+        task_id:str|None=None,
+        title:str|None=None,
+        detail:str|None=None,
+        lease_seconds:int|None=None,
+        note:str|None=None,
+    ) -> dict[str,Any]:
+        """Manage the invited cooperative board as the actual authenticated participant. Use board revision for create, task revision for other actions; claim before work. Leases coordinate participants, not enforce filesystem writes."""
+        started=time.monotonic()
+        request={"action":action,"expected_revision":expected_revision}
+        for key,value in (("task_id",task_id),("title",title),("detail",detail),("lease_seconds",lease_seconds),("note",note)):
+            if value is not None: request[key]=value
+        try:
+            if board is None: raise BoardError("storage","Board unavailable.")
+            result=board.manage(_board_actor(ctx),request)
+            _audit("board_manage",{},started,0,True)
+            return {"ok":True,"board":result}
+        except BoardError as exc:
+            _audit("board_manage",{},started,1,False)
+            return {"ok":False,"code":exc.code,"error":exc.message}
+
     @mcp.tool()
     def system_status() -> dict[str, Any]:
         """Return CPU, memory, disk, uptime, frontmost app (macOS), agy presence, and git status."""
@@ -1889,7 +2015,9 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
 def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, Any]]:
     """Build the authenticated ASGI app serving /mcp and built-in OAuth 2.1 endpoints."""
     cfg = config if config is not None else _build_config()
-    mcp = create_mcp_server(cfg)
+    state_parent = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent
+    board = OWNBoard(state_parent / "own_board.json", forbidden=(cfg["auth_token"],cfg.get("oauth_owner_password",cfg["auth_token"])))
+    mcp = create_mcp_server(cfg,board)
     inner_app = mcp.streamable_http_app()
     oauth_store = OAuth21Store(
         owner_secret=cfg.get("oauth_owner_password", cfg["auth_token"]),
@@ -1911,6 +2039,8 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         allowed_hosts=cfg["allowed_hosts"],
         public_base_url=cfg.get("public_base_url", ""),
         activity=activity,
+        board=board,
+        board_audit_path=Path(cfg["audit_log_path"]),
     )
     return authed_app, cfg
 

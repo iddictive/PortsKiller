@@ -313,20 +313,41 @@ struct MenuContentView: View {
         .padding(.bottom, 12)
     }
 
+    private var navigationAnchor: String {
+        if showingSettings { return "settings" }
+        if showingGeminiBridge { return "remote-access" }
+        if showingSpending { return "spending" }
+        if showingOperations { return "workspace" }
+        return "process-" + model.processViewMode.rawValue
+    }
+
     private var navigation: some View {
         GeometryReader { geometry in
-            ScrollView {
-                navigationItems
-                    .frame(minHeight: geometry.size.height, alignment: .topLeading)
+            // Window controls occupy a fixed region above the scroll viewport.
+            // Keeping the top/bottom insets outside the scroll means a short
+            // window never places a navigation row under the traffic lights.
+            let railWidth = geometry.size.width
+            let topInset: CGFloat = 38
+            let bottomInset: CGFloat = 12
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    navigationItems(contentWidth: max(0, railWidth - 20))
+                        .frame(minHeight: max(0, geometry.size.height - topInset - bottomInset), alignment: .topLeading)
+                }
+                .workspaceScrollEdges()
+                .onAppear { proxy.scrollTo(navigationAnchor) }
+                .onChange(of: navigationAnchor) { anchor in proxy.scrollTo(anchor) }
+                .onChange(of: geometry.size.height) { _ in proxy.scrollTo(navigationAnchor) }
             }
-            .workspaceScrollEdges()
+            .padding(.top, topInset)
+            .padding(.bottom, bottomInset)
         }
         .frame(width: 184)
         .frame(maxHeight: .infinity)
         .modifier(WorkspaceRail())
     }
 
-    private var navigationItems: some View {
+    private func navigationItems(contentWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(ProcessViewMode.allCases) { mode in
                 let selected = !showingSettings && !showingOperations && !showingSpending && !showingGeminiBridge && model.processViewMode == mode
@@ -345,6 +366,8 @@ struct MenuContentView: View {
                 .keyboardShortcut(route.key, modifiers: .command)
                 .help("\(mode.title) (\(route.hint))")
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("workspace.\(mode.rawValue)-tab")
+                .id("process-" + mode.rawValue)
             }
             Button {
                 searchFocused = false
@@ -359,6 +382,7 @@ struct MenuContentView: View {
             .keyboardShortcut("5", modifiers: .command)
             .accessibilityAddTraits(showingOperations ? .isSelected : [])
             .accessibilityIdentifier("workspace.operations-tab")
+            .id("workspace")
 
             Button {
                 searchFocused = false
@@ -378,6 +402,7 @@ struct MenuContentView: View {
             .keyboardShortcut("6", modifiers: .command)
             .accessibilityAddTraits(showingSpending ? .isSelected : [])
             .accessibilityIdentifier("workspace.spending-tab")
+            .id("spending")
 
             Button {
                 searchFocused = false
@@ -398,6 +423,7 @@ struct MenuContentView: View {
             .keyboardShortcut("7", modifiers: .command)
             .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
             .accessibilityIdentifier("workspace.gemini-bridge-tab")
+            .id("remote-access")
             .accessibilityValue("Mac access: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
             .help("Remote Access (⌘7)")
 
@@ -431,17 +457,17 @@ struct MenuContentView: View {
             .help("Settings (⌘,)")
             .accessibilityAddTraits(showingSettings ? .isSelected : [])
             .accessibilityIdentifier("workspace.settings")
+            .id("settings")
             .keyboardShortcut(",", modifiers: .command)
         }
+        // Bound the content before padding; a long selected label must never
+        // widen the whole rail and clip its trailing inset.
+        .frame(width: contentWidth, alignment: .leading)
         .padding(.horizontal, 10)
-        .padding(.bottom, 12)
-        // Reserve clean headroom for the native AppKit traffic-light window controls.
-        .padding(.top, 38)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func navLabel(_ title: String, symbol: String, shortcut: String? = nil, selected: Bool, iconTint: Color? = nil) -> some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 6) {
             Image(systemName: symbol)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(iconTint ?? (selected ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk))
@@ -451,7 +477,8 @@ struct MenuContentView: View {
                 .font(.system(size: 13, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? WorkspaceStyle.ink : WorkspaceStyle.inkPrimary)
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                .truncationMode(.tail)
+                .layoutPriority(1)
             if let shortcut {
                 Spacer(minLength: 0)
                 Text(verbatim: shortcut)
@@ -461,7 +488,7 @@ struct MenuContentView: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
     }
 

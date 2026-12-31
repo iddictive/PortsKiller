@@ -247,6 +247,9 @@ struct MenuBarIcon: View {
             let swapTotal = ByteCountFormatter.string(fromByteCount: Int64(clamping: swap.totalBytes), countStyle: .memory)
             lines.append("Swap \(swapUsed) / \(swapTotal)")
         }
+        if let battery = resources.battery {
+            lines.append(battery.statusDescription)
+        }
         if activePortCount > 0 {
             lines.append("\(activePortCount) active listening \(activePortCount == 1 ? "port" : "ports")")
         }

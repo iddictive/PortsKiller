@@ -1,6 +1,7 @@
 import ApplicationServices
 import Combine
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -277,7 +278,9 @@ struct GeminiBridgeRuntime: Sendable {
         "agy_run", "agy_resume", "agy_usage", "agy_conversations",
         "run_isolated_browser", "run_command", "read_file", "write_file", "list_dir",
         "system_status", "take_screenshot", "gui_click", "gui_type", "open_app",
-        "batch_commands", "edit_file", "search_files", "move_to_trash"
+        "batch_commands", "edit_file", "search_files", "move_to_trash",
+        "board_list", "board_manage", "board_configure", "board_create", "board_update", "board_assign",
+        "board_claim", "board_release", "board_complete", "board_handoff", "board_block", "board_reopen"
     ]
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var domain: String { "gui/\(getuid())" }
@@ -342,7 +345,7 @@ struct GeminiBridgeRuntime: Sendable {
             let server = installation.flatMap { self.verifiedServer($0, loaded: loaded) }
             let listener = server?.listener
             let funnel = installation == nil ? Funnel(active: nil, origin: nil) : self.funnel()
-            let oauth = installation.map { self.oauthSummary(in: $0.stateFolder) } ?? (nil, nil, [])
+            let oauth = installation.map { self.oauthSummary(in: $0.stateFolder, installation: $0.directory) } ?? (nil, nil, [])
             let audit = installation.flatMap { self.lastActivity(in: $0.stateFolder) }
             return (installation, loaded, server, listener, funnel, oauth.0, oauth.1, oauth.2, audit)
         }.value
@@ -715,20 +718,55 @@ struct GeminiBridgeRuntime: Sendable {
         return Funnel(active: false, origin: nil)
     }
 
-    private func oauthCounts(in stateFolder: URL) -> (Int?, Int?) {
+    private func oauthSummary(in stateFolder: URL, installation: URL) -> (Int?, Int?, [GeminiBridgeApprovedClient]) {
         guard let data = PortsKillerStorage.readPrivateFile(stateFolder.appendingPathComponent("oauth_state.json"), maxBytes: 2 * 1024 * 1024, requirePrivateParent: true),
-              let state = try? JSONDecoder().decode(OAuthMetadata.self, from: data) else { return (nil, nil) }
-        let approved = Set(state.clients.compactMap { key, value -> String? in
+              let state = try? JSONDecoder().decode(OAuthMetadata.self, from: data) else { return (nil, nil, []) }
+        var approvedNames: [String: String] = [:]
+        for (key, value) in state.clients {
             guard value.approved == true, value.client_name != "Local bridge smoke",
-                  value.client_name != "HTTPS bridge smoke" else { return nil }
-            return value.client_id ?? key
-        })
+                  value.client_name != "HTTPS bridge smoke" else { continue }
+            let id = value.client_id ?? key
+            let rawName = value.client_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            approvedNames[id] = rawName.isEmpty ? "OAuth client" : rawName
+        }
         let now = Date().timeIntervalSince1970
-        let active = state.access_tokens.values.filter {
-            guard let id = $0.client_id, let exp = $0.exp else { return false }
-            return approved.contains(id) && exp > now
-        }.count
-        return (approved.count, active)
+        var tokenCounts: [String: Int] = [:]
+        var active = 0
+        for token in state.access_tokens.values {
+            guard let id = token.client_id, let exp = token.exp,
+                  approvedNames[id] != nil, exp > now else { continue }
+            tokenCounts[id, default: 0] += 1
+            active += 1
+        }
+        // OAuth records use raw registration IDs, while activity publishes a
+        // keyed opaque alias. Join on that same alias rather than the display
+        // name; a self-reported "Google" is not a distinct connected agent.
+        guard let token = OWNLocalBridgeAuth.loadStaticToken(from: installation.appendingPathComponent(".env")) else {
+            return (approvedNames.count, active, [])
+        }
+        let key = SymmetricKey(data: Data(token.utf8))
+        let clients = approvedNames.map { id, name in
+            let message = Data(("bridge-activity/1/oauth/" + id).utf8)
+            let alias = HMAC<SHA256>.authenticationCode(for: message, using: key)
+                .prefix(12).map { String(format: "%02x", $0) }.joined()
+            let label = Self.safeOAuthLabel(name, forbidden: [id, token])
+            return GeminiBridgeApprovedClient(id: alias, name: label, activeTokenCount: tokenCounts[id] ?? 0)
+        }
+        .sorted { lhs, rhs in
+            if lhs.activeTokenCount != rhs.activeTokenCount { return lhs.activeTokenCount > rhs.activeTokenCount }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        return (approvedNames.count, active, clients)
+    }
+
+    private static func safeOAuthLabel(_ value: String, forbidden: [String]) -> String {
+        let label = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !label.isEmpty, label.count <= 60,
+              label.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || " ._-+()".unicodeScalars.contains($0) }),
+              label.range(of: #"(?i)\b(?:password|secret|credential|bearer|token|api[ _-]?key)\b"#, options: .regularExpression) == nil,
+              label.range(of: #"[A-Za-z0-9_-]{24,}"#, options: .regularExpression) == nil,
+              !forbidden.contains(where: { !$0.isEmpty && label.contains($0) }) else { return "Custom MCP client" }
+        return label
     }
 
     private func lastActivity(in stateFolder: URL) -> GeminiBridgeActivity? {

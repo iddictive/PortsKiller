@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import IOKit.ps
 
 final class SystemResourceMonitor {
     private struct CPUTicks {
@@ -19,7 +20,8 @@ final class SystemResourceMonitor {
             cpuPercent: cpuPercent(current: currentTicks, previous: previousCPUTicks),
             memoryUsedBytes: readMemoryUsedBytes(),
             memoryTotalBytes: ProcessInfo.processInfo.physicalMemory,
-            swap: readSwapUsage()
+            swap: readSwapUsage(),
+            battery: readBatteryUsage()
         )
     }
 
@@ -79,6 +81,34 @@ final class SystemResourceMonitor {
             + UInt64(stats.wire_count)
             + UInt64(stats.compressor_page_count)
         return min(usedPages * UInt64(pageSize), ProcessInfo.processInfo.physicalMemory)
+    }
+
+    private func readBatteryUsage() -> BatteryUsage? {
+        // Native power-source snapshot; no shell process, no private battery
+        // serial, no fabricated battery for desktop Macs or external UPS.
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for source in sources {
+            guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  description[kIOPSIsPresentKey] as? Bool != false,
+                  let current = description[kIOPSCurrentCapacityKey] as? Int,
+                  let maximum = description[kIOPSMaxCapacityKey] as? Int,
+                  current >= 0, maximum > 0 else { continue }
+            let percent = Int(min(100, (Double(current) / Double(maximum) * 100).rounded()))
+            let power: BatteryUsage.PowerSource
+            switch description[kIOPSPowerSourceStateKey] as? String {
+            case kIOPSACPowerValue: power = .ac
+            case kIOPSBatteryPowerValue: power = .battery
+            default: power = .unknown
+            }
+            return BatteryUsage(
+                percent: percent,
+                powerSource: power,
+                isCharging: description[kIOPSIsChargingKey] as? Bool
+            )
+        }
+        return nil
     }
 
     private func readSwapUsage() -> SwapUsage? {

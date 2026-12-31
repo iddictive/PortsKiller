@@ -24,7 +24,7 @@ from pathlib import Path
 LABEL = "com.iddictive.gemini-mac-mcp"
 MANIFEST = (
     "server.py", "oauth_proxy.py", "browser_helper.py", "scoped_edit_helper.py",
-    "bridge_paths.py", "bridge_activity.py", "test_server.py", "test_bridge_activity.py", "requirements.txt",
+    "bridge_paths.py", "bridge_activity.py", "own_board.py", "test_server.py", "test_bridge_activity.py", "test_own_board.py", "requirements.txt",
     "setup.sh", "start.sh", "install-launchagent.sh", ".env.example", "README.md",
 )
 

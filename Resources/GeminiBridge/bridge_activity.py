@@ -30,6 +30,7 @@ KNOWN_TOOLS = frozenset({
     "run_isolated_browser", "run_command", "batch_commands", "edit_file",
     "search_files", "move_to_trash", "read_file", "write_file", "list_dir",
     "take_screenshot", "system_status", "gui_click", "gui_type", "open_app",
+    "board_list", "board_manage",
 })
 
 
@@ -126,6 +127,49 @@ def _response_outcome(body: bytearray, request_id: Any, status: int | None, cont
     return "unknown"
 
 
+def client_alias(static_key: bytes, namespace: bytes, value: bytes) -> str:
+    """Opaque identity shared by activity and the owner-approved board."""
+    return hmac.new(static_key, b"bridge-activity/1/" + namespace + b"/" + value, hashlib.sha256).hexdigest()[:24]
+
+
+def authenticated_identity(store: Any, validated_token: bytes, static_key: bytes) -> tuple[str, str, str] | None:
+    """Only accept an already authenticated request, never a declared client name."""
+    if hmac.compare_digest(validated_token, static_key):
+        return client_alias(static_key, b"local", b"static"), "Local client", "local"
+    record = store.access_tokens.get(hashlib.sha256(validated_token).hexdigest())
+    if not isinstance(record, dict) or not isinstance(record.get("client_id"), str):
+        return None
+    cid = record["client_id"]
+    client = store.clients.get(cid)
+    if not isinstance(client, dict) or not client.get("approved"):
+        return None
+    try:
+        alias = client_alias(static_key, b"oauth", cid.encode("utf-8"))
+        owner = getattr(store, "_owner_secret_bytes", b"")
+        forbidden = (cid, validated_token.decode("utf-8"), static_key.decode("utf-8"),
+                     owner.decode("utf-8") if isinstance(owner, bytes) else "")
+    except UnicodeError:
+        return None
+    return alias, _safe_name(client.get("client_name"), forbidden), "oauth"
+
+
+def eligible_oauth_clients(store: Any, static_key: bytes) -> list[dict[str, str]]:
+    """Owner-only selection metadata: exact approved alias, self-reported name."""
+    result = []
+    for cid, client in store.clients.items():
+        if (not isinstance(cid, str) or not isinstance(client, dict) or not client.get("approved")
+                or not store._client_redirects_allowed(cid)):
+            continue
+        try:
+            owner = getattr(store, "_owner_secret_bytes", b"")
+            forbidden = (cid, static_key.decode("utf-8"), owner.decode("utf-8") if isinstance(owner, bytes) else "")
+            result.append({"alias":client_alias(static_key,b"oauth",cid.encode("utf-8")),
+                           "name":_safe_name(client.get("client_name"),forbidden)})
+        except UnicodeError:
+            continue
+    return sorted(result,key=lambda v:v["alias"])[:64]
+
+
 class BridgeActivity:
     """Observe authenticated requests and atomically publish a local-only snapshot."""
 
@@ -143,28 +187,10 @@ class BridgeActivity:
         self._write(self._snapshot())
 
     def _alias(self, namespace: bytes, value: bytes) -> str:
-        return hmac.new(self._key, b"bridge-activity/1/" + namespace + b"/" + value, hashlib.sha256).hexdigest()[:24]
+        return client_alias(self._key, namespace, value)
 
     def _identity(self, store: Any, validated_token: bytes) -> tuple[str, str, str] | None:
-        if hmac.compare_digest(validated_token, self._key):
-            return self._alias(b"local", b"static"), "Local client", "local"
-        # Called only after server authorization. Match the active token record
-        # without persisting the token digest or raw OAuth client ID.
-        record = store.access_tokens.get(hashlib.sha256(validated_token).hexdigest())
-        if not isinstance(record, dict) or not isinstance(record.get("client_id"), str):
-            return None
-        cid = record["client_id"]
-        client = store.clients.get(cid)
-        if not isinstance(client, dict) or not client.get("approved"):
-            return None
-        try:
-            alias = self._alias(b"oauth", cid.encode("utf-8"))
-            owner = getattr(store, "_owner_secret_bytes", b"")
-            forbidden = (cid, validated_token.decode("utf-8"), self._key.decode("utf-8"),
-                         owner.decode("utf-8") if isinstance(owner, bytes) else "")
-        except UnicodeError:
-            return None
-        return alias, _safe_name(client.get("client_name"), forbidden), "oauth"
+        return authenticated_identity(store, validated_token, self._key)
 
     def _snapshot(self) -> bytes:
         snapshot = {

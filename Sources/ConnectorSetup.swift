@@ -89,8 +89,8 @@ final class ConnectorSetupModel: ObservableObject {
 private struct ConnectorSetupRuntime: Sendable {
     static let label = "com.iddictive.gemini-mac-mcp"
     static let localOrigin = "http://127.0.0.1:8787"
-    static let files = [".env.example", "bridge_paths.py", "bridge_activity.py", "server.py", "oauth_proxy.py", "browser_helper.py",
-                        "scoped_edit_helper.py", "requirements.txt", "setup.sh", "install-launchagent.sh", "test_server.py", "test_bridge_activity.py", "start.sh", "README.md"]
+    static let files = [".env.example", "bridge_paths.py", "bridge_activity.py", "own_board.py", "server.py", "oauth_proxy.py", "browser_helper.py",
+                        "scoped_edit_helper.py", "requirements.txt", "setup.sh", "install-launchagent.sh", "test_server.py", "test_bridge_activity.py", "test_own_board.py", "start.sh", "README.md"]
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var resourceFolder: URL? { Bundle.main.resourceURL?.appendingPathComponent("GeminiBridge", isDirectory: true) }
     var installFolder: URL { PortsKillerStorage.bridgeDirectory }
@@ -315,6 +315,9 @@ private struct ConnectorSetupRuntime: Sendable {
             let telemetryTests = Self.run(folder.appendingPathComponent(".venv/bin/python").path,
                                           [folder.appendingPathComponent("test_bridge_activity.py").path], timeout: 120, capture: false)
             guard telemetryTests.status == 0 else { return "Bridge activity self-tests failed. The local service was not started." }
+            let boardTests = Self.run(folder.appendingPathComponent(".venv/bin/python").path,
+                                      [folder.appendingPathComponent("test_own_board.py").path], timeout: 120, capture: false)
+            guard boardTests.status == 0 else { return "Board self-tests failed. The local service was not started." }
             guard lstat(plist.path, &info) != 0, errno == ENOENT,
                   Self.run("/bin/launchctl", ["print", target], timeout: 3).status == 113 else {
                 return "A bridge service appeared during setup. It was not overwritten."

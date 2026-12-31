@@ -508,6 +508,22 @@ struct SidebarResourceCard: View {
         return WorkspaceStyle.barFill
     }
 
+    private func batteryTint(_ battery: BatteryUsage) -> Color {
+        if battery.percent <= 10 { return WorkspaceStyle.negative }
+        if battery.percent <= 20 { return WorkspaceStyle.caution }
+        return battery.isCharging == true ? WorkspaceStyle.positive : WorkspaceStyle.barFill
+    }
+
+    private var accessibilitySummary: String {
+        var parts = [
+            "System resources: CPU \(resources.cpuPercent.map { String(format: "%.0f percent", $0) } ?? "unavailable")",
+            "RAM \(compactRAMLabel)"
+        ]
+        if let swap = resources.swap, swap.isActive { parts.append("Swap \(formatCompactMemory(swap.usedBytes))") }
+        if let battery = resources.battery { parts.append(battery.statusDescription) }
+        return parts.joined(separator: ", ")
+    }
+
     var body: some View {
         Button(action: onOpenActivity) {
             VStack(alignment: .leading, spacing: 8) {
@@ -533,8 +549,18 @@ struct SidebarResourceCard: View {
                         tint: swapTint
                     )
                 }
+                if let battery = resources.battery {
+                    meterRow(
+                        label: "Battery",
+                        value: battery.compactValue,
+                        fraction: Double(battery.percent) / 100,
+                        tint: batteryTint(battery)
+                    )
+                    .help(battery.statusDescription)
+                }
             }
-            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9)
             .padding(.vertical, 10)
             .background(
                 hovered ? WorkspaceStyle.hovered : WorkspaceStyle.surfaceL2,
@@ -544,8 +570,8 @@ struct SidebarResourceCard: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help("Open Resource Activity (⌘4)")
-        .accessibilityLabel("System resources: CPU \(resources.cpuPercent.map { String(format: "%.0f percent", $0) } ?? "unavailable"), RAM \(compactRAMLabel)")
+        .help("Open Resource Activity (⌘4)" + (resources.battery.map { "\n" + $0.statusDescription } ?? ""))
+        .accessibilityLabel(accessibilitySummary)
     }
 
     private var compactRAMLabel: String {
@@ -572,7 +598,7 @@ struct SidebarResourceCard: View {
                         .fill(WorkspaceStyle.track)
                     Capsule(style: .continuous)
                         .fill(tint)
-                        .frame(width: max(3, proxy.size.width * fraction))
+                        .frame(width: max(0, proxy.size.width * fraction))
                 }
             }
             .frame(height: 3.5)

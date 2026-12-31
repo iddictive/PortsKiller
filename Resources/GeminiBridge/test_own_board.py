@@ -1,0 +1,266 @@
+"""OWN board race, persistence and authenticated MCP/loopback route fixtures."""
+from __future__ import annotations
+import hashlib
+import json
+import logging
+import os
+import re
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import uvicorn
+
+from bridge_activity import client_alias
+from own_board import OWNBoard, BoardError, BoardPrincipal
+from test_server import _pick_free_port, _parse_mcp_response, _pkce_pair
+import server
+
+
+class BoardUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="own-board-unit-")
+        self.path = Path(self.tmp.name).resolve() / "own_board.json"
+        self.now = 1000.0
+        self.owner = BoardPrincipal("owner",True,("owner-fixture-password-0123456789",))
+        self.alias = "a"*24
+        self.remote = BoardPrincipal(self.alias,False,("remote-fixture-token-0123456789",))
+        self.board = OWNBoard(self.path,forbidden=("static-fixture-token-0123456789",),clock=lambda:self.now)
+    def tearDown(self):
+        self.tmp.cleanup()
+    def configure(self, enabled=True, alias=None):
+        return self.board.manage(self.owner,{"action":"configure","expected_revision":self.board.list(self.owner)["revision"],
+                    "project_name":"Fixture","enabled":enabled,"client_alias":self.alias if enabled and alias is None else alias},{self.alias})
+    def create(self,title="Task"):
+        return self.board.manage(self.owner,{"action":"create","expected_revision":self.board.list(self.owner)["revision"],"title":title,"detail":"Small task"})
+    def op(self,actor,action,task,**extra):
+        return self.board.manage(actor,{"action":action,"expected_revision":task["revision"],"task_id":task["id"],**extra})
+    def test_private_board_invite_race_expiry_and_restart(self):
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.board.list(self.owner)["enabled"])
+        self.assertFalse(self.path.exists()) # read-only
+        private=self.configure(False)
+        created=self.create()
+        task=created["tasks"][0]
+        with self.assertRaises(BoardError):
+            self.board.list(self.remote)
+        self.configure()
+        task=self.board.list(self.owner)["tasks"][0]
+        barrier=threading.Barrier(2)
+        def attempt(actor):
+            barrier.wait()
+            try:
+                return self.op(actor,"claim",task,lease_seconds=30)["tasks"][0]
+            except BoardError as exc:
+                return exc.code
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes=list(executor.map(attempt,[self.owner,self.remote]))
+        self.assertEqual(sum(isinstance(r,dict) for r in outcomes),1)
+        self.assertIn("conflict",outcomes)
+        claimed=self.board.list(self.owner)["tasks"][0]
+        new=OWNBoard(self.path,clock=lambda:self.now)
+        self.assertEqual(new.list(self.owner)["tasks"][0],claimed)
+        self.now+=31
+        expired=new.list(self.owner)["tasks"][0]
+        self.assertEqual(expired["status"],"todo")
+        self.assertEqual(expired["revision"],claimed["revision"])
+        self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"],"claimed")
+        reclaimed=self.op(self.remote,"claim",expired,lease_seconds=30)["tasks"][0]
+        self.assertEqual(reclaimed["claimed_by"],self.alias)
+        completed=self.op(self.remote,"complete",reclaimed,note="Finished")["tasks"][0]
+        self.assertEqual(completed["status"],"done")
+        self.assertEqual(completed["completed_by"],self.alias)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode),0o600)
+    def test_revisions_metadata_and_symlink(self):
+        with self.assertRaises(BoardError):
+            self.board.manage(self.owner,{"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_alias":None},set())
+        before=self.configure(False)
+        same=self.configure(False)
+        self.assertEqual(before["revision"],same["revision"])
+        for unsafe in ("static-fixture-token-0123456789","owner-fixture-password-0123456789",
+                       "Authorization: Bearer hidden-value","/Users/test/.env","password=unsafe","gma_plain_unlabeled_fixture_value"):
+            with self.assertRaises(BoardError):
+                self.create(unsafe)
+        valid=self.create()
+        task=valid["tasks"][0]
+        same=self.op(self.owner,"update",task,title=task["title"])
+        self.assertEqual(same["revision"],valid["revision"])
+        self.assertNotIn("fixture-token",self.path.read_text())
+        self.path.unlink()
+        other=self.path.parent/"other"
+        other.write_text("preserve")
+        self.path.symlink_to(other)
+        with self.assertRaises(BoardError):
+            self.board.list(self.owner)
+        self.assertEqual(other.read_text(),"preserve")
+    def test_assignment_block_and_handoff(self):
+        self.configure()
+        task=self.create()["tasks"][0]
+        assigned=self.op(self.owner,"assign",task,assignee=self.alias)["tasks"][0]
+        with self.assertRaises(BoardError):
+            self.op(self.owner,"claim",assigned)
+        claimed=self.op(self.remote,"claim",assigned)["tasks"][0]
+        blocked=self.op(self.remote,"block",claimed,note="Blocked on review")["tasks"][0]
+        self.assertEqual(blocked["status"],"blocked")
+        reopened=self.op(self.owner,"reopen",blocked)["tasks"][0]
+        claimed=self.op(self.remote,"claim",reopened)["tasks"][0]
+        handed=self.op(self.remote,"handoff",claimed,note="Owner review")["tasks"][0]
+        self.assertEqual(handed["status"],"todo")
+        self.assertIsNone(handed["assigned_to"])
+        self.assertIsNone(handed["claimed_by"])
+
+
+class BoardHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix="own-board-http-")
+        base=Path(self.tmp.name).resolve()
+        self.state=base/"state"; self.state.mkdir(mode=0o700)
+        workspace=base/"workspace"; workspace.mkdir()
+        self.owner="owner-fixture-only-credential_0123456789"
+        self.static="static-fixture-only-credential_0123456789"
+        self.callback="http://127.0.0.1:44219/callback"
+        self.port=_pick_free_port(); self.base=f"http://127.0.0.1:{self.port}"
+        cfg={
+            "auth_token":self.static,"oauth_enabled":True,"oauth_owner_password":self.owner,
+            "oauth_state_path":self.state/"oauth_state.json","oauth_allowed_redirect_uris":[self.callback],
+            "public_base_url":self.base,"host":"127.0.0.1","port":self.port,
+            "allowed_roots":[workspace],"command_profile":"restricted",
+            "allowed_hosts":["127.0.0.1:*","localhost:*","board.example.test"],
+            "max_output_bytes":4096,"max_file_read_bytes":4096,"max_command_timeout":5,
+            "enable_gui":False,"stateless_http":self._testMethodName != "test_stateful_session_never_inherits_owner_identity","healthz_public":False,
+            "audit_log_path":self.state/"audit.jsonl","git_status_cwd":"","agy_bin":"never-run-fixture",
+        }
+        app,_=server.build_app(cfg)
+        self.uv=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=self.port,log_level="error",access_log=False))
+        self.thread=threading.Thread(target=self.uv.run,daemon=True);self.thread.start()
+        end=time.monotonic()+5
+        while time.monotonic()<end:
+            try:
+                with socket.create_connection(("127.0.0.1",self.port),timeout=.2): break
+            except OSError: time.sleep(.05)
+        else: raise RuntimeError("Fixture unavailable")
+        self.client=httpx.Client(timeout=5)
+    def tearDown(self):
+        self.client.close(); self.uv.should_exit=True; self.thread.join(timeout=5);self.tmp.cleanup()
+    def headers(self,token):
+        return {"Authorization":"Bearer "+token,"Accept":"application/json, text/event-stream","Content-Type":"application/json"}
+    def mint(self,name="Same client name"):
+        reg=self.client.post(self.base+"/register",json={"client_name":name,"redirect_uris":[self.callback],"token_endpoint_auth_method":"none"})
+        self.assertEqual(reg.status_code,201)
+        cid=reg.json()["client_id"]
+        verifier,challenge=_pkce_pair()
+        page=self.client.get(self.base+"/authorize",params={"response_type":"code","client_id":cid,"redirect_uri":self.callback,
+                "code_challenge":challenge,"code_challenge_method":"S256","resource":self.base+"/mcp","state":"fixture"})
+        self.assertEqual(page.status_code,200)
+        nonce=re.search(r'name="nonce" value="([^"]+)"',page.text).group(1)
+        approved=self.client.post(self.base+"/authorize",data={"nonce":nonce,"owner_secret":self.owner},follow_redirects=False)
+        self.assertEqual(approved.status_code,303)
+        code=parse_qs(urlparse(approved.headers["location"]).query)["code"][0]
+        r=self.client.post(self.base+"/token",data={"grant_type":"authorization_code","client_id":cid,
+                   "redirect_uri":self.callback,"code":code,"code_verifier":verifier,"resource":self.base+"/mcp"})
+        self.assertEqual(r.status_code,200)
+        return cid,r.json()["access_token"]
+    def rpc(self,token,name,args):
+        response=self.client.post(self.base+"/mcp",headers=self.headers(token),json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+                                    "params":{"name":name,"arguments":args}})
+        self.assertEqual(response.status_code,200)
+        result=_parse_mcp_response(response)["result"]
+        return result.get("structuredContent") or json.loads(result["content"][0]["text"])
+    def endpoint(self,data=None,token=None,headers=None):
+        h=self.headers(token or self.static)
+        h.update(headers or {})
+        if data is None:return self.client.get(self.base+"/own/board",headers=h)
+        return self.client.post(self.base+"/own/board",headers=h,json=data)
+    def test_actual_request_identity_owner_endpoint_and_oauth(self):
+        self.assertEqual(self.client.get(self.base+"/own/board").status_code,401)
+        self.assertEqual(self.endpoint(headers={"Host":"board.example.test"}).status_code,401)
+        self.assertIn(self.endpoint(headers={"X-Forwarded-Proto":"https"}).status_code,(401,403))
+        c1,t1=self.mint();c2,t2=self.mint()
+        alias1=client_alias(self.static.encode(),b"oauth",c1.encode())
+        alias2=client_alias(self.static.encode(),b"oauth",c2.encode())
+        self.assertNotEqual(alias1,alias2)
+        state=self.endpoint().json()
+        self.assertTrue(state["ok"])
+        self.assertEqual({x["alias"] for x in state["eligible_clients"]},{alias1,alias2})
+        self.assertNotIn(c1,json.dumps(state))
+        configured=self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":False,"client_alias":None})
+        self.assertEqual(configured.status_code,200)
+        board=configured.json()["board"]
+        created=self.endpoint({"action":"create","expected_revision":board["revision"],"title":"Work"})
+        self.assertEqual(created.status_code,200)
+        board=created.json()["board"]
+        self.assertEqual(self.rpc(t1,"board_list",{})["code"],"denied")
+        shared=self.endpoint({"action":"configure","expected_revision":board["revision"],"project_name":"Fixture","enabled":True,"client_alias":alias1})
+        self.assertEqual(shared.status_code,200)
+        self.assertEqual(self.endpoint(token=t1).status_code,403)
+        self.assertEqual(self.rpc(t2,"board_list",{})["code"],"denied")
+        self.assertEqual(self.rpc(t2,"board_manage",{"action":"create","expected_revision":shared.json()["board"]["revision"],"title":"Not invited"})["code"],"denied")
+        remote=self.rpc(t1,"board_list",{})
+        self.assertTrue(remote["ok"],remote)
+        task=remote["board"]["tasks"][0]
+        claimed=self.rpc(t1,"board_manage",{"action":"claim","expected_revision":task["revision"],"task_id":task["id"],"lease_seconds":60})
+        self.assertTrue(claimed["ok"],claimed)
+        task=claimed["board"]["tasks"][0]
+        self.assertEqual(task["claimed_by"],alias1)
+        conflict=self.endpoint({"action":"claim","task_id":task["id"],"expected_revision":task["revision"]})
+        self.assertEqual(conflict.status_code,409)
+        completed=self.rpc(t1,"board_manage",{"action":"complete","task_id":task["id"],"expected_revision":task["revision"],"note":"Done"})
+        self.assertTrue(completed["ok"])
+        self.assertEqual(completed["board"]["tasks"][0]["completed_by"],alias1)
+        raw=(self.state/"own_board.json").read_text()
+        for secret in (self.static,self.owner,c1,c2,t1,t2):
+            self.assertNotIn(secret,raw)
+        self.assertEqual(stat.S_IMODE((self.state/"own_board.json").stat().st_mode),0o600)
+        logs=(self.state/"audit.jsonl").read_text()
+        self.assertNotIn("Not invited",logs)
+        self.assertNotIn("Done",logs)
+        activity=json.loads((self.state/"bridge_activity.json").read_text())
+        self.assertEqual({a["tool"] for a in activity["recent"] if a["tool"].startswith("board_")},{"board_list","board_manage"})
+        # Disabling sharing keeps the owner board usable and denies the same
+        # previously invited active bearer on its next actual request.
+        board=completed["board"]
+        disabled=self.endpoint({"action":"configure","expected_revision":board["revision"],"project_name":"Fixture","enabled":False,"client_alias":alias1})
+        self.assertEqual(disabled.status_code,200)
+        self.assertEqual(self.rpc(t1,"board_list",{})["code"],"denied")
+        owner_created=self.endpoint({"action":"create","expected_revision":disabled.json()["board"]["revision"],"title":"Private"})
+        self.assertEqual(owner_created.status_code,200)
+        self.client.post(self.base+"/revoke",data={"token":t1,"token_type_hint":"access_token","client_id":c1})
+        rejected=self.client.post(self.base+"/mcp",headers=self.headers(t1),json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list","arguments":{}}})
+        self.assertEqual(rejected.status_code,401)
+
+    def test_stateful_session_never_inherits_owner_identity(self):
+        c1,t1=self.mint("Invited")
+        _,t2=self.mint("Not invited")
+        alias=client_alias(self.static.encode(),b"oauth",c1.encode())
+        configured=self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_alias":alias})
+        self.assertEqual(configured.status_code,200)
+        init=self.client.post(self.base+"/mcp",headers=self.headers(self.static),json={"jsonrpc":"2.0","id":1,"method":"initialize",
+               "params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"Fixture","version":"1"}}})
+        self.assertEqual(init.status_code,200)
+        sid=init.headers.get("Mcp-Session-Id")
+        self.assertIsNotNone(sid)
+        def session_headers(token):
+            return {**self.headers(token),"Mcp-Session-Id":sid,"MCP-Protocol-Version":"2025-06-18"}
+        ready=self.client.post(self.base+"/mcp",headers=session_headers(self.static),json={"jsonrpc":"2.0","method":"notifications/initialized"})
+        self.assertEqual(ready.status_code,202)
+        def call(token):
+            result=self.client.post(self.base+"/mcp",headers=session_headers(token),json={"jsonrpc":"2.0","id":2,"method":"tools/call",
+                   "params":{"name":"board_list","arguments":{}}})
+            self.assertEqual(result.status_code,200)
+            obj=_parse_mcp_response(result)["result"]
+            return obj.get("structuredContent") or json.loads(obj["content"][0]["text"])
+        self.assertEqual(call(t2)["code"],"denied")
+        self.assertTrue(call(t1)["ok"])
+        self.assertTrue(call(self.static)["ok"])
+        self.assertEqual(call(t2)["code"],"denied")
+
+if __name__=="__main__":
+    logging.disable(logging.CRITICAL)
+    unittest.main()

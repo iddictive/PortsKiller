@@ -1,0 +1,424 @@
+"""Private cooperative task board; no file/command execution or access grants."""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+MAX_BOARD_BYTES = 256 * 1024
+MAX_TASKS = 100
+ALIAS_RE = re.compile(r"^[a-f0-9]{24}$")
+TASK_RE = re.compile(r"^[a-f0-9]{32}$")
+CREDENTIAL_RE = re.compile(r"(?i)(?:\bbearer\s+\S+|\bauthorization\s*:|\b(?:password|token|secret|api[_ -]?key)\s*[:=]\s*\S+|\b(?:gma_|gmr_|gmc_|ghp_|sk-)[A-Za-z0-9_-]{16,}\b)")
+PRIVATE_PATH_RE = re.compile(r"(?:^|[\s\"'])(?:~/(?:\.|Library/)|/(?:Users|home|private|etc|var|tmp|Library|Volumes)(?:/|\b))")
+
+
+@dataclass(frozen=True)
+class BoardPrincipal:
+    id: str
+    owner: bool
+    forbidden: tuple[str, ...] = field(default=(), repr=False)
+
+
+class BoardError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+def _invalid(message: str = "Invalid board operation.") -> BoardError:
+    return BoardError("invalid", message)
+
+
+def _denied(message: str = "Board access is not enabled for this client.") -> BoardError:
+    return BoardError("denied", message)
+
+
+def _conflict() -> BoardError:
+    return BoardError("conflict", "Board or task changed. Refresh and try again.")
+
+
+def _storage() -> BoardError:
+    return BoardError("storage", "Private board storage could not be verified.")
+
+
+def _integer(value: Any, *, minimum: int = 0, maximum: int = 2**53 - 1) -> bool:
+    return type(value) is int and minimum <= value <= maximum
+
+
+def _timestamp(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _actor(value: Any) -> bool:
+    return isinstance(value, str) and (value == "owner" or bool(ALIAS_RE.fullmatch(value)))
+
+
+def _text(value: Any, limit: int, forbidden: tuple[str, ...], *, required: bool = False) -> str:
+    if not isinstance(value, str):
+        raise _invalid("Task text must be plain text.")
+    value = value.strip()
+    try:
+        size=len(value.encode("utf-8"))
+    except UnicodeError:
+        raise _invalid("Task text must be valid UTF-8.") from None
+    if (required and not value) or size > limit:
+        raise _invalid("Task text is empty or exceeds its size budget.")
+    if any(ord(c) < 32 and c not in ("\n", "\t") or ord(c) == 127 for c in value):
+        raise _invalid("Task text contains unsupported characters.")
+    if (any(secret and secret in value for secret in forbidden)
+            or CREDENTIAL_RE.search(value) or PRIVATE_PATH_RE.search(value)):
+        raise _invalid("Board text cannot contain credentials or private absolute paths.")
+    return value
+
+
+def _active(task: dict[str, Any], now: float) -> bool:
+    return task["status"] == "claimed" and task["lease_until"] is not None and task["lease_until"] > now
+
+
+def _clear_claim(task: dict[str, Any]) -> None:
+    task["claimed_by"] = None
+    task["lease_until"] = None
+
+
+def _initial() -> dict[str, Any]:
+    return {
+        "version": 1, "revision": 0, "updated_at": 0.0, "project_name": None,
+        "enabled": False, "client_alias": None, "tasks": [],
+    }
+
+
+class OWNBoard:
+    """One board, one writer process, atomic snapshots; lease is cooperative."""
+    def __init__(self, path: Path, *, forbidden: tuple[str, ...] = (), clock=time.time) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._clock = clock
+        self._forbidden = forbidden
+
+    def _parent(self) -> int:
+        parent = self.path.parent
+        if not parent.is_absolute() or parent.resolve() != parent:
+            raise _storage()
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise _storage() from None
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            os.close(fd)
+            raise _storage()
+        return fd
+
+    def _read(self, dfd: int) -> dict[str, Any]:
+        try:
+            fd = os.open(self.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        except FileNotFoundError:
+            return _initial()
+        except OSError:
+            raise _storage() from None
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_BOARD_BYTES):
+                raise _storage()
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                raw = f.read(MAX_BOARD_BYTES + 1)
+            if len(raw) > MAX_BOARD_BYTES:
+                raise _storage()
+            data = json.loads(raw)
+            self._validate(data)
+            return data
+        except (OSError, ValueError, UnicodeError, TypeError, KeyError, OverflowError):
+            raise _storage() from None
+        except BoardError:
+            raise _storage() from None
+        finally:
+            os.close(fd)
+
+    def _validate(self, board: Any) -> None:
+        keys = {"version", "revision", "updated_at", "project_name", "enabled", "client_alias", "tasks"}
+        if (not isinstance(board, dict) or set(board) != keys or board["version"] != 1
+                or not _integer(board["revision"]) or not _timestamp(board["updated_at"])
+                or type(board["enabled"]) is not bool or not isinstance(board["tasks"], list)
+                or len(board["tasks"]) > MAX_TASKS):
+            raise _storage()
+        project = board["project_name"]
+        alias = board["client_alias"]
+        if project is not None:
+            if _text(project, 100, self._forbidden, required=True) != project:
+                raise _storage()
+        if board["enabled"] and (project is None or alias is None):
+            raise _storage()
+        if alias is not None and (not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias)):
+            raise _storage()
+        task_keys = {"id","revision","title","detail","status","created_at","updated_at","created_by",
+                     "assigned_to","claimed_by","lease_until","handoff_note","completed_by","completed_at"}
+        seen = set()
+        for t in board["tasks"]:
+            if (not isinstance(t, dict) or set(t) != task_keys or not isinstance(t["id"], str)
+                    or not TASK_RE.fullmatch(t["id"]) or t["id"] in seen
+                    or not _integer(t["revision"], minimum=1) or t["revision"] > board["revision"]
+                    or t["status"] not in {"todo", "claimed", "blocked", "done"}
+                    or not _timestamp(t["created_at"]) or not _timestamp(t["updated_at"])
+                    or t["updated_at"] < t["created_at"] or not _actor(t["created_by"])):
+                raise _storage()
+            seen.add(t["id"])
+            if _text(t["title"], 160, self._forbidden, required=True) != t["title"]:
+                raise _storage()
+            if _text(t["detail"], 1200, self._forbidden) != t["detail"]:
+                raise _storage()
+            if t["handoff_note"] is not None and _text(t["handoff_note"], 1200, self._forbidden) != t["handoff_note"]:
+                raise _storage()
+            if t["assigned_to"] is not None and t["assigned_to"] not in ("owner", alias):
+                raise _storage()
+            if t["status"] == "claimed":
+                if (not _actor(t["claimed_by"]) or t["claimed_by"] not in ("owner", alias)
+                        or not _timestamp(t["lease_until"])):
+                    raise _storage()
+            elif t["claimed_by"] is not None or t["lease_until"] is not None:
+                raise _storage()
+            if t["status"] == "done":
+                if not _actor(t["completed_by"]) or not _timestamp(t["completed_at"]):
+                    raise _storage()
+            elif t["completed_by"] is not None or t["completed_at"] is not None:
+                raise _storage()
+
+    def _write(self, dfd: int, board: dict[str, Any]) -> None:
+        self._validate(board)
+        data = json.dumps(board, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if len(data) > MAX_BOARD_BYTES:
+            raise _invalid("Board storage budget reached.")
+        temp = ".own-board-" + secrets.token_hex(12)
+        try:
+            # Refuse a surprising replacement target even though rename itself
+            # does not follow symlinks.
+            try:
+                old = os.stat(self.path.name, dir_fd=dfd, follow_symlinks=False)
+                if (not stat.S_ISREG(old.st_mode) or old.st_uid != os.getuid()
+                        or old.st_nlink != 1 or stat.S_IMODE(old.st_mode) != 0o600):
+                    raise _storage()
+            except FileNotFoundError:
+                pass
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+            with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, self.path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            temp = ""
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+        except OSError:
+            raise _storage() from None
+        finally:
+            if temp:
+                try: os.unlink(temp, dir_fd=dfd)
+                except OSError: pass
+
+    @staticmethod
+    def _permission(board: dict[str, Any], principal: BoardPrincipal, *, owner_read: bool = False) -> None:
+        if not _actor(principal.id) or principal.owner != (principal.id == "owner"):
+            raise _denied()
+        if principal.owner and (owner_read or board["project_name"] is not None):
+            return
+        if not board["enabled"] or not board["client_alias"] or principal.id != board["client_alias"]:
+            raise _denied()
+
+    def _response(self, board: dict[str, Any], principal: BoardPrincipal) -> dict[str, Any]:
+        # Time-derived expired leases appear available in the MCP/owner API
+        # without mutating revision on a read. The persisted snapshot retains
+        # the deadline so an offline UI can derive the same state.
+        result = copy.deepcopy(board)
+        now = self._clock()
+        forbidden = self._forbidden + principal.forbidden
+        for t in result["tasks"]:
+            if t["status"] == "claimed" and not _active(t, now):
+                t["status"] = "todo"
+                _clear_claim(t)
+            # Recheck user text against currently authenticated credentials.
+            # Never replace or expose suspicious persisted text in responses.
+            for key, limit in (("title",160), ("detail",1200), ("handoff_note",1200)):
+                if t[key] is not None:
+                    _text(t[key], limit, forbidden, required=key == "title")
+        if result["project_name"] is not None:
+            _text(result["project_name"],100,forbidden,required=True)
+        return result
+
+    def list(self, principal: BoardPrincipal) -> dict[str, Any]:
+        with self._lock:
+            dfd = self._parent()
+            try:
+                board = self._read(dfd)
+                self._permission(board, principal, owner_read=True)
+                return self._response(board, principal)
+            finally:
+                os.close(dfd)
+
+    def manage(self, principal: BoardPrincipal, request: Any,
+               eligible_aliases: set[str] | None = None) -> dict[str, Any]:
+        if not isinstance(request, dict):
+            raise _invalid()
+        action = request.get("action")
+        fields = {
+            "configure": {"action","expected_revision","project_name","enabled","client_alias"},
+            "create": {"action","expected_revision","title","detail"},
+            "update": {"action","expected_revision","task_id","title","detail"},
+            "assign": {"action","expected_revision","task_id","assignee"},
+            "claim": {"action","expected_revision","task_id","lease_seconds"},
+            "release": {"action","expected_revision","task_id","note"},
+            "complete": {"action","expected_revision","task_id","note"},
+            "handoff": {"action","expected_revision","task_id","note"},
+            "block": {"action","expected_revision","task_id","note"},
+            "reopen": {"action","expected_revision","task_id","note"},
+        }
+        if not isinstance(action, str) or action not in fields or set(request) - fields[action]:
+            raise _invalid()
+        expected = request.get("expected_revision")
+        if not _integer(expected):
+            raise _invalid("An exact current revision is required.")
+        if action in {"configure","assign","reopen"} and not principal.owner:
+            raise _denied("Only the local owner can perform this board operation.")
+        forbidden = self._forbidden + principal.forbidden
+        with self._lock:
+            dfd = self._parent()
+            try:
+                board = self._read(dfd)
+                now = self._clock()
+                self._permission(board, principal, owner_read=action == "configure")
+                # Don't copy/store actor-provided credentials as task metadata.
+                self._response(board, principal)
+                if action in {"configure", "create"} and expected != board["revision"]:
+                    raise _conflict()
+                if board["revision"] >= 2**53 - 1:
+                    raise _storage()
+                if action == "configure":
+                    if not isinstance(request.get("project_name"), str) or type(request.get("enabled")) is not bool:
+                        raise _invalid("Project name and enabled flag are required.")
+                    name = _text(request["project_name"],100,forbidden,required=True)
+                    alias = request.get("client_alias")
+                    if request["enabled"] and alias is None:
+                        raise _invalid("Sharing requires an explicitly approved OAuth client.")
+                    if alias is not None and (not isinstance(alias,str) or not ALIAS_RE.fullmatch(alias)
+                                              or ((request["enabled"] or alias != board["client_alias"])
+                                                  and alias not in (eligible_aliases or set()))):
+                        raise _invalid("Select an explicitly approved OAuth client.")
+                    if board["tasks"] and board["project_name"] != name:
+                        raise _invalid("This board already belongs to another project.")
+                    old_alias = board["client_alias"]
+                    if (name == board["project_name"] and alias == old_alias
+                            and request["enabled"] == board["enabled"]):
+                        return self._response(board,principal)
+                    if old_alias and old_alias != alias:
+                        for task in board["tasks"]:
+                            changed = False
+                            if task["assigned_to"] == old_alias:
+                                task["assigned_to"] = None
+                                changed = True
+                            if task["claimed_by"] == old_alias:
+                                task["status"] = "todo"
+                                _clear_claim(task)
+                                changed = True
+                            if changed:
+                                task["revision"] += 1
+                                task["updated_at"] = now
+                    board.update(project_name=name,enabled=request["enabled"],client_alias=alias)
+                elif action == "create":
+                    if len(board["tasks"]) >= MAX_TASKS:
+                        raise _invalid("Board task limit reached.")
+                    title = _text(request.get("title"),160,forbidden,required=True)
+                    detail = _text(request.get("detail",""),1200,forbidden)
+                    board["tasks"].append({
+                        "id":secrets.token_hex(16),"revision":1,"title":title,"detail":detail,
+                        "status":"todo","created_at":now,"updated_at":now,"created_by":principal.id,
+                        "assigned_to":None,"claimed_by":None,"lease_until":None,"handoff_note":None,
+                        "completed_by":None,"completed_at":None,
+                    })
+                else:
+                    tid = request.get("task_id")
+                    if not isinstance(tid,str) or not TASK_RE.fullmatch(tid):
+                        raise _invalid("Invalid task ID.")
+                    task = next((t for t in board["tasks"] if t["id"] == tid),None)
+                    if task is None:
+                        raise _invalid("Task not found.")
+                    if expected != task["revision"]:
+                        raise _conflict()
+                    original = copy.deepcopy(task)
+                    active = _active(task, now)
+                    holder = active and task["claimed_by"] == principal.id
+                    if task["status"] == "claimed" and not active:
+                        task["status"] = "todo"
+                        _clear_claim(task)
+                    if action == "assign":
+                        if active or task["status"] == "done":
+                            raise _conflict()
+                        assignee = request.get("assignee")
+                        if assignee is not None and (not _actor(assignee) or assignee not in ("owner",board["client_alias"])):
+                            raise _invalid("Assign only to the owner or invited client.")
+                        task["assigned_to"] = assignee
+                    elif action == "claim":
+                        if task["status"] not in ("todo","claimed") or (active and not holder):
+                            raise _conflict()
+                        if task["assigned_to"] is not None and task["assigned_to"] != principal.id:
+                            raise _denied("Task is assigned to the other participant.")
+                        lease = request.get("lease_seconds",900)
+                        if not _integer(lease,minimum=30,maximum=3600):
+                            raise _invalid("Lease must be between 30 and 3600 seconds.")
+                        task.update(status="claimed",claimed_by=principal.id,lease_until=now+lease)
+                    elif action == "update":
+                        if task["status"] == "done" or not (holder or (principal.owner and not active)):
+                            raise _denied("Only the active holder or unclaimed-task owner can update.")
+                        if "title" not in request and "detail" not in request:
+                            raise _invalid("Nothing to update.")
+                        if "title" in request:
+                            task["title"]=_text(request["title"],160,forbidden,required=True)
+                        if "detail" in request:
+                            task["detail"]=_text(request["detail"],1200,forbidden)
+                    elif action in {"release","complete","handoff","block"}:
+                        owner_block = action == "block" and principal.owner and not active and task["status"] != "done"
+                        if not holder and not owner_block:
+                            raise _denied("An active claim is required.")
+                        if action in {"handoff","block"} and "note" not in request:
+                            raise _invalid("A handoff or blocker note is required.")
+                        if "note" in request:
+                            task["handoff_note"] = _text(request["note"],1200,forbidden,required=action in {"handoff","block"})
+                        _clear_claim(task)
+                        if action == "complete":
+                            task.update(status="done",completed_by=principal.id,completed_at=now)
+                        elif action == "block":
+                            task["status"]="blocked"
+                        else:
+                            task["status"]="todo"
+                            if action=="handoff":
+                                task["assigned_to"]=None
+                    elif action == "reopen":
+                        if task["status"] not in ("done","blocked"):
+                            raise _conflict()
+                        if "note" in request:
+                            task["handoff_note"]=_text(request["note"],1200,forbidden)
+                        task.update(status="todo",completed_by=None,completed_at=None)
+                        _clear_claim(task)
+                    if action != "claim" and task == original:
+                        return self._response(board,principal)
+                    task["revision"] += 1
+                    task["updated_at"] = now
+                board["revision"] += 1
+                board["updated_at"] = now
+                result = self._response(board, principal)
+                self._write(dfd,board)
+                return result
+            finally:
+                os.close(dfd)

@@ -61,6 +61,9 @@ struct MenuBarStatusPresentation {
             )
             parts.append("swap \(used) in use")
         }
+        if metric != .iconOnly, let battery = resources.battery {
+            parts.append(battery.statusDescription)
+        }
         if hasWarning {
             parts.append("unknown listener detected")
         }
