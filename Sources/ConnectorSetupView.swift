@@ -162,7 +162,7 @@ struct ConnectorSetupView: View {
                                 }
                             }
                             .padding(.top, 5)
-                            detail("Install Tailscale and PortsKiller on another Mac to host its own worker.")
+                            detail("Install Tailscale and OWN on another Mac to host its own worker.")
                         } label: {
                             Text("Devices (\(state.devices.count))")
                                 .font(.system(size: 11.5, weight: .medium))

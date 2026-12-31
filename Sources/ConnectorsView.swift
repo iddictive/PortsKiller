@@ -195,7 +195,7 @@ struct ConnectorsView: View {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.caution)
-                    Text("Legacy installation: migrate to PortsKiller Storage to manage it here.")
+                    Text("Legacy installation: migrate to OWN Storage to manage it here.")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(WorkspaceStyle.caution)
                 }
@@ -290,7 +290,7 @@ struct ConnectorsView: View {
                 Text("Worker \(worker)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
                     .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .help("PortsKiller background supervisor")
+                    .help("OWN background supervisor")
             }
 
             if let checkedAt = snapshot.checkedAt {

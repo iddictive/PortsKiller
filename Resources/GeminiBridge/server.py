@@ -17,6 +17,7 @@ import shutil
 import shlex
 import secrets
 from contextlib import contextmanager
+from contextvars import ContextVar
 import stat
 import fnmatch
 import difflib
@@ -44,6 +45,7 @@ from oauth_proxy import OAUTH_PATHS, OAuth21Store, handle_oauth_request, _is_val
 from bridge_paths import INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, state_dir, ensure_state_dir, state_file
 from bridge_activity import BridgeActivity, authenticated_identity, eligible_oauth_clients
 from own_board import OWNBoard, OWNHostIdentity, BoardPrincipal, BoardError
+from own_client_policy import OWNClientPolicy, ClientPrincipal, PolicyError, ALIAS as OAUTH_ALIAS
 
 try:
     import psutil  # type: ignore
@@ -56,6 +58,49 @@ except ImportError:
     Image = None
 
 PROJECT_DIR = Path(__file__).resolve().parent
+
+# Fixed compatibility surface: the one preexisting, locally approved alias may
+# retain only these pre-policy tools. Future/native GUI tools are never implied.
+LEGACY_COMPAT_TOOLS = frozenset({
+    "agy_run","agy_resume","agy_usage","agy_conversations","run_isolated_browser",
+    "run_command","batch_commands","edit_file","search_files","move_to_trash",
+    "read_file","write_file","list_dir","system_status",
+})
+SCOPED_FILE_TOOLS = frozenset({"read_file","write_file","edit_file","search_files","list_dir","move_to_trash"})
+BOARD_ACCESS_TOOLS = frozenset({"board_list","board_manage"})
+ENFORCED_CLIENT_CAPABILITIES = frozenset({"metadata","file_read","file_write","trash"})
+# Set at the real authenticated FastMCP dispatch, reset after each call.
+# File operations never use a host-root fallback if request context is missing.
+_REQUEST_FILE_ROOTS: ContextVar[tuple[Path,...] | None] = ContextVar("own_request_file_roots",default=None)
+_REQUEST_LIMITED_METADATA: ContextVar[bool] = ContextVar("own_request_limited_metadata",default=True)
+
+
+def _file_request_roots() -> list[Path]:
+    roots = _REQUEST_FILE_ROOTS.get()
+    if not roots:
+        raise PermissionError("No authorized file roots for this request.")
+    return list(roots)
+
+
+def _host_client_caps(config: dict[str,Any]) -> set[str]:
+    configured=_validated_capabilities(config.get("capabilities"))
+    result={key for key in ("file_read","file_write") if configured[key]}
+    if configured["trash"] and configured["file_write"]:
+        result.add("trash")
+    if configured["commands"]:
+        result.add("metadata")
+    return result
+
+
+def _legacy_alias(config: dict[str,Any]) -> str | None:
+    # Explicit owner-local migration only. No fallback to the first approved
+    # client or a client-name match, and no implicit new client grant.
+    value=config.get("own_legacy_client_alias")
+    if value in (None,""):
+        return None
+    if not isinstance(value,str) or not OAUTH_ALIAS.fullmatch(value):
+        raise ValueError("OWN_LEGACY_CLIENT_ALIAS must be one exact approved client alias.")
+    return value
 
 
 WEAK_TOKEN_VALUES = {
@@ -272,6 +317,7 @@ def _build_config() -> dict[str, Any]:
         "oauth_owner_password": owner_password,
         "oauth_state_path": oauth_state_path,
         "public_base_url": public_url.rstrip("/"),
+        "own_legacy_client_alias": _legacy_alias({"own_legacy_client_alias":os.getenv("OWN_LEGACY_CLIENT_ALIAS","").strip()}),
         "oauth_allowed_redirect_uris": list(dict.fromkeys(
             [v.strip() for v in os.getenv("OAUTH_ALLOWED_REDIRECT_URIS", "").split(",") if v.strip()]
             + runtime.get("oauth_redirect_uris", [])
@@ -479,8 +525,14 @@ def _open_directory(target: Path, roots: list[Path], create: bool = False):
     if root is None:
         raise PermissionError("Directory outside allowed roots.")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
+    # Open every root ancestor by descriptor too; an intervening symlink
+    # change after the policy's canonical-root check cannot redirect authority.
+    fd = os.open("/",flags)
     try:
+        for component in root.parts[1:]:
+            child = os.open(component,flags,dir_fd=fd)
+            os.close(fd)
+            fd = child
         for part in target.relative_to(root).parts:
             try:
                 child = os.open(part, flags, dir_fd=fd)
@@ -596,6 +648,8 @@ class BearerAndOAuthMiddleware:
         board: OWNBoard | None = None,
         host_identity: OWNHostIdentity | None = None,
         board_audit_path: Path | None = None,
+        client_policy: OWNClientPolicy | None = None,
+        policy_config: dict[str,Any] | None = None,
     ) -> None:
         self.app = app
         self.oauth_store = oauth_store
@@ -607,6 +661,8 @@ class BearerAndOAuthMiddleware:
         self.board = board
         self.host_identity = host_identity
         self.board_audit_path = board_audit_path
+        self.client_policy = client_policy
+        self.policy_config = policy_config or {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -654,7 +710,10 @@ class BearerAndOAuthMiddleware:
         provided = parts[1].strip().encode("utf-8")
         client_host = (scope.get("client") or ("", 0))[0]
         local_host = host == "127.0.0.1" or host == "localhost" or host.startswith(("127.0.0.1:", "localhost:"))
-        allow_static = local_host and client_host in {"127.0.0.1", "::1"}
+        allow_static = (local_host and client_host in {"127.0.0.1","::1"}
+                        and scope.get("scheme") == "http"
+                        and not any(headers.get(key) is not None for key in
+                                    ("forwarded","x-forwarded-for","x-forwarded-host","x-forwarded-proto")))
         if not self.oauth_store.is_valid_bearer(provided, allow_static=allow_static):
             base = self.oauth_store.base_url(headers, scope.get("scheme", "http"))
             await self._send_401(send, "Invalid or expired Bearer token", base)
@@ -663,14 +722,13 @@ class BearerAndOAuthMiddleware:
         # Request-local identity is attached only AFTER existing Bearer auth.
         # FastMCP's request context carries this actual ASGI request, not a
         # session-global client name or caller-supplied principal.
-        direct_owner = allow_static and scope.get("scheme") == "http" and not any(
-            headers.get(key) is not None for key in ("forwarded","x-forwarded-for","x-forwarded-host","x-forwarded-proto")
-        )
-        principal = self._board_principal(provided, direct_owner)
+        principal = self._board_principal(provided, allow_static)
         scope = dict(scope)
         scope["own_board_principal"] = principal
         if path == "/own/board":
             await self._owner_board(scope, receive, send, principal)
+        elif path == "/own/client-policy":
+            await self._owner_client_policy(scope,receive,send,principal)
         elif path == "/mcp" and self.activity is not None:
             await self.activity.observe(self.app, scope, receive, send, self.oauth_store, provided)
         else:
@@ -694,6 +752,82 @@ class BearerAndOAuthMiddleware:
         except UnicodeError:
             return None
         return BoardPrincipal("owner" if owner else alias, owner, forbidden)
+
+    async def _owner_client_policy(self,scope:Scope,receive:Receive,send:Send,principal:BoardPrincipal|None) -> None:
+        """Direct local owner only. No remote policy changes or credential output."""
+        started=time.monotonic()
+        status=200
+        audit_name="client_policy"
+        try:
+            if principal is None or not principal.owner:
+                raise PolicyError("denied")
+            if self.client_policy is None:
+                raise PolicyError("invalid_storage")
+            owner=ClientPrincipal("owner",True)
+            candidates=eligible_oauth_clients(self.oauth_store,self.oauth_store._static_token_bytes)
+            eligible={c["alias"] for c in candidates}
+            legacy=_legacy_alias(self.policy_config)
+            host_roots=self.policy_config.get("allowed_roots",[])
+            supported=ENFORCED_CLIENT_CAPABILITIES & _host_client_caps(self.policy_config)
+            method=scope.get("method")
+            if method=="GET":
+                state=self.client_policy.snapshot(owner)
+            elif method=="POST":
+                req=Request(scope,receive)
+                if req.headers.get("content-type","").split(";")[0].strip().lower() != "application/json":
+                    raise PolicyError("invalid_request")
+                raw=bytearray()
+                async for chunk in req.stream():
+                    if len(raw)+len(chunk)>32768:
+                        raise PolicyError("invalid_request")
+                    raw.extend(chunk)
+                try:
+                    data=json.loads(raw)
+                except (ValueError,UnicodeError,RecursionError):
+                    raise PolicyError("invalid_request") from None
+                if not isinstance(data,dict) or not isinstance(data.get("action"),str):
+                    raise PolicyError("invalid_request")
+                action=data["action"]
+                alias=data.get("alias")
+                if alias==legacy and legacy is not None:
+                    # Do not pretend an ordinary grant revocation can revoke the
+                    # explicit owner-local compatibility setting. Remove it
+                    # locally and restart before issuing a scoped grant.
+                    raise PolicyError("legacy_local_config")
+                if action=="set":
+                    audit_name="client_policy_set"
+                    if set(data)!={"action","alias","capabilities","roots","expires_at","expected_revision"}:
+                        raise PolicyError("invalid_request")
+                    selected=data["capabilities"]
+                    if (not isinstance(selected,list) or not selected or not all(isinstance(k,str) for k in selected)
+                            or len(selected)!=len(set(selected)) or not set(selected)<=supported):
+                        raise PolicyError("unsupported_capability")
+                    if "trash" in selected and "file_write" not in selected:
+                        raise PolicyError("unsupported_capability")
+                    state=self.client_policy.set_grant(owner,alias,selected,data["roots"],data["expires_at"],
+                            data["expected_revision"],eligible_aliases=eligible,host_roots=host_roots)
+                elif action=="revoke":
+                    audit_name="client_policy_revoke"
+                    if set(data)!={"action","alias","expected_revision"}:
+                        raise PolicyError("invalid_request")
+                    state=self.client_policy.revoke(owner,alias,data["expected_revision"])
+                else:
+                    raise PolicyError("invalid_request")
+            else:
+                raise PolicyError("invalid_request")
+            body={"ok":True,"policy":state,"eligible_clients":candidates,
+                  "legacy_client_alias":legacy,"supported_capabilities":sorted(supported),
+                  "host_roots":[str(r) for r in host_roots]}
+        except PolicyError as exc:
+            status={"denied":403,"conflict":409,"invalid_storage":503,"storage_busy":503}.get(exc.code,400)
+            body={"ok":False,"code":exc.code,"error":"Client policy request denied or invalid."}
+        except Exception:
+            status=503
+            body={"ok":False,"code":"invalid_storage","error":"Client policy unavailable."}
+        if self.board_audit_path is not None and scope.get("method")=="POST":
+            _append_audit_log(self.board_audit_path,"",audit_name,{},0 if status==200 else 1,
+                              (time.monotonic()-started)*1000,status==200)
+        await JSONResponse(body,status_code=status,headers={"Cache-Control":"no-store"})(scope,receive,send)
 
     async def _owner_board(self,scope:Scope,receive:Receive,send:Send,principal:BoardPrincipal|None) -> None:
         started = time.monotonic()
@@ -722,7 +856,7 @@ class BearerAndOAuthMiddleware:
                 except (ValueError,UnicodeError):
                     raise BoardError("invalid","Invalid board JSON.") from None
                 if isinstance(payload,dict) and isinstance(payload.get("action"),str) and payload.get("action") in {
-                    "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen"
+                    "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen","comment"
                 }:
                     action = payload["action"]
                 # Verify logical host/board identity before mutating the board.
@@ -769,7 +903,8 @@ class BearerAndOAuthMiddleware:
 
 
 def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
-                      host_identity: OWNHostIdentity | None = None) -> FastMCP:
+                      host_identity: OWNHostIdentity | None = None,
+                      client_policy: OWNClientPolicy | None = None) -> FastMCP:
     """Create and configure the FastMCP server with scoped tools, agy wrappers, and isolated browser."""
     allowed_hosts = config["allowed_hosts"]
     if "*" in allowed_hosts:
@@ -783,14 +918,96 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
             ] + [config["public_base_url"]] if config.get("public_base_url") else [],
         )
 
-    mcp = FastMCP(
+    class AuthorizedFastMCP(FastMCP):
+        """Authorize the real tool dispatch, not a caller-declared identity.
+
+        FastMCP exposes the current request even for stateful sessions. The
+        principal is inserted by our middleware only after Bearer validation.
+        """
+        async def call_tool(self,name:str,arguments:dict[str,Any]):
+            started=time.monotonic()
+            principal=None
+            try:
+                request=self.get_context().request_context.request
+                if request is not None:
+                    principal=request.scope.get("own_board_principal")
+            except (AttributeError,ValueError):
+                pass
+            decision=None
+            code="denied"
+            roots:tuple[Path,...]=()
+            limited_metadata=True
+            if isinstance(principal,BoardPrincipal):
+                if principal.owner and principal.id=="owner":
+                    code="allow"
+                    limited_metadata=False
+                    if name in SCOPED_FILE_TOOLS:
+                        roots=tuple(config["allowed_roots"])
+                elif not principal.owner and OAUTH_ALIAS.fullmatch(principal.id):
+                    actor=ClientPrincipal(principal.id,False)
+                    if name in BOARD_ACCESS_TOOLS:
+                        # Board authority is independent of filesystem policy.
+                        # Never infer membership from an argument or client name.
+                        try:
+                            if board is not None:
+                                board.list(principal)
+                                code="allow"
+                        except BoardError:
+                            code="denied"
+                    elif principal.id==_legacy_alias(config) and name in LEGACY_COMPAT_TOOLS:
+                        code="allow"
+                        limited_metadata=False
+                        if name in SCOPED_FILE_TOOLS:
+                            roots=tuple(config["allowed_roots"])
+                    elif name in SCOPED_FILE_TOOLS or name=="system_status":
+                        if client_policy is not None:
+                            host_caps=_host_client_caps(config)
+                            decision=client_policy.authorize(actor,name,host_caps,config["allowed_roots"])
+                            code=decision.code
+                            if decision.allowed:
+                                roots=decision.roots
+                                if name=="move_to_trash":
+                                    # A destructive move also needs explicit
+                                    # write authority for the same source root.
+                                    writes=client_policy.authorize(actor,"write_file",host_caps,config["allowed_roots"])
+                                    roots=client_policy._intersect(roots,writes.roots) if writes.allowed else ()
+                                    if not roots:
+                                        code="capability_denied"
+                                    else:
+                                        code="allow"
+                                elif name in SCOPED_FILE_TOOLS and not roots:
+                                    code="no_authorized_root"
+                                else:
+                                    code="allow"
+                        else:
+                            code="invalid_policy"
+                    else:
+                        # No verified per-client command/AGY executor, isolated
+                        # browser profile or native GUI target exists yet. Even
+                        # an out-of-band grant cannot enable these adapters.
+                        code="unscoped_tool"
+            if code!="allow" or (name in SCOPED_FILE_TOOLS and not roots):
+                _append_audit_log(Path(config["audit_log_path"]),"","client_policy_denied",{},1,
+                                  (time.monotonic()-started)*1000,False)
+                return {"ok":False,"code":code if code!="allow" else "no_authorized_root",
+                        "error":"Tool is not authorized for this client."}
+            token=_REQUEST_FILE_ROOTS.set(roots if name in SCOPED_FILE_TOOLS else None)
+            metadata_token=_REQUEST_LIMITED_METADATA.set(limited_metadata)
+            try:
+                return await super().call_tool(name,arguments)
+            finally:
+                _REQUEST_LIMITED_METADATA.reset(metadata_token)
+                _REQUEST_FILE_ROOTS.reset(token)
+
+    mcp = AuthorizedFastMCP(
         name="gemini-mac-mcp",
         instructions=(
             "Unified remote-control MCP server for macOS. Provides Antigravity CLI (agy) "
             "headless execution, isolated Playwright Chromium browser automation (never touches Safari), "
             "scoped shell/file operations within ALLOWED_ROOTS, system status, screenshot capture, "
             "and optional GUI actions when ENABLE_GUI=1. The cooperative OWN task board is available "
-            "only to explicitly invited authenticated OAuth clients or the local owner."
+            "only to explicitly invited authenticated OAuth clients or the local owner. Tool schemas are "
+            "discoverable, but every tool invocation is checked against the actual client's permissions."
         ),
         host=config["host"],
         port=config["port"],
@@ -1374,6 +1591,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
         meta = {"count": len(paths), "regex":regex, "dry_run":dry_run}
         prepared = []
         try:
+            allowed_roots = _file_request_roots()
             if not paths or len(paths) > 12 or not search or len(search) > 4096 or len(replacement) > 4096:
                 raise ValueError("Require 1–12 files, nonempty search, and bounded replacement.")
             seen = set()
@@ -1467,6 +1685,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
         meta = {"regex":regex,"max_results":max_results}
         matches = []
         try:
+            allowed_roots = _file_request_roots()
             if not query or len(query) > 4096:
                 raise ValueError("Require a nonempty bounded search query.")
             cap = max(1,min(max_results,500))
@@ -1570,6 +1789,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
         if _disabled("trash","file_write"):
             return _capability_error()
         try:
+            allowed_roots = _file_request_roots()
             target=_writable_target(path,allowed_roots)
             try:
                 trash_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -1624,6 +1844,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
             return _capability_error()
         args_meta = {"path": path, "start_line": start_line, "end_line": end_line}
         try:
+            allowed_roots = _file_request_roots()
             target = _resolve_allowed_path(path, allowed_roots)
             if not target.is_file():
                 raise FileNotFoundError(f"File not found: {target}")
@@ -1673,6 +1894,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
             return _capability_error()
         args_meta = {"path": path, "bytes": len(content.encode("utf-8"))}
         try:
+            allowed_roots = _file_request_roots()
             target = _writable_target(path, allowed_roots)
             data = content.encode("utf-8")
             if len(data) > max_file_read_bytes:
@@ -1693,6 +1915,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
             return _capability_error()
         args_meta = {"path": path}
         try:
+            allowed_roots = _file_request_roots()
             target = _resolve_allowed_path(path, allowed_roots)
             if not target.is_dir():
                 raise NotADirectoryError(f"Directory not found: {target}")
@@ -1835,18 +2058,20 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
     @mcp.tool()
     def board_manage(
         ctx:Context,
-        action:Literal["create","update","claim","release","complete","handoff","block"],
-        expected_revision:int,
+        action:Literal["create","update","claim","release","complete","handoff","block","comment"],
+        expected_revision:int|None=None,
         task_id:str|None=None,
         title:str|None=None,
         detail:str|None=None,
         lease_seconds:int|None=None,
         note:str|None=None,
+        nonce:str|None=None,
+        text:str|None=None,
     ) -> dict[str,Any]:
-        """Manage the invited cooperative board as the actual authenticated participant. Use board revision for create, task revision for other actions; claim before work. Leases coordinate participants, not enforce filesystem writes."""
+        """Manage the invited cooperative board as the actual authenticated participant. Use board revision for create, task revision for other mutations; claim before work. Comment appends use task_id, text and a unique UUIDv4/32-hex nonce instead of a task revision. Leases coordinate participants, not enforce filesystem writes."""
         started=time.monotonic()
-        request={"action":action,"expected_revision":expected_revision}
-        for key,value in (("task_id",task_id),("title",title),("detail",detail),("lease_seconds",lease_seconds),("note",note)):
+        request={"action":action}
+        for key,value in (("expected_revision",expected_revision),("task_id",task_id),("title",title),("detail",detail),("lease_seconds",lease_seconds),("note",note),("nonce",nonce),("text",text)):
             if value is not None: request[key]=value
         try:
             if board is None or host_identity is None: raise BoardError("storage","Board unavailable.")
@@ -1863,19 +2088,20 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
 
     @mcp.tool()
     def system_status() -> dict[str, Any]:
-        """Return CPU, memory, disk, uptime, frontmost app (macOS), agy presence, and git status."""
+        """Return system resource metrics. Legacy/owner identity and local application fields are not available to new metadata-only client grants."""
         started = time.monotonic()
         if _disabled("commands"):
             return _capability_error()
+        limited=_REQUEST_LIMITED_METADATA.get()
         info: dict[str, Any] = {
             "ok": True,
             "os": platform.system(),
             "os_release": platform.release(),
             "machine": platform.machine(),
-            "hostname": platform.node(),
-            "python": platform.python_version(),
-            "agy_available": shutil.which(agy_bin) is not None,
         }
+        if not limited:
+            info.update(hostname=platform.node(),python=platform.python_version(),
+                        agy_available=shutil.which(agy_bin) is not None)
         try:
             if psutil is not None:
                 vm = psutil.virtual_memory()
@@ -1907,33 +2133,34 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
             if hasattr(os, "getloadavg"):
                 info["load_avg"] = [round(x, 2) for x in os.getloadavg()]
 
-            if config["enable_gui"] and platform.system() == "Darwin" and shutil.which("osascript"):
-                try:
-                    front = subprocess.run(
-                        [
-                            "osascript",
-                            "-e",
-                            'tell application "System Events" to get name of first application process whose frontmost is true',
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                    )
-                    if front.returncode == 0:
-                        info["frontmost_app"] = front.stdout.strip()
-                except Exception:
+            if not limited:
+                if config["enable_gui"] and platform.system() == "Darwin" and shutil.which("osascript"):
+                    try:
+                        front = subprocess.run(
+                            [
+                                "osascript",
+                                "-e",
+                                'tell application "System Events" to get name of first application process whose frontmost is true',
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        if front.returncode == 0:
+                            info["frontmost_app"] = front.stdout.strip()
+                    except Exception:
+                        info["frontmost_app"] = None
+                else:
                     info["frontmost_app"] = None
-            else:
-                info["frontmost_app"] = None
 
-            # Broad file roots do not grant external git/config/pager/hooks execution.
-            info["git"] = None
+                # Broad file roots do not grant external git/config/pager/hooks execution.
+                info["git"] = None
 
             _audit("system_status", {}, started, 0, True)
             return info
         except Exception as exc:
             _audit("system_status", {}, started, 1, False, str(exc))
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": "System metadata unavailable." if limited else str(exc)}
 
     if config["enable_gui"]:
         mcp.tool()(take_screenshot)
@@ -2031,7 +2258,11 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
     state_parent = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent
     board = OWNBoard(state_parent / "own_board.json", forbidden=(cfg["auth_token"],cfg.get("oauth_owner_password",cfg["auth_token"])))
     host_identity = OWNHostIdentity(state_parent / "own_host_identity.json",cfg["auth_token"].encode("utf-8"))
-    mcp = create_mcp_server(cfg,board,host_identity)
+    forbidden_roots=[PROJECT_DIR,*[Path.home()/name for name in (
+        ".gemini-remote",".ssh",".config","Library",".gemini",".antigravity",".local",".aws",".gnupg",".Trash")]]
+    client_policy=OWNClientPolicy(state_parent / "own_client_policy.json",forbidden_roots=forbidden_roots)
+    _legacy_alias(cfg) # reject malformed owner-local compatibility config before launch
+    mcp = create_mcp_server(cfg,board,host_identity,client_policy)
     inner_app = mcp.streamable_http_app()
     oauth_store = OAuth21Store(
         owner_secret=cfg.get("oauth_owner_password", cfg["auth_token"]),
@@ -2056,6 +2287,8 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         board=board,
         host_identity=host_identity,
         board_audit_path=Path(cfg["audit_log_path"]),
+        client_policy=client_policy,
+        policy_config=cfg,
     )
     return authed_app, cfg
 

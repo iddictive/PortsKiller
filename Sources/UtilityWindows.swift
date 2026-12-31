@@ -65,7 +65,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let appMenu = NSMenu()
         let prompts = appMenu.addItem(withTitle: "Repeat Prompts…", action: #selector(showPromptRepeater), keyEquivalent: "")
         prompts.target = self
-        appMenu.addItem(withTitle: "Quit PortsKiller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit OWN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         menu.addItem(appItem)
         let windowItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
@@ -108,7 +108,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let width = max(NSStatusBar.system.thickness, contentWidth + 10)
         statusItem?.length = width
         label.frame = NSRect(x: (width - contentWidth) / 2, y: 0, width: contentWidth, height: button.bounds.height)
-        var summary = ["PortsKiller"]
+        var summary = ["OWN"]
         if let cpu = model.systemResources.cpuPercent {
             summary.append(String(format: "CPU %.0f%%", cpu))
         }
@@ -125,7 +125,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         }
         if let bridgeMenuStatus { summary.append(bridgeMenuStatus.label) }
         button.toolTip = promptRepeater.active
-            ? "PortsKiller — \(promptRepeater.status) — Escape to stop"
+            ? "OWN — \(promptRepeater.status) — Escape to stop"
             : summary.joined(separator: "  ·  ")
     }
 
@@ -152,7 +152,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let menu = NSMenu()
         menu.appearance = NSAppearance(named: .darkAqua)
 
-        let openItem = menu.addItem(withTitle: "Open PortsKiller", action: #selector(showProcessesFromStatusMenu), keyEquivalent: "")
+        let openItem = menu.addItem(withTitle: "Open OWN", action: #selector(showProcessesFromStatusMenu), keyEquivalent: "")
         openItem.target = self
         menu.addItem(.separator())
 
@@ -176,7 +176,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let settingsItem = menu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromStatusMenu), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit PortsKiller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit OWN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
         menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)

@@ -157,6 +157,8 @@ class RealMCPActivityTest(unittest.TestCase):
             token = grant.json()["access_token"]
             result = fixture._rpc("tools/call",{"name":"run_command","arguments":{"cmd":"echo TELEMETRY_PRIVATE_ARGUMENT"}}, token=token, req_id=1234)
             self.assertIn("result", result)
+            # OAuth authentication alone is no longer host command permission.
+            self.assertFalse(result["result"]["structuredContent"]["ok"])
             # Request completion is finalized after the last response body is
             # sent; wait briefly for atomic snapshot (without rerunning tool).
             import time
@@ -166,7 +168,7 @@ class RealMCPActivityTest(unittest.TestCase):
                 time.sleep(.01)
             self.assertEqual(data["clients"][0]["name"], "Codex Test")
             self.assertEqual(data["recent"][0]["tool"], "run_command")
-            self.assertEqual(data["recent"][0]["outcome"], "success")
+            self.assertEqual(data["recent"][0]["outcome"], "failure")
             text = path.read_text()
             for forbidden in (token, cid, code, fixture.token, fixture.owner_pw, "TELEMETRY_PRIVATE_ARGUMENT"):
                 self.assertNotIn(forbidden,text)

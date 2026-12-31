@@ -175,7 +175,7 @@ struct GeminiBridgeView: View {
         }()
         let workerSub: String = {
             if let launch = snapshot.launchPID, launch != snapshot.pid { return "Worker \(launch)" }
-            return snapshot.isCanonicalInstallation ? "PortsKiller worker" : (snapshot.installationPresent ? "Legacy install" : "Not installed")
+            return snapshot.isCanonicalInstallation ? "OWN worker" : (snapshot.installationPresent ? "Legacy install" : "Not installed")
         }()
         let workerTint: Color = {
             if snapshot.pid != nil && snapshot.serviceIdentityVerified { return WorkspaceStyle.positive }
@@ -211,7 +211,7 @@ struct GeminiBridgeView: View {
         return [
             PipelineHop(id: "clients", title: "Clients", detail: clientsValue, subdetail: activeSub, symbol: "person.2", tint: clientsTint),
             PipelineHop(id: "funnel", title: "Tailscale Funnel", detail: funnelDetail, subdetail: funnelSub, symbol: "globe", tint: funnelTint),
-            PipelineHop(id: "worker", title: "PortsKiller Worker", detail: workerDetail, subdetail: workerSub, symbol: "cpu", tint: workerTint),
+            PipelineHop(id: "worker", title: "OWN Worker", detail: workerDetail, subdetail: workerSub, symbol: "cpu", tint: workerTint),
             PipelineHop(id: "tools", title: "Tools", detail: toolsDetail, subdetail: toolsSub, symbol: "wrench.and.screwdriver", tint: toolsTint)
         ]
     }
@@ -1174,7 +1174,7 @@ struct GeminiBridgeView: View {
     private var storageCard: some View {
         VStack(alignment: .leading, spacing: 7) {
             sectionTitle("Storage")
-            folderButton("PortsKiller Storage", url: PortsKillerStorage.appDirectory, identifier: "connectors.storage")
+            folderButton("OWN Storage", url: PortsKillerStorage.appDirectory, identifier: "connectors.storage")
             folderButton("Bridge state", url: snapshot.stateFolder, identifier: "gemini-bridge.storage-state")
             folderButton("Installation", url: snapshot.configurationFolder, identifier: "gemini-bridge.storage-install")
         }

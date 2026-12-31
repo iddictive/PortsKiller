@@ -7,6 +7,7 @@ private typealias BoardState<Value> = SwiftUI.State<Value>
 struct OWNTaskBoardView: View {
     let serviceRunning: Bool
     @StateObject private var model = OWNTaskBoardModel()
+    @ObservedObject private var commentDrafts = OWNCommentDraftStore.shared
     @BoardState private var showSettings = false
     @BoardState private var showWakeProfiles = false
     @BoardState private var projectDraft = ""
@@ -18,6 +19,7 @@ struct OWNTaskBoardView: View {
     @BoardState private var titleDraft = ""
     @BoardState private var detailDraft = ""
     @BoardState private var showCreate = false
+    @BoardState private var projection: Projection = .list
     @BoardState private var expanded: String?
     @BoardState private var noteDraft = ""
     @BoardState private var noteAction: String?
@@ -28,6 +30,12 @@ struct OWNTaskBoardView: View {
         let alias: String
         let name: String
         let removing: Bool
+    }
+
+    private enum Projection: String, CaseIterable, Identifiable {
+        case list = "List"
+        case kanban = "Kanban"
+        var id: Self { self }
     }
 
     private enum Group: String, CaseIterable, Identifiable {
@@ -114,7 +122,7 @@ struct OWNTaskBoardView: View {
             }
 
             if showWakeProfiles {
-                OWNWakeProfilesView()
+                OWNWakeProfilesView(boardModel: model)
                     .padding(12)
                     .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
                     .accessibilityIdentifier("own-board.wake-profile-settings")
@@ -135,11 +143,20 @@ struct OWNTaskBoardView: View {
                     .frame(maxWidth: .infinity, minHeight: 72)
             } else if let board = model.board {
                 participants(board)
-                if board.tasks.isEmpty {
+                taskProjectionToolbar
+                if board.tasks.isEmpty && projection == .list {
                     empty(
                         "No tasks yet",
                         detail: board.projectName == nil ? "Choose a project before creating tasks." : "Create a task to queue shared work."
                     )
+                } else if projection == .kanban {
+                    kanban(board)
+                    if board.tasks.isEmpty {
+                        empty(
+                            "No tasks yet",
+                            detail: board.projectName == nil ? "Choose a project before creating tasks." : "Create a task to queue shared work."
+                        )
+                    }
                 } else {
                     queuedTasks(board)
                 }
@@ -151,6 +168,15 @@ struct OWNTaskBoardView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: serviceRunning) { await model.poll(serviceRunning: serviceRunning) }
+        .onChange(of: model.board) { board in commentDrafts.reconcile(board) }
+        .onAppear { commentDrafts.reconcile(model.board) }
+        .onChange(of: projection) { _ in clearTaskSelection() }
+        .sheet(isPresented: Binding(
+            get: { projection == .kanban && expanded != nil },
+            set: { if !$0 { clearTaskSelection() } }
+        )) {
+            kanbanInspector
+        }
         .alert(invitation?.removing == true ? "Remove board invitation?" : "Invite client to this board?",
                isPresented: Binding(
                 get: { invitation != nil },
@@ -292,6 +318,128 @@ struct OWNTaskBoardView: View {
         }
     }
 
+    private var taskProjectionToolbar: some View {
+        HStack(spacing: 8) {
+            Text("Tasks")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 4)
+            WorkspaceSegmentedControl(
+                options: Projection.allCases,
+                selection: $projection,
+                title: \.rawValue,
+                horizontalPadding: 10,
+                height: 24,
+                trackColor: WorkspaceStyle.surfaceRail,
+                activeColor: WorkspaceStyle.selected
+            )
+            .fixedSize()
+            .accessibilityIdentifier("own-board.projection")
+        }
+    }
+
+    private func kanban(_ board: OWNTaskBoardDocument) -> some View {
+        // Project the same task records/group function used by List. Lease
+        // expiry, assignment and completion remain authoritative API states.
+        let lanes = Group.allCases.map { status in
+            let tasks = board.tasks.filter { group($0) == status }.sorted { $0.updatedAt > $1.updatedAt }
+            return OWNKanbanLane(
+                id: status.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"),
+                title: status.rawValue, symbol: status.symbol, tint: status.color,
+                cards: tasks.map { task in
+                    .init(id: task.id, title: task.title, meta: taskMeta(task), commentCount: task.comments.count)
+                }
+            )
+        }
+        return OWNKanbanView(lanes: lanes, selectedID: expanded) { id in
+            selectTask(id)
+        }
+    }
+
+    private func selectTask(_ id: String) {
+        expanded = id
+        noteAction = nil
+        noteDraft = ""
+    }
+
+    private func clearTaskSelection() {
+        expanded = nil
+        noteAction = nil
+        noteDraft = ""
+    }
+
+    private var kanbanInspector: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let board = model.board, let task = board.tasks.first(where: { $0.id == expanded }) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(verbatim: task.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                        Text(taskMeta(task))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(group(task).color)
+                            .lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    rowActions(task, board: board)
+                    closeInspectorButton
+                }
+                WorkspaceSeparator()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        // Same actions, notes and comments as the List detail;
+                        // no duplicate editor or second lifecycle state.
+                        taskDetails(task)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 8)
+                }
+                .workspaceScrollEdges()
+                if let error = model.error {
+                    Text(verbatim: error)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WorkspaceStyle.caution)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text("Task unavailable")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    Spacer()
+                    closeInspectorButton
+                }
+                Text("The current board no longer contains this task.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                Spacer()
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 400, idealWidth: 480, maxWidth: 540, minHeight: 240, idealHeight: 420, maxHeight: 520)
+        .foregroundStyle(WorkspaceStyle.ink)
+        .accessibilityIdentifier("own-board.kanban-inspector")
+    }
+
+    private var closeInspectorButton: some View {
+        Button(action: clearTaskSelection) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(WorkspaceStyle.mutedInk)
+                .frame(width: 29, height: 29)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel("Close task details")
+        .accessibilityIdentifier("own-board.close-kanban-inspector")
+        .help("Close task details")
+    }
+
     private func queuedTasks(_ board: OWNTaskBoardDocument) -> some View {
         VStack(alignment: .leading, spacing: 15) {
             ForEach([Group.claimed, .assigned, .available, .blocked, .done]) { status in
@@ -325,12 +473,10 @@ struct OWNTaskBoardView: View {
             HStack(alignment: .top, spacing: 8) {
                 Button {
                     if expanded == task.id {
-                        expanded = nil
+                        clearTaskSelection()
                     } else {
-                        expanded = task.id
+                        selectTask(task.id)
                     }
-                    noteAction = nil
-                    noteDraft = ""
                 } label: {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: expanded == task.id ? "chevron.down" : "chevron.right")
@@ -343,10 +489,19 @@ struct OWNTaskBoardView: View {
                                 .foregroundStyle(WorkspaceStyle.ink)
                                 .lineLimit(expanded == task.id ? nil : 2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(taskMeta(task))
-                                .font(.system(size: 11))
-                                .foregroundStyle(group(task).color)
-                                .lineLimit(2)
+                            HStack(spacing: 7) {
+                                Text(taskMeta(task))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(group(task).color)
+                                    .lineLimit(2)
+                                if !task.comments.isEmpty {
+                                    Label("\(task.comments.count)", systemImage: "bubble.left")
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                                        .fixedSize()
+                                        .accessibilityLabel("\(task.comments.count) comments")
+                                }
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -358,60 +513,205 @@ struct OWNTaskBoardView: View {
                 rowActions(task, board: board)
             }
             if expanded == task.id {
-                if !task.detail.isEmpty {
-                    Text(task.detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(WorkspaceStyle.inkPrimary)
-                        .textSelection(.enabled)
-                }
-                if let note = task.handoffNote, !note.isEmpty {
-                    Text(note)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .textSelection(.enabled)
-                }
-                HStack(spacing: 8) {
-                    Text("Created by \(model.actorName(task.createdBy))")
-                    Spacer(minLength: 4)
-                    Text(Date(timeIntervalSince1970: task.updatedAt), style: .relative)
-                }
-                .font(.system(size: 10))
-                .foregroundStyle(WorkspaceStyle.subtleInk)
-                if let action = noteAction {
-                    HStack(spacing: 6) {
-                        WorkspaceTextField(placeholder: action == "block" ? "Why is this blocked?" : "Handoff note", text: $noteDraft)
-                        Button {
-                            noteAction = nil
-                            noteDraft = ""
-                        } label: {
-                            Image(systemName: "xmark").frame(width: 28, height: 30).contentShape(Rectangle())
-                        }
-                        .buttonStyle(WorkspaceButton(restingFill: true))
-                        .accessibilityLabel("Cancel")
-                        Button {
-                            let note = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
-                                if await model.action(action, task: task, note: note) {
-                                    noteAction = nil
-                                    noteDraft = ""
-                                }
-                            }
-                        } label: {
-                            Text(action == "block" ? "Block" : "Handoff")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .padding(.horizontal, 10).frame(height: 30)
-                        }
-                        .buttonStyle(WorkspacePrimaryButton())
-                        .disabled(!model.canMutate || noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || noteDraft.utf8.count > 1200)
-                    }
-                }
+                taskDetails(task)
             }
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
         .background(expanded == task.id ? WorkspaceStyle.surfaceL2 : .clear,
                     in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+    }
+
+    /// Full-width task detail shared by List and the selected Kanban card.
+    private func taskDetails(_ task: Record) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !task.detail.isEmpty {
+                Text(task.detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .textSelection(.enabled)
+            }
+            if let note = task.handoffNote, !note.isEmpty {
+                Text(note)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 8) {
+                Text("Created by \(model.actorName(task.createdBy))")
+                Spacer(minLength: 4)
+                Text(Date(timeIntervalSince1970: task.updatedAt), style: .relative)
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(WorkspaceStyle.subtleInk)
+            if let action = noteAction {
+                HStack(spacing: 6) {
+                    WorkspaceTextField(placeholder: action == "block" ? "Why is this blocked?" : "Handoff note", text: $noteDraft)
+                    Button {
+                        noteAction = nil
+                        noteDraft = ""
+                    } label: {
+                        Image(systemName: "xmark").frame(width: 28, height: 30).contentShape(Rectangle())
+                    }
+                    .buttonStyle(WorkspaceButton(restingFill: true))
+                    .accessibilityLabel("Cancel")
+                    Button {
+                        let note = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            if await model.action(action, task: task, note: note) {
+                                noteAction = nil
+                                noteDraft = ""
+                            }
+                        }
+                    } label: {
+                        Text(action == "block" ? "Block" : "Handoff")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .padding(.horizontal, 10).frame(height: 30)
+                    }
+                    .buttonStyle(WorkspacePrimaryButton())
+                    .disabled(!model.canMutate || noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || noteDraft.utf8.count > 1200)
+                }
+            }
+            commentThread(task)
+                .padding(.top, 5)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func commentThread(_ task: Record) -> some View {
+        let chronological = task.comments.enumerated().sorted {
+            $0.element.createdAt == $1.element.createdAt ? $0.offset < $1.offset : $0.element.createdAt < $1.element.createdAt
+        }.map(\.element)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "bubble.left")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .accessibilityHidden(true)
+                Text("Comments")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                if !chronological.isEmpty {
+                    Text("\(chronological.count)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                }
+            }
+            ForEach(chronological) { comment in
+                commentRow(comment)
+            }
+            commentComposer(task)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("own-board.comments." + task.id)
+    }
+
+    private func commentRow(_ comment: Record.CommentRecord) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(model.actorName(comment.author))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(comment.author == "owner" ? model.actorName(comment.author) : "Client alias: " + comment.author)
+                Spacer(minLength: 4)
+                Text(Date(timeIntervalSince1970: comment.createdAt), style: .relative)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                    .lineLimit(1)
+                    .help(Date(timeIntervalSince1970: comment.createdAt).formatted(date: .abbreviated, time: .standard))
+            }
+            Text(verbatim: comment.text)
+                .font(.system(size: 12))
+                .foregroundStyle(WorkspaceStyle.inkPrimary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, 17)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("own-board.comment." + comment.id)
+    }
+
+    private func commentComposer(_ task: Record) -> some View {
+        let draft = commentDrafts.draft(for: task.id)
+        let pending = draft.attempt != nil
+        let sending = model.submittingCommentTaskID == task.id
+        let normalized = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let valid = OWNTaskBoardDocument.validCommentText(normalized)
+        let canAdd = model.canAddComment(to: task.id)
+        let atLimit = task.comments.count >= OWNTaskBoardDocument.maxCommentsPerTask
+            || (model.board?.commentCount ?? 0) >= OWNTaskBoardDocument.maxCommentsPerBoard
+        let canSubmit = !sending && model.canMutate && model.board?.version == 2 && (pending || canAdd) && valid
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .bottom, spacing: 7) {
+                TextField("Write a comment…", text: Binding(
+                    get: { commentDrafts.draft(for: task.id).text },
+                    set: { commentDrafts.edit(taskID: task.id, text: $0) }
+                ), axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(WorkspaceStyle.ink)
+                .lineLimit(1...4)
+                .padding(8)
+                .frame(minHeight: 30)
+                .background(WorkspaceStyle.surfaceInput, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .disabled(pending || !canAdd || sending)
+                .accessibilityIdentifier("own-board.comment-input." + task.id)
+                Button {
+                    guard let attempt = commentDrafts.begin(taskID: task.id) else { return }
+                    Task {
+                        let result = await model.comment(taskID: task.id, attempt: attempt)
+                        commentDrafts.finish(taskID: task.id, attempt: attempt, result: result)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if sending {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: pending ? "arrow.clockwise" : "arrow.up")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(sending ? "Sending" : pending ? "Retry" : "Send")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .contentShape(Rectangle())
+                    .fixedSize()
+                }
+                .buttonStyle(WorkspacePrimaryButton())
+                .disabled(!canSubmit)
+                .accessibilityIdentifier("own-board.comment-send." + task.id)
+            }
+
+            if pending && !sending {
+                Text("Delivery not confirmed. Retry uses the same comment without duplicating it.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.caution)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !model.isOnline {
+                Text("The board is read-only while the bridge is unavailable.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            } else if atLimit {
+                Text("Comment limit reached.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.caution)
+            } else if !normalized.isEmpty && !valid {
+                Text("Comments must be 1–1200 UTF-8 bytes and cannot include credentials or private paths.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.caution)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if model.board?.version != 2 {
+                Text("Update the local bridge to post comments.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            }
+        }
+        .padding(.top, 3)
     }
 
     private func taskMeta(_ task: Record) -> String {

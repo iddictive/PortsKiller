@@ -2595,7 +2595,7 @@ struct PreferencesView: View {
                             Text("Launch at login")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(WorkspaceStyle.ink)
-                            Text("Start PortsKiller in the menu bar after macOS login.")
+                            Text("Start OWN in the menu bar after macOS login.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
@@ -2661,7 +2661,7 @@ struct PreferencesView: View {
                                 .frame(width: 32, height: 30)
                         }
                         .buttonStyle(WorkspaceButton(restingFill: true))
-                        .help("Reveal PortsKiller application data")
+                        .help("Reveal OWN application data")
                         .accessibilityLabel("Reveal application data")
                     }
                 }
@@ -2748,7 +2748,7 @@ struct PreferencesView: View {
                                     .help(updater.automaticallyChecksForUpdates ? "Downloads updates before asking to install." : "Turn on automatic checks first.")
                             }
                         } else {
-                            Text("To update automatically, open the copy of PortsKiller installed in Applications.")
+                            Text("To update automatically, open the copy of OWN installed in Applications.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                                 .fixedSize(horizontal: false, vertical: true)

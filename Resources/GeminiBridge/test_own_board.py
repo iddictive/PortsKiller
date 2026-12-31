@@ -234,6 +234,7 @@ class BoardUnitTests(unittest.TestCase):
         old=json.loads(self.path.read_text())
         old["version"]=1
         old.pop("client_aliases")
+        for t in old["tasks"]:t.pop("comments",None)
         self.path.write_text(json.dumps(old))
         migrated=OWNBoard(self.path,clock=lambda:self.now)
         snapshot=migrated.list(self.owner)
@@ -323,12 +324,117 @@ class BoardUnitTests(unittest.TestCase):
                     "project_name":"Fixture","enabled":True,"client_aliases":[second_alias,self.alias],"client_alias":self.alias},{second_alias,self.alias})
 
 
+    def test_comment_append_idempotency_and_cooperative_lease_unchanged(self):
+        self.configure()
+        task=self.create()["tasks"][0]
+        task=self.op(self.owner,"assign",task,assignee=self.alias)["tasks"][0]
+        task=self.op(self.remote,"claim",task)["tasks"][0]
+        previous=self.board.list(self.owner)
+        self.now+=1
+        nonce=str(uuid.uuid4())
+        def append(actor,text,nonce_value=nonce,**extra):
+            return self.board.manage(actor,{"action":"comment","task_id":task["id"],
+                                            "nonce":nonce_value,"text":text,**extra})
+        commented=append(self.owner,"  Owner comment  ")
+        item=commented["tasks"][0]["comments"][0]
+        self.assertEqual(item["author"],"owner")
+        self.assertEqual(item["nonce"],nonce)
+        self.assertEqual(item["text"],"Owner comment")
+        self.assertEqual(commented["revision"],previous["revision"]+1)
+        self.assertEqual(commented["updated_at"],self.now)
+        self.assertEqual(commented["tasks"][0]["revision"],task["revision"])
+        self.assertEqual(commented["tasks"][0]["updated_at"],task["updated_at"])
+        self.assertEqual(commented["tasks"][0]["status"],task["status"])
+        self.assertEqual(commented["tasks"][0]["lease_until"],task["lease_until"])
+        self.assertEqual(commented["tasks"][0]["assigned_to"],task["assigned_to"])
+        self.assertEqual(commented["tasks"][0]["claimed_by"],task["claimed_by"])
+        self.assertEqual(commented["tasks"][0]["handoff_note"],task["handoff_note"])
+        disk=self.path.read_bytes()
+        self.assertEqual(append(self.owner,"Owner comment",expected_revision=0),commented)
+        self.assertEqual(self.path.read_bytes(),disk)
+        with self.assertRaises(BoardError) as conflict:
+            append(self.owner,"Different content")
+        self.assertEqual(conflict.exception.code,"conflict")
+        other=append(self.remote,"Remote comment")
+        self.assertEqual(other["revision"],commented["revision"]+1)
+        self.assertEqual(other["tasks"][0]["comments"][1]["author"],self.alias)
+        self.assertNotEqual(other["tasks"][0]["comments"][0]["id"],other["tasks"][0]["comments"][1]["id"])
+        # Active agent can complete with its pre-comment task revision.
+        completed=self.op(self.remote,"complete",task,note="Finished")["tasks"][0]
+        self.assertEqual(completed["status"],"done")
+        self.assertEqual(len(completed["comments"]),2)
+        latest=append(self.owner,"After completion",str(uuid.uuid4()))
+        self.assertEqual(latest["tasks"][0]["revision"],completed["revision"])
+        self.assertEqual(latest["tasks"][0]["status"],"done")
+        restarted=OWNBoard(self.path,clock=lambda:self.now)
+        self.assertEqual(restarted.list(self.owner),latest)
+        removed=restarted.manage(self.owner,{"action":"remove_invite","expected_revision":latest["revision"],"client_alias":self.alias})
+        self.assertEqual(removed["tasks"][0]["comments"][1]["author"],self.alias)
+        with self.assertRaises(BoardError):
+            restarted.manage(self.remote,{"action":"comment","task_id":task["id"],"nonce":str(uuid.uuid4()),"text":"Not allowed"})
+
+    def test_comment_legacy_normalization_bounds_and_race(self):
+        self.configure()
+        task=self.create()["tasks"][0]
+        legacy=json.loads(self.path.read_text())
+        legacy["tasks"][0].pop("comments")
+        self.path.write_text(json.dumps(legacy))
+        disk=self.path.read_bytes()
+        self.assertEqual(self.board.list(self.owner)["tasks"][0]["comments"],[])
+        self.assertEqual(self.path.read_bytes(),disk)
+        for text,nonce in (("x"*1201,str(uuid.uuid4())),("   ",str(uuid.uuid4())),
+                           ("token=private",str(uuid.uuid4())),("valid","not-a-nonce"),
+                           ("valid",str(uuid.uuid4()).upper())):
+            with self.assertRaises(BoardError):
+                self.board.manage(self.owner,{"action":"comment","task_id":task["id"],"nonce":nonce,"text":text})
+        self.assertEqual(self.path.read_bytes(),disk)
+        payload={"action":"comment","task_id":task["id"],"nonce":"a"*32,"text":"Race"}
+        barrier=threading.Barrier(2)
+        def append(_):
+            barrier.wait()
+            return self.board.manage(self.owner,payload)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results=list(executor.map(append,range(2)))
+        self.assertEqual(results[0],results[1])
+        race=results[0]
+        self.assertEqual(len(race["tasks"][0]["comments"]),1)
+        self.assertEqual(race["revision"],legacy["revision"]+1)
+        self.assertEqual(race["tasks"][0]["revision"],task["revision"])
+        for index in range(31):
+            self.board.manage(self.owner,{"action":"comment","task_id":task["id"],"nonce":format(index,"032x"),"text":"Bounded"})
+        full=self.board.list(self.owner)
+        self.assertEqual(len(full["tasks"][0]["comments"]),32)
+        with self.assertRaises(BoardError):
+            self.board.manage(self.owner,{"action":"comment","task_id":task["id"],"nonce":"f"*32,"text":"Overflow"})
+        self.assertEqual(self.board.list(self.owner),full)
+        # A replay at the cap is still idempotent.
+        self.assertEqual(self.board.manage(self.owner,payload),full)
+        # Build a valid bounded historical snapshot to probe the global limit
+        # without 96 additional fsyncs in the fixture.
+        for i in range(4):
+            self.create("Extra "+str(i))
+        historical=self.board.list(self.owner)
+        for task_index in range(1,4):
+            target=historical["tasks"][task_index]
+            target["comments"]=[{"id":format(task_index*100+i,"032x"),"author":"owner",
+                                  "created_at":self.now,"text":"History","nonce":format(i,"032x")}
+                                 for i in range(32)]
+        historical["revision"]+=96
+        self.path.write_text(json.dumps(historical))
+        self.assertEqual(sum(len(t["comments"]) for t in self.board.list(self.owner)["tasks"]),128)
+        raw=self.path.read_bytes()
+        with self.assertRaises(BoardError):
+            self.board.manage(self.owner,{"action":"comment","task_id":historical["tasks"][4]["id"],"nonce":"b"*32,"text":"Global overflow"})
+        self.assertEqual(self.path.read_bytes(),raw)
+
+
 class BoardHTTPTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="own-board-http-")
         base=Path(self.tmp.name).resolve()
         self.state=base/"state"; self.state.mkdir(mode=0o700)
         workspace=base/"workspace"; workspace.mkdir()
+        self.workspace=workspace
         self.owner="owner-fixture-only-credential_0123456789"
         self.static="static-fixture-only-credential_0123456789"
         self.callback="http://127.0.0.1:44219/callback"
@@ -343,6 +449,7 @@ class BoardHTTPTests(unittest.TestCase):
             "enable_gui":False,"stateless_http":self._testMethodName != "test_stateful_session_never_inherits_owner_identity","healthz_public":False,
             "audit_log_path":self.state/"audit.jsonl","git_status_cwd":"","agy_bin":"never-run-fixture",
         }
+        self.config=cfg
         app,_=server.build_app(cfg)
         self.uv=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=self.port,log_level="error",access_log=False))
         self.thread=threading.Thread(target=self.uv.run,daemon=True);self.thread.start()
@@ -441,6 +548,48 @@ class BoardHTTPTests(unittest.TestCase):
         rejected=self.client.post(self.base+"/mcp",headers=self.headers(t1),json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list","arguments":{}}})
         self.assertEqual(rejected.status_code,401)
 
+    def test_comments_actual_authenticated_mcp_idempotency_and_scope(self):
+        c1,t1=self.mint("First");c2,t2=self.mint("Second");_,uninvited=self.mint("Uninvited")
+        a1=client_alias(self.static.encode(),b"oauth",c1.encode())
+        a2=client_alias(self.static.encode(),b"oauth",c2.encode())
+        configured=self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_aliases":[a1,a2]})
+        identity=configured.json()["identity"]
+        created=self.endpoint({"action":"create","expected_revision":configured.json()["board"]["revision"],"title":"Work"})
+        task=created.json()["board"]["tasks"][0]
+        claimed=self.rpc(t1,"board_manage",{"action":"claim","expected_revision":task["revision"],"task_id":task["id"]})
+        task=claimed["board"]["tasks"][0]
+        payload={"action":"comment","task_id":task["id"],"nonce":str(uuid.uuid4()),"text":"Fixture note"}
+        denied=self.rpc(uninvited,"board_manage",payload)
+        self.assertEqual(denied["code"],"denied")
+        self.assertNotIn("identity",denied)
+        commented=self.rpc(t2,"board_manage",payload)
+        self.assertTrue(commented["ok"],commented)
+        self.assertEqual(commented["identity"],identity)
+        self.assertEqual(commented["board"]["tasks"][0]["comments"][0]["author"],a2)
+        self.assertEqual(commented["board"]["tasks"][0]["revision"],task["revision"])
+        self.assertEqual(commented["board"]["tasks"][0]["updated_at"],task["updated_at"])
+        self.assertEqual(self.rpc(t2,"board_manage",payload),commented)
+        dup=self.rpc(t2,"board_manage",{**payload,"text":"Different"})
+        self.assertEqual(dup["code"],"conflict")
+        self.assertEqual(self.endpoint(payload,token=t1).status_code,403)
+        owner=self.endpoint({**payload,"text":"Local note"})
+        self.assertEqual(owner.status_code,200)
+        items=owner.json()["board"]["tasks"][0]["comments"]
+        self.assertEqual([x["author"] for x in items],[a2,"owner"])
+        self.assertEqual(owner.json()["identity"],identity)
+        # Optional expected revision in the MCP schema does not weaken
+        # mandatory task/board optimistic revision on non-comment actions.
+        self.assertEqual(self.rpc(t1,"board_manage",{"action":"complete","task_id":task["id"]})["code"],"invalid")
+        completed=self.rpc(t1,"board_manage",{"action":"complete","task_id":task["id"],"expected_revision":task["revision"]})
+        self.assertTrue(completed["ok"])
+        self.assertEqual(completed["board"]["tasks"][0]["status"],"done")
+        self.assertEqual(len(completed["board"]["tasks"][0]["comments"]),2)
+        audit=(self.state/"audit.jsonl").read_text()
+        telemetry=(self.state/"bridge_activity.json").read_text()
+        for text in ("Fixture note","Local note","Different"):
+            self.assertNotIn(text,audit)
+            self.assertNotIn(text,telemetry)
+
     def test_host_identity_authorized_scope_and_fail_closed_mutation(self):
         identity_path=self.state/"own_host_identity.json"
         board_path=self.state/"own_board.json"
@@ -538,8 +687,8 @@ class BoardHTTPTests(unittest.TestCase):
         self.assertIsNone(board["tasks"][0]["assigned_to"])
         self.assertIsNone(board["tasks"][0]["claimed_by"])
         self.assertEqual(self.rpc(t2,"board_list",{})["code"],"denied")
-        # Board membership does not widen or replace the existing OAuth gate.
-        self.assertTrue(self.rpc(t2,"system_status",{})["ok"])
+        # Board membership or removal never grants a separate host capability.
+        self.assertFalse(self.rpc(t2,"system_status",{})["ok"])
         invited=self.endpoint({"action":"invite","expected_revision":board["revision"],"client_alias":a2})
         self.assertEqual(invited.status_code,200)
         self.client.post(self.base+"/revoke",data={"token":t2,"token_type_hint":"access_token","client_id":c2})
@@ -565,9 +714,9 @@ class BoardHTTPTests(unittest.TestCase):
             return {**self.headers(token),"Mcp-Session-Id":sid,"MCP-Protocol-Version":"2025-06-18"}
         ready=self.client.post(self.base+"/mcp",headers=session_headers(self.static),json={"jsonrpc":"2.0","method":"notifications/initialized"})
         self.assertEqual(ready.status_code,202)
-        def call(token):
+        def call(token,name="board_list",args=None):
             result=self.client.post(self.base+"/mcp",headers=session_headers(token),json={"jsonrpc":"2.0","id":2,"method":"tools/call",
-                   "params":{"name":"board_list","arguments":{}}})
+                   "params":{"name":name,"arguments":args or {}}})
             self.assertEqual(result.status_code,200)
             obj=_parse_mcp_response(result)["result"]
             return obj.get("structuredContent") or json.loads(obj["content"][0]["text"])
@@ -575,6 +724,9 @@ class BoardHTTPTests(unittest.TestCase):
         self.assertTrue(call(t1)["ok"])
         self.assertTrue(call(t2)["ok"])
         self.assertTrue(call(self.static)["ok"])
+        self.assertFalse(call(t1,"run_command",{"cmd":"echo no grant"})["ok"])
+        self.assertFalse(call(t2,"read_file",{"path":"not-allowed.txt"})["ok"])
+        self.assertTrue(call(self.static,"run_command",{"cmd":"echo owner"})["ok"])
         removed=self.endpoint({"action":"remove_invite","expected_revision":configured.json()["board"]["revision"],"client_alias":second})
         self.assertEqual(removed.status_code,200)
         self.assertEqual(call(t2)["code"],"denied")

@@ -56,12 +56,47 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
         let handoffNote: String?
         let completedBy: String?
         let completedAt: Double?
+        let comments: [CommentRecord]
+
+        struct CommentRecord: Decodable, Equatable, Identifiable, Sendable {
+            let id: String
+            let author: String
+            let createdAt: Double
+            let text: String
+            let nonce: String
+
+            enum CodingKeys: String, CodingKey {
+                case id, author, text, nonce
+                case createdAt = "created_at"
+            }
+        }
 
         enum CodingKeys: String, CodingKey {
-            case id, revision, title, detail, status
+            case id, revision, title, detail, status, comments
             case createdAt = "created_at", updatedAt = "updated_at", createdBy = "created_by"
             case assignedTo = "assigned_to", claimedBy = "claimed_by", leaseUntil = "lease_until"
             case handoffNote = "handoff_note", completedBy = "completed_by", completedAt = "completed_at"
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            id = try fields.decode(String.self, forKey: .id)
+            revision = try fields.decode(Int.self, forKey: .revision)
+            title = try fields.decode(String.self, forKey: .title)
+            detail = try fields.decode(String.self, forKey: .detail)
+            status = try fields.decode(Status.self, forKey: .status)
+            createdAt = try fields.decode(Double.self, forKey: .createdAt)
+            updatedAt = try fields.decode(Double.self, forKey: .updatedAt)
+            createdBy = try fields.decode(String.self, forKey: .createdBy)
+            assignedTo = try fields.decodeIfPresent(String.self, forKey: .assignedTo)
+            claimedBy = try fields.decodeIfPresent(String.self, forKey: .claimedBy)
+            leaseUntil = try fields.decodeIfPresent(Double.self, forKey: .leaseUntil)
+            handoffNote = try fields.decodeIfPresent(String.self, forKey: .handoffNote)
+            completedBy = try fields.decodeIfPresent(String.self, forKey: .completedBy)
+            completedAt = try fields.decodeIfPresent(Double.self, forKey: .completedAt)
+            // Old v1/v2 task snapshots have no comment array. An explicit
+            // malformed or null array must not masquerade as an empty thread.
+            comments = fields.contains(.comments) ? try fields.decode([CommentRecord].self, forKey: .comments) : []
         }
 
         func hasActiveLease(now: Double = Date().timeIntervalSince1970) -> Bool {
@@ -81,6 +116,11 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
     let tasks: [TaskRecord]
 
     static let maxInvitedClients = 16
+    static let maxCommentsPerTask = 32
+    static let maxCommentsPerBoard = 128
+    static let maxCommentBytes = 1_200
+
+    var commentCount: Int { tasks.reduce(0) { $0 + $1.comments.count } }
 
     enum CodingKeys: String, CodingKey {
         case version, revision, enabled, tasks
@@ -120,8 +160,10 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
               clientAlias == clientAliases.first,
               clientAliases.count <= Self.maxInvitedClients, members.count == clientAliases.count,
               clientAliases.allSatisfy(Self.validAlias),
-              version != 1 || clientAliases.count <= 1, tasks.count <= 100 else { return nil }
+              version != 1 || clientAliases.count <= 1, tasks.count <= 100,
+              commentCount <= Self.maxCommentsPerBoard else { return nil }
         var ids = Set<String>()
+        var commentIDs = Set<String>()
         for task in tasks {
             guard Self.validID(task.id), ids.insert(task.id).inserted, task.revision >= 1, task.revision <= revision,
                   Self.validText(task.title, limit: 160, allowEmpty: false),
@@ -141,8 +183,27 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
             if task.status == .done {
                 guard task.completedBy != nil, task.completedAt != nil else { return nil }
             } else if task.completedBy != nil || task.completedAt != nil { return nil }
+            guard task.comments.count <= Self.maxCommentsPerTask else { return nil }
+            var commentNonces = Set<String>()
+            for comment in task.comments {
+                guard Self.validID(comment.id), commentIDs.insert(comment.id).inserted,
+                      Self.validActor(comment.author), Self.validTime(comment.createdAt, now: now),
+                      Self.validCommentText(comment.text),
+                      comment.text == comment.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                      Self.validCommentNonce(comment.nonce),
+                      commentNonces.insert(comment.author + ":" + comment.nonce).inserted else { return nil }
+            }
         }
         return self
+    }
+
+    static func validCommentText(_ text: String) -> Bool {
+        validText(text, limit: maxCommentBytes, allowEmpty: false)
+    }
+
+    static func validCommentNonce(_ nonce: String) -> Bool {
+        validID(nonce) || (nonce.utf8.count == 36 && nonce.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"#,
+                                     options: .regularExpression) != nil)
     }
 
     fileprivate static func validActor(_ text: String) -> Bool { text == "owner" || validAlias(text) }
@@ -176,14 +237,38 @@ struct OWNTaskBoardClient: Decodable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// Authenticated stable identifiers from the loopback owner endpoint only.
+struct OWNTaskBoardIdentity: Decodable, Equatable, Sendable {
+    let deviceID: UUID
+    let boardID: UUID
+    private enum CodingKeys: String, CodingKey { case version; case deviceID = "device_id"; case boardID = "board_id" }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let version = try fields.decode(Int.self, forKey: .version)
+        let device = try fields.decode(String.self, forKey: .deviceID)
+        let board = try fields.decode(String.self, forKey: .boardID)
+        func canonical(_ raw: String) -> UUID? {
+            guard let id = UUID(uuidString: raw), raw == id.uuidString.lowercased(),
+                  raw[raw.index(raw.startIndex, offsetBy: 14)] == "4",
+                  "89ab".contains(raw[raw.index(raw.startIndex, offsetBy: 19)]) else { return nil }
+            return id
+        }
+        guard version == 1, let deviceID = canonical(device), let boardID = canonical(board), deviceID != boardID else {
+            throw DecodingError.dataCorruptedError(forKey: .version, in: fields, debugDescription: "Invalid host identity.")
+        }
+        self.deviceID = deviceID; self.boardID = boardID
+    }
+}
+
 private struct OWNTaskBoardResponse: Decodable, Sendable {
     let ok: Bool
+    let identity: OWNTaskBoardIdentity?
     let board: OWNTaskBoardDocument?
     let eligibleClients: [OWNTaskBoardClient]?
     let code: String?
 
     enum CodingKeys: String, CodingKey {
-        case ok, board, code
+        case ok, board, code, identity
         case eligibleClients = "eligible_clients"
     }
 }
@@ -213,7 +298,7 @@ private final class OWNTaskBoardLocalDelegate: NSObject, URLSessionTaskDelegate,
 }
 
 private enum OWNTaskBoardLocalAPI {
-    static func call(body: Data? = nil) async throws -> (OWNTaskBoardDocument, [OWNTaskBoardClient]) {
+    static func call(body: Data? = nil) async throws -> (OWNTaskBoardDocument, [OWNTaskBoardClient], OWNTaskBoardIdentity?) {
         guard let token = OWNLocalBridgeAuth.loadStaticToken() else { throw OWNTaskBoardFailure.unavailable }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 3
@@ -240,7 +325,9 @@ private enum OWNTaskBoardLocalAPI {
         guard let response = rawResponse as? HTTPURLResponse,
               response.url == request.url else { throw OWNTaskBoardFailure.invalidResponse }
         var data = Data()
-        let limit = 256 * 1024
+        // Persisted board is bounded to 256 KiB; the owner response also
+        // contains the eligible OAuth client envelope.
+        let limit = 320 * 1024
         guard response.expectedContentLength <= Int64(limit) else { throw OWNTaskBoardFailure.invalidResponse }
         do {
             for try await byte in bytes {
@@ -263,7 +350,7 @@ private enum OWNTaskBoardLocalAPI {
         guard let board = result.board?.validated(), let clients = result.eligibleClients,
               clients.count <= 64, clients.allSatisfy(\.valid),
               Set(clients.map(\.alias)).count == clients.count else { throw OWNTaskBoardFailure.invalidResponse }
-        return (board, clients)
+        return (board, clients, result.identity)
     }
 
     static func savedBoard() -> OWNTaskBoardDocument? {
@@ -271,20 +358,96 @@ private enum OWNTaskBoardLocalAPI {
         guard let data = PortsKillerStorage.readPrivateFile(url, maxBytes: 256 * 1024, requirePrivateParent: true),
               let decoded = try? JSONDecoder().decode(OWNTaskBoardDocument.self, from: data) else { return nil }
         if let token = OWNLocalBridgeAuth.loadStaticToken() {
-            let fields = [decoded.projectName ?? ""] + decoded.tasks.flatMap { [$0.title, $0.detail, $0.handoffNote ?? ""] }
+            let fields = [decoded.projectName ?? ""] + decoded.tasks.flatMap {
+                [$0.title, $0.detail, $0.handoffNote ?? ""] + $0.comments.map(\.text)
+            }
             guard !fields.contains(where: { $0.contains(token) }) else { return nil }
         }
         return decoded.validated()
     }
 }
 
+enum OWNCommentSubmissionResult: Equatable, Sendable {
+    case confirmed
+    case rejected
+    case uncertain
+}
+
+/// Drafts and idempotency nonces stay in memory for this app session, including
+/// when switching tasks or leaving and returning to the local board. They are
+/// never written to preferences, storage or logs.
+@MainActor
+final class OWNCommentDraftStore: ObservableObject {
+    static let shared = OWNCommentDraftStore()
+
+    struct Attempt: Equatable, Sendable {
+        let nonce: String
+        let text: String
+    }
+
+    struct Draft: Equatable, Sendable {
+        var text = ""
+        var attempt: Attempt?
+    }
+
+    @Published private(set) var entries: [String: Draft] = [:]
+
+    func draft(for taskID: String) -> Draft { entries[taskID] ?? Draft() }
+
+    func edit(taskID: String, text: String) {
+        var draft = draft(for: taskID)
+        // Freeze exactly what was submitted until receipt or definite rejection.
+        guard draft.attempt == nil else { return }
+        draft.text = text
+        if text.isEmpty { entries.removeValue(forKey: taskID) }
+        else { entries[taskID] = draft }
+    }
+
+    func begin(taskID: String) -> Attempt? {
+        var draft = draft(for: taskID)
+        if let attempt = draft.attempt { return attempt }
+        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard OWNTaskBoardDocument.validCommentText(text) else { return nil }
+        let attempt = Attempt(nonce: UUID().uuidString.lowercased(), text: text)
+        draft.text = text
+        draft.attempt = attempt
+        entries[taskID] = draft
+        return attempt
+    }
+
+    func finish(taskID: String, attempt: Attempt, result: OWNCommentSubmissionResult) {
+        guard var draft = entries[taskID], draft.attempt == attempt else { return }
+        switch result {
+        case .confirmed: entries.removeValue(forKey: taskID)
+        case .rejected:
+            draft.attempt = nil
+            entries[taskID] = draft
+        case .uncertain: break // explicit Retry must reuse the same nonce/text
+        }
+    }
+
+    func reconcile(_ board: OWNTaskBoardDocument?) {
+        guard let board else { return }
+        for task in board.tasks {
+            guard let attempt = entries[task.id]?.attempt else { continue }
+            if task.comments.contains(where: {
+                $0.author == "owner" && $0.nonce == attempt.nonce && $0.text == attempt.text
+            }) {
+                entries.removeValue(forKey: task.id)
+            }
+        }
+    }
+}
+
 @MainActor
 final class OWNTaskBoardModel: ObservableObject {
     @Published private(set) var board: OWNTaskBoardDocument?
+    @Published private(set) var identity: OWNTaskBoardIdentity?
     @Published private(set) var clients: [OWNTaskBoardClient] = []
     @Published private(set) var isOnline = false
     @Published private(set) var isLoading = true
     @Published private(set) var isMutating = false
+    @Published private(set) var submittingCommentTaskID: String?
     @Published private(set) var error: String?
     @Published private(set) var activity: MCPActivityDocument?
     private var generation = 0
@@ -294,7 +457,7 @@ final class OWNTaskBoardModel: ObservableObject {
 
     func poll(serviceRunning: Bool) async {
         verifiedService = serviceRunning
-        if !serviceRunning { isOnline = false }
+        if !serviceRunning { isOnline = false; identity = nil }
         while !Task.isCancelled {
             await refresh(serviceRunning: serviceRunning)
             do { try await Task.sleep(for: .seconds(2)) }
@@ -311,10 +474,11 @@ final class OWNTaskBoardModel: ObservableObject {
         if case .available(let document) = observedActivity { activity = document } else { activity = nil }
         if serviceRunning {
             do {
-                let (document, eligible) = try await OWNTaskBoardLocalAPI.call()
+                let (document, eligible, observedIdentity) = try await OWNTaskBoardLocalAPI.call()
                 guard !Task.isCancelled, startGeneration == generation else { return }
                 board = document
                 clients = eligible
+                identity = observedIdentity
                 isOnline = true
                 isLoading = false
                 return
@@ -326,6 +490,7 @@ final class OWNTaskBoardModel: ObservableObject {
         guard !Task.isCancelled, startGeneration == generation else { return }
         board = saved
         clients = []
+        identity = nil
         isOnline = false
         isLoading = false
     }
@@ -368,6 +533,80 @@ final class OWNTaskBoardModel: ObservableObject {
                              "title": title, "detail": detail])
     }
 
+    func canAddComment(to taskID: String) -> Bool {
+        guard canMutate, let board, board.version == 2,
+              let task = board.tasks.first(where: { $0.id == taskID }) else { return false }
+        return task.comments.count < OWNTaskBoardDocument.maxCommentsPerTask
+            && board.commentCount < OWNTaskBoardDocument.maxCommentsPerBoard
+    }
+
+    /// Append-only and idempotent. A timeout or unconfirmed response does not
+    /// consume the draft nonce. The owner may explicitly retry the same text.
+    func comment(taskID: String, attempt: OWNCommentDraftStore.Attempt) async -> OWNCommentSubmissionResult {
+        guard OWNTaskBoardDocument.validCommentNonce(attempt.nonce),
+              OWNTaskBoardDocument.validCommentText(attempt.text),
+              attempt.text == attempt.text.trimmingCharacters(in: .whitespacesAndNewlines),
+              let board, board.version == 2,
+              let task = board.tasks.first(where: { $0.id == taskID }) else { return .rejected }
+
+        if let existing = task.comments.first(where: { $0.author == "owner" && $0.nonce == attempt.nonce }) {
+            return existing.text == attempt.text ? .confirmed : .rejected
+        }
+        guard canMutate else { return .uncertain }
+        // Don't block an explicit retry at the capacity boundary: the server
+        // checks idempotent nonce replay before its append limits.
+        let payload: [String: Any] = ["action": "comment", "task_id": taskID,
+                                      "nonce": attempt.nonce, "text": attempt.text]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload), body.count <= 32 * 1024 else { return .rejected }
+        generation += 1
+        isMutating = true
+        submittingCommentTaskID = taskID
+        defer { submittingCommentTaskID = nil }
+        error = nil
+        do {
+            let (document, eligible, observedIdentity) = try await OWNTaskBoardLocalAPI.call(body: body)
+            self.board = document
+            clients = eligible
+            identity = observedIdentity
+            isOnline = true
+            isMutating = false
+            if confirmedComment(taskID: taskID, attempt: attempt) { return .confirmed }
+            // A success response with no matching nonce is not a receipt.
+            error = "The bridge did not confirm the comment. Retry the same draft."
+            await refresh(serviceRunning: verifiedService)
+            if confirmedComment(taskID: taskID, attempt: attempt) {
+                error = nil
+                return .confirmed
+            }
+            return .uncertain
+        } catch {
+            let failure = error as? OWNTaskBoardFailure ?? .failed
+            self.error = failure.displayText
+            isMutating = false
+            await refresh(serviceRunning: verifiedService)
+            if confirmedComment(taskID: taskID, attempt: attempt) {
+                self.error = nil
+                return .confirmed
+            }
+            // Only an authoritative board read after an explicit rejection
+            // can unlock the text for editing without risking a duplicate
+            // after an earlier uncertain submission.
+            if isOnline {
+                switch failure {
+                case .invalid, .denied, .conflict: return .rejected
+                default: break
+                }
+            }
+            return .uncertain
+        }
+    }
+
+    private func confirmedComment(taskID: String, attempt: OWNCommentDraftStore.Attempt) -> Bool {
+        board?.tasks.first(where: { $0.id == taskID })?.comments.contains(where: {
+            $0.author == "owner" && $0.nonce == attempt.nonce && $0.text == attempt.text
+        }) == true
+    }
+
     func action(_ action: String, task: OWNTaskBoardDocument.TaskRecord,
                 assignee: String? = nil, note: String? = nil) async -> Bool {
         var request: [String: Any] = [
@@ -400,9 +639,10 @@ final class OWNTaskBoardModel: ObservableObject {
         isMutating = true
         error = nil
         do {
-            let (document, eligible) = try await OWNTaskBoardLocalAPI.call(body: body)
+            let (document, eligible, observedIdentity) = try await OWNTaskBoardLocalAPI.call(body: body)
             board = document
             clients = eligible
+            identity = observedIdentity
             isOnline = true
             isMutating = false
             return true

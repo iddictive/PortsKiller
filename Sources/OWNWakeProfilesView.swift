@@ -6,10 +6,12 @@ private typealias WakeState<Value> = SwiftUI.State<Value>
 @MainActor
 struct OWNWakeProfilesView: View {
     @ObservedObject var model: OWNWakeProfilesModel
+    @ObservedObject var boardModel: OWNTaskBoardModel
     @WakeState private var draft: Draft?
     @WakeState private var removeProfile: OWNWakeProfile?
 
-    init(model: OWNWakeProfilesModel = .shared) {
+    init(boardModel: OWNTaskBoardModel, model: OWNWakeProfilesModel = .shared) {
+        self.boardModel = boardModel
         self.model = model
     }
 
@@ -29,6 +31,8 @@ struct OWNWakeProfilesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            OWNGmailAccountsView()
+            WorkspaceSeparator()
             HStack {
                 Text("Wake profiles")
                     .font(.system(size: 13, weight: .semibold))
@@ -65,6 +69,8 @@ struct OWNWakeProfilesView: View {
                     .foregroundStyle(WorkspaceStyle.caution)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            WorkspaceSeparator()
+            OWNWakeRoutesView(boardModel: boardModel, profilesModel: model)
         }
         .confirmationDialog(
             "Remove wake profile?",

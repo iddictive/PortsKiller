@@ -54,7 +54,7 @@ final class GitHubUpdater: ObservableObject {
     func checkForUpdates(manual: Bool = false) {
         guard isAvailable else {
             if manual {
-                _ = runUpdaterAlert(messageText: "Updates unavailable", informativeText: "Open the installed PortsKiller app in Applications to check for updates.", primaryButtonTitle: "OK")
+                _ = runUpdaterAlert(messageText: "Updates unavailable", informativeText: "Open the installed OWN app in Applications to check for updates.", primaryButtonTitle: "OK")
             }
             return
         }
@@ -91,7 +91,7 @@ final class GitHubUpdater: ObservableObject {
                     }
                 } else if showFeedback {
                     _ = runUpdaterAlert(
-                        messageText: "PortsKiller is up to date",
+                        messageText: "OWN is up to date",
                         informativeText: withReleaseNotes("Installed version \(currentVersion) is the latest version."),
                         primaryButtonTitle: "OK"
                     )
@@ -199,7 +199,7 @@ final class GitHubUpdater: ObservableObject {
     private func showUpdateAlert(version: String) {
         let response = runUpdaterAlert(
             messageText: "Update Available",
-            informativeText: withReleaseNotes("PortsKiller \(version) is available. Download and install it now?"),
+            informativeText: withReleaseNotes("OWN \(version) is available. Download and install it now?"),
             primaryButtonTitle: "Download & Install",
             secondaryButtonTitle: "Later"
         )
@@ -212,7 +212,7 @@ final class GitHubUpdater: ObservableObject {
     private func performInstallation(dmgPath: String) {
         let response = runUpdaterAlert(
             messageText: "Installation Ready",
-            informativeText: withReleaseNotes("PortsKiller will close, install the downloaded update, and relaunch."),
+            informativeText: withReleaseNotes("OWN will close, install the downloaded update, and relaunch."),
             primaryButtonTitle: "Install & Relaunch",
             secondaryButtonTitle: "Later"
         )

@@ -21,6 +21,9 @@ from typing import Any
 MAX_BOARD_BYTES = 256 * 1024
 MAX_TASKS = 100
 MAX_INVITED_CLIENTS = 16
+MAX_COMMENTS_PER_TASK = 32
+MAX_BOARD_COMMENTS = 128
+MAX_COMMENT_BYTES = 1200
 ALIAS_RE = re.compile(r"^[a-f0-9]{24}$")
 TASK_RE = re.compile(r"^[a-f0-9]{32}$")
 CREDENTIAL_RE = re.compile(r"(?i)(?:\bbearer\s+\S+|\bauthorization\s*:|\b(?:password|token|secret|api[_ -]?key)\s*[:=]\s*\S+|\b(?:gma_|gmr_|gmc_|ghp_|sk-)[A-Za-z0-9_-]{16,}\b)")
@@ -255,6 +258,10 @@ def _actor(value: Any) -> bool:
     return isinstance(value, str) and (value == "owner" or bool(ALIAS_RE.fullmatch(value)))
 
 
+def _comment_nonce(value: Any) -> bool:
+    return isinstance(value,str) and bool(UUID4_RE.fullmatch(value) or TASK_RE.fullmatch(value))
+
+
 def _text(value: Any, limit: int, forbidden: tuple[str, ...], *, required: bool = False) -> str:
     if not isinstance(value, str):
         raise _invalid("Task text must be plain text.")
@@ -358,6 +365,10 @@ class OWNBoard:
                 members = _members(data)
                 data["version"] = 2
                 data["client_aliases"] = members
+            # Optional v2 extension: normalize legacy tasks for consumers without
+            # changing their revision, timestamp or on-disk bytes on a read.
+            for task in data["tasks"]:
+                task.setdefault("comments",[])
             return data
         except (OSError, ValueError, UnicodeError, TypeError, KeyError, OverflowError):
             raise _storage() from None
@@ -391,8 +402,11 @@ class OWNBoard:
         task_keys = {"id","revision","title","detail","status","created_at","updated_at","created_by",
                      "assigned_to","claimed_by","lease_until","handoff_note","completed_by","completed_at"}
         seen = set()
+        comment_ids=set()
+        comment_count=0
+        comment_keys={"id","author","created_at","text","nonce"}
         for t in board["tasks"]:
-            if (not isinstance(t, dict) or set(t) != task_keys or not isinstance(t["id"], str)
+            if (not isinstance(t, dict) or set(t) not in (task_keys,task_keys|{"comments"}) or not isinstance(t["id"], str)
                     or not TASK_RE.fullmatch(t["id"]) or t["id"] in seen
                     or not _integer(t["revision"], minimum=1) or t["revision"] > board["revision"]
                     or t["status"] not in {"todo", "claimed", "blocked", "done"}
@@ -419,6 +433,24 @@ class OWNBoard:
                     raise _storage()
             elif t["completed_by"] is not None or t["completed_at"] is not None:
                 raise _storage()
+            comments=t.get("comments",[])
+            if not isinstance(comments,list) or len(comments)>MAX_COMMENTS_PER_TASK:
+                raise _storage()
+            comment_count+=len(comments)
+            if comment_count>MAX_BOARD_COMMENTS:
+                raise _storage()
+            nonces=set()
+            for item in comments:
+                if (not isinstance(item,dict) or set(item)!=comment_keys
+                        or not isinstance(item["id"],str) or not TASK_RE.fullmatch(item["id"])
+                        or item["id"] in comment_ids or not _actor(item["author"])
+                        or not _timestamp(item["created_at"]) or not _comment_nonce(item["nonce"])
+                        or (item["author"],item["nonce"]) in nonces):
+                    raise _storage()
+                if _text(item["text"],MAX_COMMENT_BYTES,self._forbidden,required=True)!=item["text"]:
+                    raise _storage()
+                comment_ids.add(item["id"])
+                nonces.add((item["author"],item["nonce"]))
 
     def _write(self, dfd: int, board: dict[str, Any]) -> None:
         self._validate(board)
@@ -480,6 +512,8 @@ class OWNBoard:
             for key, limit in (("title",160), ("detail",1200), ("handoff_note",1200)):
                 if t[key] is not None:
                     _text(t[key], limit, forbidden, required=key == "title")
+            for comment in t.get("comments",[]):
+                _text(comment["text"],MAX_COMMENT_BYTES,forbidden,required=True)
         if result["project_name"] is not None:
             _text(result["project_name"],100,forbidden,required=True)
         return result
@@ -512,11 +546,18 @@ class OWNBoard:
             "handoff": {"action","expected_revision","task_id","note"},
             "block": {"action","expected_revision","task_id","note"},
             "reopen": {"action","expected_revision","task_id","note"},
+            "comment": {"action","expected_revision","task_id","nonce","text"},
         }
         if not isinstance(action, str) or action not in fields or set(request) - fields[action]:
             raise _invalid()
         expected = request.get("expected_revision")
-        if not _integer(expected):
+        if action=="comment":
+            # Comment appends deliberately don't conflict with a task's
+            # independent lease/update revision. Supplying a revision is
+            # tolerated for older generic callers but never changes this rule.
+            if expected is not None and not _integer(expected):
+                raise _invalid("Invalid optional revision.")
+        elif not _integer(expected):
             raise _invalid("An exact current revision is required.")
         if action in {"configure","invite","remove_invite","assign","reopen"} and not principal.owner:
             raise _denied("Only the local owner can perform this board operation.")
@@ -599,8 +640,36 @@ class OWNBoard:
                         "id":secrets.token_hex(16),"revision":1,"title":title,"detail":detail,
                         "status":"todo","created_at":now,"updated_at":now,"created_by":principal.id,
                         "assigned_to":None,"claimed_by":None,"lease_until":None,"handoff_note":None,
-                        "completed_by":None,"completed_at":None,
+                        "completed_by":None,"completed_at":None,"comments":[],
                     })
+                elif action=="comment":
+                    tid=request.get("task_id")
+                    if not isinstance(tid,str) or not TASK_RE.fullmatch(tid):
+                        raise _invalid("Invalid task ID.")
+                    task=next((t for t in board["tasks"] if t["id"]==tid),None)
+                    if task is None:
+                        raise _invalid("Task not found.")
+                    nonce=request.get("nonce")
+                    if not _comment_nonce(nonce):
+                        raise _invalid("An exact UUIDv4 or 32-hex comment nonce is required.")
+                    text=_text(request.get("text"),MAX_COMMENT_BYTES,forbidden,required=True)
+                    comments=task["comments"]
+                    existing=next((c for c in comments if c["author"]==principal.id and c["nonce"]==nonce),None)
+                    if existing is not None:
+                        if existing["text"]!=text:
+                            raise _conflict()
+                        return self._response(board,principal)
+                    if len(comments)>=MAX_COMMENTS_PER_TASK:
+                        raise _invalid("Task comment limit reached.")
+                    if sum(len(t["comments"]) for t in board["tasks"])>=MAX_BOARD_COMMENTS:
+                        raise _invalid("Board comment limit reached.")
+                    existing_ids={c["id"] for t in board["tasks"] for c in t["comments"]}
+                    cid=secrets.token_hex(16)
+                    while cid in existing_ids:
+                        cid=secrets.token_hex(16)
+                    comments.append({"id":cid,"author":principal.id,"created_at":now,"text":text,"nonce":nonce})
+                    # Do not touch the task revision/update timestamp, status,
+                    # assignment, lease or handoff. Only board revision advances.
                 else:
                     tid = request.get("task_id")
                     if not isinstance(tid,str) or not TASK_RE.fullmatch(tid):
