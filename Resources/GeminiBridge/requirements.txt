@@ -1,0 +1,7 @@
+mcp==1.30.0
+python-dotenv==1.2.5
+uvicorn==0.58.0
+httpx==0.29.0
+psutil==7.2.2
+Pillow==13.0.0
+playwright==1.66.1

@@ -94,3 +94,11 @@ available and resume refreshes immediately. The menu-bar system meter is separat
 ## Repeat configured prompts into one selected field
 
 Opt-in PortsKiller mode: pick an editable AX field with one click, rotate an editable prompt pool on a randomized 5–30 minute interval, and stop immediately on Escape. Never steal focus, overwrite an existing draft, send into a different window/field, or write while locked/asleep/in secure input. Keep Repeat Prompts and Activity as separate native macOS windows with clean sleep/wake cancellation and resume revalidation.
+
+## Gemini Bridge control
+
+- Keep the existing MCP LaunchAgent as the sole process supervisor. PortsKiller observes and controls it, without duplicating the service, moving the project, or reading/displaying credentials.
+- Show a live state in the menu bar and Quick Apps, a dedicated workspace destination, launchd PID, local/public HTTPS checks and sanitized OAuth/activity metadata. Preserve OAuth state across restart; stop must affect only the bridge, never shared Tailscale.
+- Verify native tab and menu route, exact installed bundle, no-token HTTP rejection, and the same approved clients after a controlled restart. Do not publish the local integration or machine-specific secrets.
+- Connectors is user-independent: saved standard MCP URLs, status and copyable client instructions, managed Mac MCP as a preset, exact OAuth callback registration, and guided setup for a user's own Tailscale account/device. No literal machine domain, real OAuth secret or private path in distributable resources.
+- The Tailscale account login, device authorization and public Funnel consent are explicit user actions. Each Mac needs its own running bridge; a saved remote MCP URL monitors its endpoint but does not imply control of that remote OS.

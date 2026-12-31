@@ -17,6 +17,8 @@ struct QuickAppsView: View {
     @ObservedObject var model: AppModel
     let onOpenWorkspace: () -> Void
     let onOpenPrompts: () -> Void
+    let onOpenBridge: () -> Void
+    @ObservedObject private var bridgeModel = GeminiBridgeModel.shared
     let onClose: () -> Void
     let onSizeChange: (CGSize) -> Void
     let maximumBodyHeight: CGFloat
@@ -103,13 +105,14 @@ struct QuickAppsView: View {
 
     init(model: AppModel, focusRequest: QuickAppsFocus, maximumBodyHeight: CGFloat,
          onSizeChange: @escaping (CGSize) -> Void, onOpenWorkspace: @escaping () -> Void,
-         onOpenPrompts: @escaping () -> Void = {}, onClose: @escaping () -> Void) {
+         onOpenPrompts: @escaping () -> Void = {}, onOpenBridge: @escaping () -> Void = {}, onClose: @escaping () -> Void) {
         self.model = model
         self.focusRequest = focusRequest
         self.maximumBodyHeight = maximumBodyHeight
         self.onSizeChange = onSizeChange
         self.onOpenWorkspace = onOpenWorkspace
         self.onOpenPrompts = onOpenPrompts
+        self.onOpenBridge = onOpenBridge
         self.onClose = onClose
         _apps = QuickAppsState(initialValue: Self.snapshot())
     }
@@ -222,6 +225,20 @@ struct QuickAppsView: View {
                 }
                 .buttonStyle(WorkspaceButton(restingFill: true))
                 .accessibilityIdentifier("quick-apps.workspace")
+
+                if let bridgeStatus = bridgeModel.menuStatus {
+                    Button(action: onOpenBridge) {
+                        Image(systemName: bridgeStatus.symbol)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(bridgeStatus.tint)
+                            .frame(width: 34, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(WorkspaceButton(restingFill: true))
+                    .help(bridgeStatus.label)
+                    .accessibilityLabel(bridgeStatus.label)
+                    .accessibilityIdentifier("quick-apps.gemini-bridge")
+                }
 
                 Button(action: onOpenPrompts) {
                     Image(systemName: "repeat")

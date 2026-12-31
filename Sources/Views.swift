@@ -19,6 +19,10 @@ struct MenuContentView: View {
     @ViewState private var showingSettings: Bool
     @ViewState private var showingOperations: Bool
     @ViewState private var showingSpending: Bool
+    @ViewState private var showingGeminiBridge = false
+    @ObservedObject private var geminiBridgeModel = GeminiBridgeModel.shared
+    @ObservedObject private var connectorProfilesModel = ConnectorProfilesModel.shared
+    @ViewState private var connectorSelection: ConnectorSelection = .managedGemini
     @ViewState private var operationsSection: OperationsView.Section
     @StateObject private var operationsModel: OperationsModel
     @ViewState private var searchByMode: [ProcessViewMode: String] = [:]
@@ -58,6 +62,19 @@ struct MenuContentView: View {
                 headerBar
                 if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
+                } else if showingGeminiBridge {
+                    ScrollView {
+                        ConnectorsView(
+                            bridgeModel: geminiBridgeModel,
+                            profilesModel: connectorProfilesModel,
+                            selection: $connectorSelection
+                        )
+                            .padding(.horizontal, WorkspaceStyle.gutter)
+                            .padding(.top, 4)
+                            .padding(.bottom, 22)
+                    }
+                    .workspaceScrollEdges()
+                    .task { await geminiBridgeModel.refresh() }
                 } else if showingSpending {
                     ScrollView {
                         SpendingView(model: operationsModel)
@@ -153,6 +170,7 @@ struct MenuContentView: View {
     private func applyRequestedDestination(_ destination: WorkspaceDestination?) {
         guard let destination else { return }
         searchFocused = false
+        showingGeminiBridge = destination == .geminiBridge
         switch destination {
         case .agents, .dev, .ports, .activity:
             showingSettings = false
@@ -166,6 +184,11 @@ struct MenuContentView: View {
             showingSettings = false
             showingOperations = false
             showingSpending = true
+        case .geminiBridge:
+            showingSettings = false
+            showingOperations = false
+            showingSpending = false
+            connectorSelection = .managedGemini
         case .settings:
             showingOperations = false
             showingSpending = false
@@ -177,7 +200,7 @@ struct MenuContentView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(showingSettings ? "Settings" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
+                Text(showingSettings ? "Settings" : showingGeminiBridge ? "Connectors" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
                     .font(.system(size: 18, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(WorkspaceStyle.ink)
@@ -195,7 +218,13 @@ struct MenuContentView: View {
 
             Spacer(minLength: 8)
 
-            if showingSpending {
+            if showingGeminiBridge {
+                ConnectorsRefreshButton(
+                    bridgeModel: geminiBridgeModel,
+                    profilesModel: connectorProfilesModel,
+                    selection: connectorSelection
+                )
+            } else if showingSpending {
                 SpendingHeaderActions(model: operationsModel)
             } else if showingOperations {
                 if operationsModel.busy {
@@ -230,7 +259,7 @@ struct MenuContentView: View {
     }
 
     private var headerCountText: String? {
-        if showingSpending {
+        if showingSpending || showingGeminiBridge {
             return nil
         }
         guard !showingSettings && !showingOperations, model.activeScanCompletedAt != nil else { return nil }
@@ -291,12 +320,26 @@ struct MenuContentView: View {
     }
 
     private var navigation: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                navigationItems
+                    .frame(minHeight: geometry.size.height, alignment: .topLeading)
+            }
+            .workspaceScrollEdges()
+        }
+        .frame(width: 184)
+        .frame(maxHeight: .infinity)
+        .modifier(WorkspaceRail())
+    }
+
+    private var navigationItems: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(ProcessViewMode.allCases) { mode in
-                let selected = !showingSettings && !showingOperations && !showingSpending && model.processViewMode == mode
+                let selected = !showingSettings && !showingOperations && !showingSpending && !showingGeminiBridge && model.processViewMode == mode
                 let route = navigationRoute(for: mode)
                 Button {
                     searchFocused = false
+                    showingGeminiBridge = false
                     showingSettings = false
                     showingOperations = false
                     showingSpending = false
@@ -311,6 +354,7 @@ struct MenuContentView: View {
             }
             Button {
                 searchFocused = false
+                showingGeminiBridge = false
                 showingSettings = false
                 showingSpending = false
                 showingOperations = true
@@ -324,6 +368,7 @@ struct MenuContentView: View {
 
             Button {
                 searchFocused = false
+                showingGeminiBridge = false
                 showingSettings = false
                 showingOperations = false
                 showingSpending = true
@@ -340,10 +385,33 @@ struct MenuContentView: View {
             .accessibilityAddTraits(showingSpending ? .isSelected : [])
             .accessibilityIdentifier("workspace.spending-tab")
 
+            Button {
+                searchFocused = false
+                showingSettings = false
+                showingOperations = false
+                showingSpending = false
+                showingGeminiBridge = true
+            } label: {
+                navLabel(
+                    "Connectors",
+                    symbol: "link",
+                    shortcut: "⌘7",
+                    selected: showingGeminiBridge,
+                    iconTint: GeminiBridgePresentation.color(for: geminiBridgeModel.snapshot.state)
+                )
+            }
+            .buttonStyle(WorkspaceButton(selected: showingGeminiBridge))
+            .keyboardShortcut("7", modifiers: .command)
+            .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
+            .accessibilityIdentifier("workspace.gemini-bridge-tab")
+            .accessibilityValue("Gemini Bridge: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
+            .help("Connectors (⌘7)")
+
             Spacer(minLength: 12)
 
             SidebarResourceCard(resources: model.systemResources) {
                 searchFocused = false
+                showingGeminiBridge = false
                 showingSettings = false
                 showingOperations = false
                 showingSpending = false
@@ -353,6 +421,7 @@ struct MenuContentView: View {
 
             Button {
                 searchFocused = false
+                showingGeminiBridge = false
                 showingOperations = false
                 showingSpending = false
                 showingSettings.toggle()
@@ -374,16 +443,14 @@ struct MenuContentView: View {
         .padding(.bottom, 12)
         // Reserve clean headroom for the native AppKit traffic-light window controls.
         .padding(.top, 38)
-        .frame(width: 184)
-        .frame(maxHeight: .infinity)
-        .modifier(WorkspaceRail())
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func navLabel(_ title: String, symbol: String, shortcut: String? = nil, selected: Bool) -> some View {
+    private func navLabel(_ title: String, symbol: String, shortcut: String? = nil, selected: Bool, iconTint: Color? = nil) -> some View {
         HStack(spacing: 9) {
             Image(systemName: symbol)
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(selected ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
+                .foregroundStyle(iconTint ?? (selected ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk))
                 .frame(width: 17)
                 .accessibilityHidden(true)
             Text(title)

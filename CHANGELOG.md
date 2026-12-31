@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.3 (local)
+
+### Added
+- Connectors (⌘7): standard MCP profiles, native status, local and public OAuth health, guided setup, start/stop/restart of a managed bridge, and a menu bar link indicator.
+- Local configuration for workspace roots, command profile and Antigravity access; credentials and OAuth state stay with the existing bridge.
+
 ## 0.15.2
 
 ### Improved

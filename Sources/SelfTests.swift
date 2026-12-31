@@ -18,6 +18,7 @@ enum SelfTests {
         testWorkspaceGitGuardRejectsNonGitFolder()
         testSpendingDecodersAndAggregator()
         testLiveScanProducesConsistentGraph()
+        testConnectorConfigurationAndURLGuard()
 
         if failures.isEmpty {
             print("[PASS] PortsKiller self-tests: all checks passed")
@@ -28,6 +29,19 @@ enum SelfTests {
             }
             exit(1)
         }
+    }
+
+    private static func testConnectorConfigurationAndURLGuard() {
+        expect(ConnectorProfile.validatedURL("https://example.test/mcp") != nil, "HTTPS MCP accepted")
+        expect(ConnectorProfile.validatedURL("http://127.0.0.1:8787/mcp") != nil, "Loopback MCP accepted")
+        expect(ConnectorProfile.validatedURL("http://example.test/mcp") == nil, "Unencrypted remote endpoint rejected")
+        expect(ConnectorProfile.validatedURL("https://user:pw@example.test/mcp") == nil, "Embedded credentials rejected")
+        expect(ConnectorProfile.validatedCallback("http://127.0.0.1:49152/callback") != nil, "Exact loopback callback accepted")
+        expect(ConnectorProfile.validatedCallback("https://example.test/*") == nil, "Wildcard callback rejected")
+        let old = Data(#"{"allowed_roots":["/example/workspace"],"command_profile":"workspace","agy_enabled":true}"#.utf8)
+        let config = try? JSONDecoder().decode(GeminiBridgeConfiguration.self, from: old)
+        expect(config?.oauthRedirectURIs == [], "Old configuration reads without OAuth overrides")
+        expect(GeminiBridgeSnapshot.empty.canRestart == false, "Unknown launchd owner not controllable")
     }
 
     private static func expect(_ condition: Bool, _ message: String) {

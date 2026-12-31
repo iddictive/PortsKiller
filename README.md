@@ -46,7 +46,7 @@
 
 1. Download the DMG from [GitHub Releases](https://github.com/iddictive/PortsKiller/releases/latest), drag **PortsKiller** to **Applications**, and open it.
 2. **Left-click** the menu bar icon for live CPU, RAM, and Swap meters, memory-sorted **Apps** and **Processes**, normal **Quit**, and confirmed **Stop**.
-3. **Right-click** (or Control-click) to jump directly to any tab (`⌘1`–`⌘6`), **Repeat Prompts**, **Settings**, or **Quit**.
+3. **Right-click** (or Control-click) to jump directly to any tab (`⌘1`–`⌘7`), **Repeat Prompts**, **Settings**, or **Quit**.
 
 <sub>macOS 13 or later · Apple silicon · Ad-hoc signed, not notarized (macOS may ask to confirm first launch).</sub>
 
@@ -83,6 +83,10 @@
 </p>
 
 <br />
+
+### MCP connectors
+
+**Connectors (`⌘7`)** manages a locally installed Mac MCP bridge and your own Streamable HTTP MCP endpoints. It shows local and public health, supports safe runtime settings and OAuth callbacks, and guides a new Mac through Tailscale authorization, bridge setup, and client connection. The user signs in to their own accounts; OAuth tokens and bridge secrets stay local. A saved endpoint is a connection profile, not remote OS control.
 
 ### Reference
 

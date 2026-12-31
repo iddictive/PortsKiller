@@ -92,7 +92,10 @@ enum PortsKillerMain {
         }
 
         let application = NSApplication.shared
-        let windows = UtilityWindows(showAgentsAtLaunch: CommandLine.arguments.contains("--show-agents"))
+        let windows = UtilityWindows(
+            showAgentsAtLaunch: CommandLine.arguments.contains("--show-agents"),
+            showBridgeAtLaunch: CommandLine.arguments.contains("--show-gemini-bridge")
+        )
         application.delegate = windows
         withExtendedLifetime(windows) { application.run() }
     }
@@ -107,6 +110,7 @@ struct MenuBarIcon: View {
     var anomalyCount = 0
     var activePortCount = 0
     var hasCriticalAnomaly = false
+    var bridgeStatus: BridgeMenuStatus? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: 4) {
@@ -118,6 +122,13 @@ struct MenuBarIcon: View {
                 .foregroundStyle(glyphTint)
 
             statusContent
+
+            if let bridgeStatus {
+                Image(systemName: bridgeStatus.symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(bridgeStatus.tint)
+                    .accessibilityLabel(bridgeStatus.label)
+            }
 
             if repeatingPrompts {
                 Image(systemName: "repeat")
@@ -193,6 +204,7 @@ struct MenuBarIcon: View {
         if repeatingPrompts {
             parts.append("repeating prompts")
         }
+        if let bridgeStatus { parts.append(bridgeStatus.label) }
         return parts.joined(separator: ", ")
     }
 
@@ -216,6 +228,56 @@ struct MenuBarIcon: View {
         if FeatureFlags.sessionRecovery && recovery.isRecovering {
             lines.append(recovery.statusText)
         }
+        if let bridgeStatus { lines.append(bridgeStatus.label) }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Compact status with distinct shapes as well as color.
+enum BridgeMenuStatus {
+    case ready, checking, localOnly, stopped, unavailable
+
+    var label: String {
+        switch self {
+        case .ready: "Gemini Bridge: online"
+        case .checking: "Gemini Bridge: checking"
+        case .localOnly: "Gemini Bridge: local only"
+        case .stopped: "Gemini Bridge: stopped"
+        case .unavailable: "Gemini Bridge: unavailable"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ready: "link"
+        case .checking: "ellipsis"
+        case .localOnly: "exclamationmark.circle"
+        case .stopped: "pause.circle"
+        case .unavailable: "exclamationmark.triangle"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .ready: WorkspaceStyle.positive
+        case .checking, .stopped: .secondary
+        case .localOnly: WorkspaceStyle.caution
+        case .unavailable: WorkspaceStyle.negative
+        }
+    }
+}
+
+@MainActor
+extension GeminiBridgeModel {
+    var menuStatus: BridgeMenuStatus? {
+        switch snapshot.state {
+        case .notInstalled: return nil
+        case .unknown: return snapshot.installationPresent ? .checking : nil
+        case .starting: return .checking
+        case .healthy: return .ready
+        case .localOnly: return .localOnly
+        case .stopped: return .stopped
+        case .unhealthy: return .unavailable
+        }
     }
 }

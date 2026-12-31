@@ -8,6 +8,10 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private let promptRepeater = PromptRepeater()
     private var promptWindow: NSWindow?
     private let showAgentsAtLaunch: Bool
+    private let showBridgeAtLaunch: Bool
+    private let bridgeModel = GeminiBridgeModel.shared
+    private var bridgeStatusSubscription: AnyCancellable?
+    private var bridgePollTask: Task<Void, Never>?
     private var statusItem: NSStatusItem?
     private var statusView: StatusLabel?
     private var quickAppsPopover: NSPopover?
@@ -25,8 +29,9 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var mainWindow: NSWindow?
     private var projectWindow: NSWindow?
 
-    init(showAgentsAtLaunch: Bool = false) {
+    init(showAgentsAtLaunch: Bool = false, showBridgeAtLaunch: Bool = false) {
         self.showAgentsAtLaunch = showAgentsAtLaunch
+        self.showBridgeAtLaunch = showBridgeAtLaunch
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -44,6 +49,15 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
                      NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
                      NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             workspace.addObserver(self, selector: #selector(promptSessionChanged(_:)), name: name, object: nil)
+        }
+        bridgeStatusSubscription = bridgeModel.$snapshot.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.updateStatus() }
+        }
+        bridgePollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.bridgeModel.refresh()
+                try? await Task.sleep(for: .seconds(20))
+            }
         }
         updateStatus()
         let menu = NSMenu()
@@ -68,7 +82,10 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         subscription = model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateStatus() }
         }
-        if showAgentsAtLaunch { showProcesses() }
+        if showBridgeAtLaunch {
+            model.navigate(to: .geminiBridge)
+            showProcesses()
+        } else if showAgentsAtLaunch { showProcesses() }
     }
 
     private func updateStatus() {
@@ -81,7 +98,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             repeatingPrompts: promptRepeater.active,
             anomalyCount: model.graphSnapshot.anomalyCount,
             activePortCount: model.graphSnapshot.allPortsCount,
-            hasCriticalAnomaly: model.graphSnapshot.hasCriticalAnomaly
+            hasCriticalAnomaly: model.graphSnapshot.hasCriticalAnomaly,
+            bridgeStatus: bridgeMenuStatus
         )
         let label = statusView ?? StatusLabel(rootView: root)
         label.rootView = root
@@ -105,10 +123,13 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         if model.graphSnapshot.anomalyCount > 0 {
             summary.append("\(model.graphSnapshot.anomalyCount) signals")
         }
+        if let bridgeMenuStatus { summary.append(bridgeMenuStatus.label) }
         button.toolTip = promptRepeater.active
             ? "PortsKiller — \(promptRepeater.status) — Escape to stop"
             : summary.joined(separator: "  ·  ")
     }
+
+    private var bridgeMenuStatus: BridgeMenuStatus? { bridgeModel.menuStatus }
 
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
@@ -142,6 +163,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             ("Activity", #selector(openActivityFromStatusMenu), "4"),
             ("Workspace", #selector(openOperationsFromStatusMenu), "5"),
             ("Spending", #selector(openSpendingFromStatusMenu), "6"),
+            ("Connectors", #selector(openBridgeFromStatusMenu), "7"),
         ]
         for (title, selector, key) in routes {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
@@ -174,6 +196,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     @objc private func openActivityFromStatusMenu() { openDestinationFromStatusMenu(.activity) }
     @objc private func openOperationsFromStatusMenu() { openDestinationFromStatusMenu(.operations) }
     @objc private func openSpendingFromStatusMenu() { openDestinationFromStatusMenu(.spending) }
+    @objc private func openBridgeFromStatusMenu() { openDestinationFromStatusMenu(.geminiBridge) }
     @objc private func openSettingsFromStatusMenu() { openDestinationFromStatusMenu(.settings) }
 
     @objc private func showProcessesFromStatusMenu() {
@@ -216,6 +239,11 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             },
             onOpenWorkspace: { [weak self] in self?.showProcesses() },
             onOpenPrompts: { [weak self] in self?.showPromptRepeater() },
+            onOpenBridge: { [weak self] in
+                guard let self else { return }
+                self.model.navigate(to: .geminiBridge)
+                self.showProcesses()
+            },
             onClose: { [weak self] in self?.dismissQuickApps(restoreFocus: true) }
         ))
         // The SwiftUI view owns its intrinsic size; AppKit owns screen placement.
