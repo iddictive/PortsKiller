@@ -548,6 +548,95 @@ class BoardHTTPTests(unittest.TestCase):
         rejected=self.client.post(self.base+"/mcp",headers=self.headers(t1),json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list","arguments":{}}})
         self.assertEqual(rejected.status_code,401)
 
+    def test_local_project_registry_actual_git_worktree_and_remote_isolation(self):
+        # Real disposable Git fixtures, no user config/hook/network or real checkout.
+        fixture_env={**os.environ,"GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null",
+                     "GIT_TERMINAL_PROMPT":"0","GIT_CONFIG_SYSTEM":"/dev/null"}
+        def git(*args):
+            subprocess.run(["/usr/bin/git","-c","core.hooksPath=/dev/null",*map(str,args)],
+                           env=fixture_env,capture_output=True,check=True,timeout=10)
+        main=self.workspace/"main"; main.mkdir()
+        git("-C",main,"init","--template=")
+        git("-C",main,"-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","--allow-empty","-m","Fixture")
+        linked=self.workspace/"linked"
+        git("-C",main,"worktree","add","--detach",linked)
+        clone=self.workspace/"other";clone.mkdir()
+        git("-C",clone,"init","--template=")
+        outside=self.state/"outside";outside.mkdir()
+        git("-C",outside,"init","--template=")
+        aliaspath=self.workspace/"alias";aliaspath.symlink_to(main,target_is_directory=True)
+        c1,t1=self.mint("Invited fixture")
+        alias=client_alias(self.static.encode(),b"oauth",c1.encode())
+        self.assertEqual(self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_aliases":[alias]}).status_code,200)
+        created=self.endpoint({"action":"create","expected_revision":1,"title":"Work"})
+        task=created.json()["board"]["tasks"][0]
+        oldbytes=(self.state/"own_board.json").read_bytes()
+        # Legacy v2 remains exactly unchanged until explicit owner mutation.
+        self.assertNotIn("project_registry",self.endpoint().json()["board"])
+        self.assertEqual((self.state/"own_board.json").read_bytes(),oldbytes)
+        p1,p2,cmain,clink,cother=map(str,(uuid.uuid4(),uuid.uuid4(),uuid.uuid4(),uuid.uuid4(),uuid.uuid4()))
+        def op(action,**fields):
+            current=self.endpoint().json()["board"]
+            return self.endpoint({"action":action,"expected_revision":current["revision"],
+                "registry_revision":current.get("project_registry",{}).get("revision",0),**fields})
+        self.assertEqual(self.endpoint({"action":"register_project","expected_revision":2,"registry_revision":0,"project_id":p1,"name":"Fixture"},token=t1).status_code,403)
+        self.assertEqual(op("register_project",project_id=p1,name="Fixture").status_code,200)
+        self.assertEqual(op("register_project",project_id=p2,name="Fixture").status_code,200)
+        before=(self.state/"own_board.json").read_bytes()
+        for root in (outside,aliaspath,self.workspace):
+            self.assertIn(op("register_checkout",project_id=p1,checkout_id=cmain,root=str(root)).status_code,(400,409))
+        bad=op("register_checkout",project_id=p1,checkout_id=cmain,root=str(main),verified=True)
+        self.assertEqual(bad.status_code,400)
+        self.assertEqual((self.state/"own_board.json").read_bytes(),before)
+        a=op("register_checkout",project_id=p1,checkout_id=cmain,root=str(main))
+        self.assertEqual(a.status_code,200,a.text)
+        b=op("register_checkout",project_id=p1,checkout_id=clink,root=str(linked))
+        self.assertEqual(b.status_code,200,b.text)
+        c=op("register_checkout",project_id=p2,checkout_id=cother,root=str(clone))
+        self.assertEqual(c.status_code,200,c.text)
+        registry=c.json()["board"]["project_registry"]
+        self.assertEqual(registry["checkouts"][cmain]["project_id"],p1)
+        self.assertNotEqual(registry["checkouts"][cmain]["worktree_id"],registry["checkouts"][clink]["worktree_id"])
+        self.assertEqual(registry["checkouts"][cother]["project_id"],p2)
+        self.assertNotIn("project_registry",self.rpc(t1,"board_list",{})["board"])
+        self.assertNotIn(str(main),json.dumps(self.rpc(t1,"board_list",{})))
+        attach=op("attach_checkout",task_id=task["id"],task_revision=task["revision"],checkout_id=cmain)
+        self.assertEqual(attach.status_code,200,attach.text)
+        current=attach.json()["board"]
+        task=current["tasks"][0]
+        self.assertEqual(task["revision"],2)
+        self.assertEqual(current["project_registry"]["links"][task["id"]],cmain)
+        # Every independent revision is enforced and failed writes don't mutate.
+        before=(self.state/"own_board.json").read_bytes()
+        for req in (
+            {"expected_revision":current["revision"]-1,"registry_revision":current["project_registry"]["revision"],"task_revision":task["revision"]},
+            {"expected_revision":current["revision"],"registry_revision":current["project_registry"]["revision"]-1,"task_revision":task["revision"]},
+            {"expected_revision":current["revision"],"registry_revision":current["project_registry"]["revision"],"task_revision":task["revision"]-1}
+        ):
+            denied=self.endpoint({"action":"unlink_checkout","task_id":task["id"],"checkout_id":cmain,**req})
+            self.assertEqual(denied.status_code,409)
+        self.assertEqual((self.state/"own_board.json").read_bytes(),before)
+        claim=self.rpc(t1,"board_manage",{"action":"claim","task_id":task["id"],"expected_revision":task["revision"]})
+        self.assertTrue(claim["ok"])
+        task=claim["board"]["tasks"][0]
+        self.assertNotIn("project_registry",claim["board"])
+        self.assertEqual(op("unlink_checkout",task_id=task["id"],task_revision=task["revision"],checkout_id=cmain).status_code,409)
+        handoff=self.rpc(t1,"board_manage",{"action":"handoff","task_id":task["id"],"expected_revision":task["revision"],"note":"Ready"})
+        self.assertTrue(handoff["ok"])
+        task=handoff["board"]["tasks"][0]
+        unlinked=op("unlink_checkout",task_id=task["id"],task_revision=task["revision"],checkout_id=cmain)
+        self.assertEqual(unlinked.status_code,200,unlinked.text)
+        self.assertEqual([x["action"] for x in unlinked.json()["board"]["project_registry"]["history"]],["attach","unlink"])
+        task=unlinked.json()["board"]["tasks"][0]
+        # Same path replacement has different inode and cannot relink old ID.
+        main.rename(self.workspace/"moved")
+        main.mkdir();git("-C",main,"init","--template=")
+        before=(self.state/"own_board.json").read_bytes()
+        self.assertEqual(op("attach_checkout",task_id=task["id"],task_revision=task["revision"],checkout_id=cmain).status_code,409)
+        self.assertEqual((self.state/"own_board.json").read_bytes(),before)
+        self.assertNotIn("project_registry",self.rpc(t1,"board_list",{})["board"])
+        self.assertEqual(stat.S_IMODE((self.state/"own_board.json").stat().st_mode),0o600)
+
     def test_comments_actual_authenticated_mcp_idempotency_and_scope(self):
         c1,t1=self.mint("First");c2,t2=self.mint("Second");_,uninvited=self.mint("Uninvited")
         a1=client_alias(self.static.encode(),b"oauth",c1.encode())

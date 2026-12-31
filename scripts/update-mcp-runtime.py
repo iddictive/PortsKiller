@@ -93,7 +93,7 @@ def main() -> None:
         print("Runtime sources already current.")
         return
     # Tests are deliberately against the reviewed candidate, never live state.
-    for filename in ("test_server.py", "test_bridge_activity.py", "test_own_board.py", "test_own_client_policy.py", "test_policy_integration.py"):
+    for filename in ("test_server.py", "test_bridge_activity.py", "test_own_board.py", "test_own_client_policy.py", "test_policy_integration.py", "test_own_project_registry.py"):
         result = migration.command(str(live / ".venv/bin/python"), str(source / filename), timeout=180)
         if result.returncode:
             raise RuntimeError("Candidate self-tests failed.")

@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import own_project_registry as project_registry
+
 MAX_BOARD_BYTES = 256 * 1024
 MAX_TASKS = 100
 MAX_INVITED_CLIENTS = 16
@@ -332,11 +334,12 @@ def _replace_members(board: dict[str, Any], members: list[str], enabled: bool, n
 
 class OWNBoard:
     """One board, one writer process, atomic snapshots; lease is cooperative."""
-    def __init__(self, path: Path, *, forbidden: tuple[str, ...] = (), clock=time.time) -> None:
+    def __init__(self, path: Path, *, forbidden: tuple[str, ...] = (), clock=time.time, checkout_verifier=None) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._clock = clock
         self._forbidden = forbidden
+        self._checkout_verifier = checkout_verifier
 
     def _parent(self) -> int:
         return _private_parent(self.path)
@@ -383,6 +386,14 @@ class OWNBoard:
         keys = {"version", "revision", "updated_at", "project_name", "enabled", "client_alias", "tasks"}
         if board["version"] == 2:
             keys.add("client_aliases")
+        # Optional v2 private registry. Never materialize absent registry on
+        # a legacy read; old clients and unassociated tasks remain unchanged.
+        if board["version"]==2 and "project_registry" in board:
+            keys.add("project_registry")
+            try:
+                project_registry._validate(board["project_registry"])
+            except (ValueError,TypeError,KeyError):
+                raise _storage() from None
         if (set(board) != keys or not _integer(board["revision"]) or not _timestamp(board["updated_at"])
                 or type(board["enabled"]) is not bool or not isinstance(board["tasks"], list)
                 or len(board["tasks"]) > MAX_TASKS):
@@ -501,6 +512,10 @@ class OWNBoard:
         # without mutating revision on a read. The persisted snapshot retains
         # the deadline so an offline UI can derive the same state.
         result = copy.deepcopy(board)
+        # Board membership is not a project/file capability. No registry
+        # content or association ID is disclosed to a remote participant.
+        if not principal.owner:
+            result.pop("project_registry",None)
         now = self._clock()
         forbidden = self._forbidden + principal.forbidden
         for t in result["tasks"]:
@@ -516,6 +531,12 @@ class OWNBoard:
                 _text(comment["text"],MAX_COMMENT_BYTES,forbidden,required=True)
         if result["project_name"] is not None:
             _text(result["project_name"],100,forbidden,required=True)
+        if "project_registry" in result:
+            for p in result["project_registry"]["projects"].values():
+                _text(p["name"],100,forbidden,required=True)
+            for c in result["project_registry"]["checkouts"].values():
+                if any(v and v in c["root"] for v in forbidden) or CREDENTIAL_RE.search(c["root"]):
+                    raise _storage()
         return result
 
     def list(self, principal: BoardPrincipal) -> dict[str, Any]:
@@ -527,6 +548,69 @@ class OWNBoard:
                 return self._response(board, principal)
             finally:
                 os.close(dfd)
+
+    def _manage_project_registry(self, board, principal, request, now):
+        # Only direct owner principal. This path does not use a caller's
+        # device ID, "verified" field, cwd, remote URL, or proof text.
+        if not principal.owner or principal.id!="owner":
+            raise _denied()
+        if self._checkout_verifier is None:
+            raise _invalid("Local checkout verification unavailable.")
+        action=request["action"]
+        registry=board.get("project_registry",project_registry.initial_registry())
+        if request.get("registry_revision")!=registry["revision"]:
+            raise _conflict()
+        kwargs={"expected_revision":registry["revision"]}
+        task=None
+        try:
+            if action=="register_project":
+                name=_text(request.get("name"),100,self._forbidden+principal.forbidden,required=True)
+                updated=project_registry.register_project(registry,**kwargs,
+                    project_id=request.get("project_id"),name=name)
+            elif action=="register_checkout":
+                root=request.get("root")
+                if not isinstance(root,str) or any(v and v in root for v in self._forbidden+principal.forbidden) or CREDENTIAL_RE.search(root):
+                    raise _invalid("Selected checkout identity could not be verified.")
+                evidence=self._checkout_verifier(root)
+                updated=project_registry.register_checkout(registry,**kwargs,
+                    checkout_id=request.get("checkout_id"),project_id=request.get("project_id"),
+                    evidence=evidence,now=self._clock())
+            else:
+                task=next((t for t in board["tasks"] if t["id"]==request.get("task_id")),None)
+                if task is None:
+                    raise _invalid("Task not found.")
+                if request.get("task_revision")!=task["revision"]:
+                    raise _conflict()
+                # Even an expired persisted claim may still have a running
+                # cooperative writer; owner must reconcile before relocation.
+                if task["status"]=="claimed":
+                    raise _conflict()
+                cid=request.get("checkout_id")
+                if action=="attach_checkout":
+                    if not isinstance(cid,str) or cid not in registry["checkouts"]:
+                        raise _invalid("Checkout not registered.")
+                    evidence=self._checkout_verifier(registry["checkouts"][cid]["root"])
+                    updated=project_registry.attach_task(registry,**kwargs,task_id=task["id"],
+                        checkout_id=cid,board_task_ids={t["id"] for t in board["tasks"]},
+                        evidence=evidence,now=self._clock())
+                else:
+                    updated=project_registry.unlink_task(registry,**kwargs,task_id=task["id"],checkout_id=cid)
+        except project_registry.RegistryError as exc:
+            if str(exc) in ("revision_conflict","task_already_linked","link_conflict","checkout_evidence_mismatch",
+                            "checkout_id_conflict","project_id_conflict","duplicate_checkout_identity"):
+                raise _conflict() from None
+            raise _invalid("Project association is invalid or exceeds its limit.") from None
+        except (ValueError,OSError,RuntimeError,TypeError,KeyError):
+            raise _invalid("Selected checkout identity could not be verified.") from None
+        if updated==registry:
+            return False
+        board["project_registry"]=updated
+        if task is not None:
+            if task["revision"]>=2**53-1:
+                raise _storage()
+            task["revision"]+=1
+            task["updated_at"]=now
+        return True
 
     def manage(self, principal: BoardPrincipal, request: Any,
                eligible_aliases: set[str] | None = None) -> dict[str, Any]:
@@ -547,6 +631,10 @@ class OWNBoard:
             "block": {"action","expected_revision","task_id","note"},
             "reopen": {"action","expected_revision","task_id","note"},
             "comment": {"action","expected_revision","task_id","nonce","text"},
+            "register_project": {"action","expected_revision","registry_revision","project_id","name"},
+            "register_checkout": {"action","expected_revision","registry_revision","project_id","checkout_id","root"},
+            "attach_checkout": {"action","expected_revision","registry_revision","task_id","task_revision","checkout_id"},
+            "unlink_checkout": {"action","expected_revision","registry_revision","task_id","task_revision","checkout_id"},
         }
         if not isinstance(action, str) or action not in fields or set(request) - fields[action]:
             raise _invalid()
@@ -559,7 +647,11 @@ class OWNBoard:
                 raise _invalid("Invalid optional revision.")
         elif not _integer(expected):
             raise _invalid("An exact current revision is required.")
-        if action in {"configure","invite","remove_invite","assign","reopen"} and not principal.owner:
+        project_actions={"register_project","register_checkout","attach_checkout","unlink_checkout"}
+        if action in project_actions and (not _integer(request.get("registry_revision")) or
+                (action in {"attach_checkout","unlink_checkout"} and not _integer(request.get("task_revision"),minimum=1))):
+            raise _invalid("Exact registry and task revisions are required.")
+        if action in {"configure","invite","remove_invite","assign","reopen"}|project_actions and not principal.owner:
             raise _denied("Only the local owner can perform this board operation.")
         forbidden = self._forbidden + principal.forbidden
         with self._lock:
@@ -567,14 +659,17 @@ class OWNBoard:
             try:
                 board = self._read(dfd)
                 now = self._clock()
-                self._permission(board, principal, owner_read=action in {"configure","invite","remove_invite"})
+                self._permission(board, principal, owner_read=action in {"configure","invite","remove_invite"}|project_actions)
                 # Don't copy/store actor-provided credentials as task metadata.
                 self._response(board, principal)
-                if action in {"configure","invite","remove_invite","create"} and expected != board["revision"]:
+                if action in {"configure","invite","remove_invite","create"}|project_actions and expected != board["revision"]:
                     raise _conflict()
                 if board["revision"] >= 2**53 - 1:
                     raise _storage()
-                if action == "configure":
+                if action in project_actions:
+                    if not self._manage_project_registry(board,principal,request,now):
+                        return self._response(board,principal)
+                elif action == "configure":
                     if not isinstance(request.get("project_name"), str) or type(request.get("enabled")) is not bool:
                         raise _invalid("Project name and enabled flag are required.")
                     name = _text(request["project_name"],100,forbidden,required=True)

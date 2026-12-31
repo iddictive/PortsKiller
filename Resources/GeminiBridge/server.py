@@ -41,6 +41,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from own_checkout_evidence import LocalCheckoutVerifier
 from oauth_proxy import OAUTH_PATHS, OAuth21Store, handle_oauth_request, _is_valid_redirect_uri
 from bridge_paths import INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, state_dir, ensure_state_dir, state_file
 from bridge_activity import BridgeActivity, authenticated_identity, eligible_oauth_clients
@@ -859,7 +860,8 @@ class BearerAndOAuthMiddleware:
                 except (ValueError,UnicodeError):
                     raise BoardError("invalid","Invalid board JSON.") from None
                 if isinstance(payload,dict) and isinstance(payload.get("action"),str) and payload.get("action") in {
-                    "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen","comment"
+                    "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen","comment",
+                    "register_project","register_checkout","attach_checkout","unlink_checkout"
                 }:
                     action = payload["action"]
                 # Verify logical host/board identity before mutating the board.
@@ -2259,10 +2261,15 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
     """Build the authenticated ASGI app serving /mcp and built-in OAuth 2.1 endpoints."""
     cfg = config if config is not None else _build_config()
     state_parent = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent
-    board = OWNBoard(state_parent / "own_board.json", forbidden=(cfg["auth_token"],cfg.get("oauth_owner_password",cfg["auth_token"])))
     host_identity = OWNHostIdentity(state_parent / "own_host_identity.json",cfg["auth_token"].encode("utf-8"))
     forbidden_roots=[PROJECT_DIR,*[Path.home()/name for name in (
         ".gemini-remote",".ssh",".config","Library",".gemini",".antigravity",".local",".aws",".gnupg",".Trash")]]
+    checkout_verifier=LocalCheckoutVerifier(approved_roots=cfg["allowed_roots"],
+        forbidden_roots=[*forbidden_roots,state_parent],host_identity=host_identity,
+        installation_key=cfg["auth_token"].encode("utf-8"))
+    board = OWNBoard(state_parent / "own_board.json",
+                    forbidden=(cfg["auth_token"],cfg.get("oauth_owner_password",cfg["auth_token"])),
+                    checkout_verifier=checkout_verifier)
     client_policy=OWNClientPolicy(state_parent / "own_client_policy.json",forbidden_roots=forbidden_roots)
     _legacy_alias(cfg) # reject malformed owner-local compatibility config before launch
     mcp = create_mcp_server(cfg,board,host_identity,client_policy)
