@@ -102,3 +102,10 @@ Opt-in PortsKiller mode: pick an editable AX field with one click, rotate an edi
 - Verify native tab and menu route, exact installed bundle, no-token HTTP rejection, and the same approved clients after a controlled restart. Do not publish the local integration or machine-specific secrets.
 - Connectors is user-independent: saved standard MCP URLs, status and copyable client instructions, managed Mac MCP as a preset, exact OAuth callback registration, and guided setup for a user's own Tailscale account/device. No literal machine domain, real OAuth secret or private path in distributable resources.
 - The Tailscale account login, device authorization and public Funnel consent are explicit user actions. Each Mac needs its own running bridge; a saved remote MCP URL monitors its endpoint but does not imply control of that remote OS.
+
+## PortsKiller-owned MCP storage and live activity
+
+- Move the verified existing bridge and its private state into Application Support/PortsKiller without duplicating credentials. Background launchd service remains under one stable label associated with the app and launches its headless worker, which supervises the actual Python child; closing the control surface must not stop it. Persist connector profiles and access settings as atomic owner-only files, preserve existing projects and general preferences.
+- Turbo adds bounded engineering commands, explicit file/command/browser/AGY capability switches and limits; it never enables unrestricted shell, system-destructive commands, unbounded output or public GUI.
+- Show real authenticated client names (registered/self-reported identity), per-call activity, duration and history; no prompts, paths, parameters or credentials. Make status, activity, settings and setup a coherent native control center, not a long flat form.
+- Acceptance: verify existing OAuth and HTTPS before/after the move, actual tool/telemetry probes, controlled capability denial, private file modes, live native Connectors on the installed build, no new persistent duplicate state or secret copies.

@@ -86,20 +86,92 @@ final class ConnectorProfilesModel: ObservableObject {
     @Published private(set) var notice: String?
 
     private static let defaultsKey = "connectors.userProfiles.v1"
+    private static let storageBudget = 256 * 1024
     private let defaults: UserDefaults
+    let configurationFolder: URL
+    private var storageURL: URL { configurationFolder.appendingPathComponent("connectors.json") }
     private var checkIDs: [UUID: UUID] = [:]
+    private var hasCanonicalStore = false
+    private var storageWritable = true
+    private var canRetireLegacy = false
 
-    init(defaults: UserDefaults = .standard) {
+    /// The only old preference read is the prior non-secret connector list.
+    /// Other AppStorage/UserDefaults preferences and project data are untouched.
+    init(defaults: UserDefaults = .standard,
+         configurationFolder: URL = PortsKillerStorage.configurationDirectory) {
         self.defaults = defaults
-        let stored = defaults.data(forKey: Self.defaultsKey)
-            .flatMap { try? JSONDecoder().decode([ConnectorProfile].self, from: $0) } ?? []
+        self.configurationFolder = configurationFolder
+        let file = configurationFolder.appendingPathComponent("connectors.json")
+        let legacyExists = defaults.object(forKey: Self.defaultsKey) != nil
+        let legacy = defaults.data(forKey: Self.defaultsKey).flatMap(Self.decodeProfiles)
+
+        if PortsKillerStorage.pathExists(file) {
+            if let stored = Self.readProfiles(file) {
+                profiles = stored
+                hasCanonicalStore = true
+                if legacyExists {
+                    if let legacy, legacy == stored || legacy.isEmpty {
+                        defaults.removeObject(forKey: Self.defaultsKey)
+                    } else {
+                        notice = "An older connector list differs from the app configuration. The existing list was preserved."
+                    }
+                }
+            } else {
+                profiles = legacy ?? []
+                storageWritable = false
+                notice = "Connector configuration could not be read safely. Existing data was left untouched."
+            }
+        } else if legacyExists {
+            guard let legacy else {
+                profiles = []
+                storageWritable = false
+                notice = "The previous connector list could not be migrated. Existing preferences were left untouched."
+                return
+            }
+            profiles = legacy
+            canRetireLegacy = true
+            if Self.writeProfiles(legacy, folder: configurationFolder, file: file) {
+                hasCanonicalStore = true
+                defaults.removeObject(forKey: Self.defaultsKey)
+                canRetireLegacy = false
+            } else {
+                notice = "Connector migration could not be saved. The previous list is still available."
+            }
+        } else {
+            // A fresh install writes nothing until the user saves a profile.
+            profiles = []
+        }
+    }
+
+    private static func decodeProfiles(_ data: Data) -> [ConnectorProfile]? {
+        guard data.count <= storageBudget,
+              let values = try? JSONDecoder().decode([ConnectorProfile].self, from: data),
+              values.count <= 64 else { return nil }
         var seenIDs = Set<UUID>()
         var seenURLs = Set<String>()
-        profiles = stored.prefix(64).filter {
-            Self.validName($0.name) != nil &&
-            ConnectorProfile.validatedURL($0.url.absoluteString) != nil &&
-            seenIDs.insert($0.id).inserted && seenURLs.insert($0.url.absoluteString).inserted
+        for value in values {
+            guard validName(value.name) == value.name,
+                  ConnectorProfile.validatedURL(value.url.absoluteString) != nil,
+                  seenIDs.insert(value.id).inserted,
+                  seenURLs.insert(value.url.absoluteString).inserted else { return nil }
         }
+        return values
+    }
+
+    private static func readProfiles(_ file: URL) -> [ConnectorProfile]? {
+        PortsKillerStorage.readPrivateFile(file, maxBytes: storageBudget, requirePrivateParent: true)
+            .flatMap(decodeProfiles)
+    }
+
+    private static func writeProfiles(_ values: [ConnectorProfile], folder: URL, file: URL) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(values), data.count <= storageBudget,
+              PortsKillerStorage.ensurePrivateDirectory(folder),
+              PortsKillerStorage.atomicPrivateWrite(data, to: file),
+              let readback = PortsKillerStorage.readPrivateFile(file, maxBytes: storageBudget, requirePrivateParent: true),
+              readback == data else { return false }
+        return true
     }
 
     @discardableResult
@@ -169,11 +241,25 @@ final class ConnectorProfilesModel: ObservableObject {
     }
 
     private func persist(_ value: [ConnectorProfile]) -> Bool {
-        guard let data = try? JSONEncoder().encode(value) else {
-            notice = "Could not save connector profiles."
+        guard storageWritable else {
+            notice = "The connector configuration is read-only because its existing data could not be verified."
             return false
         }
-        defaults.set(data, forKey: Self.defaultsKey)
+        if hasCanonicalStore || PortsKillerStorage.pathExists(storageURL) {
+            guard let current = Self.readProfiles(storageURL), current == profiles else {
+                notice = "The connector configuration changed outside PortsKiller. Reopen the app before editing."
+                return false
+            }
+        }
+        guard Self.writeProfiles(value, folder: configurationFolder, file: storageURL) else {
+            notice = "Could not securely save connector profiles. Existing data was preserved."
+            return false
+        }
+        hasCanonicalStore = true
+        if canRetireLegacy {
+            defaults.removeObject(forKey: Self.defaultsKey)
+            canRetireLegacy = false
+        }
         profiles = value
         return true
     }

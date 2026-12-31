@@ -4,6 +4,7 @@ import SwiftUI
 private typealias SetupState<Value> = SwiftUI.State<Value>
 
 struct ConnectorSetupView: View {
+    var openPermissions: (() -> Void)? = nil
     @StateObject private var model = ConnectorSetupModel()
     @ObservedObject private var bridge = GeminiBridgeModel.shared
     @SetupState private var confirmFunnel = false
@@ -15,23 +16,43 @@ struct ConnectorSetupView: View {
     }
     private var publicReady: Bool { bridge.snapshot.state == .healthy && bridge.snapshot.publicURL != nil }
     private var verifiedInstall: Bool { bridge.snapshot.installationPresent }
+    private var clientReady: Bool { publicReady && (bridge.snapshot.approvedClientCount ?? 0) > 0 }
+    private var completedSteps: Int { [state.tailscaleOnline, localReady, publicReady, clientReady].filter { $0 }.count }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Connect a Mac")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.inkPrimary)
-                    Text("Tailscale → local bridge → your MCP client")
-                        .font(.system(size: 12))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                }
-                Spacer(minLength: 8)
-                action("Check", symbol: "arrow.clockwise", disabled: model.isBusy) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 9) {
+                Image(systemName: completedSteps == 4 ? "checkmark.circle.fill" : "arrow.triangle.branch")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(completedSteps == 4 ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
+                    .accessibilityHidden(true)
+                Text(completedSteps == 4 ? "Setup complete" : "Share this Mac")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                Text("\(completedSteps)/4")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .accessibilityLabel("\(completedSteps) of 4 steps complete")
+                Spacer(minLength: 4)
+                Button {
                     Task { await model.refresh(); await bridge.refresh() }
+                } label: {
+                    Group {
+                        if model.isBusy { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium)) }
+                    }
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .frame(width: 29, height: 28)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
+                .accessibilityLabel("Check setup")
+                .help("Check setup")
+                .disabled(model.isBusy)
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
             if let operation = model.operation {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -61,21 +82,29 @@ struct ConnectorSetupView: View {
                     detail(state.localDevice.map { "\($0) connected to your tailnet" } ?? "This Mac is connected.")
                     action("Manage / add devices", symbol: "desktopcomputer") { open("https://login.tailscale.com/admin/machines") }
                     if !state.devices.isEmpty {
-                        VStack(alignment: .leading, spacing: 7) {
-                            ForEach(state.devices) { device in
-                                HStack(spacing: 7) {
-                                    Circle().fill(device.online ? WorkspaceStyle.positive : WorkspaceStyle.subtleInk)
-                                        .frame(width: 6, height: 6)
-                                    Text(verbatim: device.name).lineLimit(1).font(.system(size: 11.5))
-                                    Spacer(minLength: 4)
-                                    Text(device.online ? "Online" : "Offline")
-                                        .font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(state.devices) { device in
+                                    HStack(spacing: 7) {
+                                        Image(systemName: device.online ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(device.online ? WorkspaceStyle.positive : WorkspaceStyle.subtleInk)
+                                            .accessibilityHidden(true)
+                                        Text(verbatim: device.name).lineLimit(1).font(.system(size: 11.5))
+                                        Spacer(minLength: 4)
+                                        Text(device.online ? "Online" : "Offline")
+                                            .font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+                                    }
                                 }
                             }
+                            .padding(.top, 5)
+                            .foregroundStyle(WorkspaceStyle.inkPrimary)
+                            detail("Install Tailscale and PortsKiller on another Mac to manage its own bridge.")
+                        } label: {
+                            Text("Devices (\(state.devices.count))")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(WorkspaceStyle.inkPrimary)
                         }
-                        .foregroundStyle(WorkspaceStyle.inkPrimary)
-                        .padding(.vertical, 4)
-                        detail("Install Tailscale and PortsKiller on another Mac to manage its own bridge.")
                     }
                 }
             }
@@ -89,7 +118,7 @@ struct ConnectorSetupView: View {
                         Task { await bridge.start(); await model.refresh() }
                     }
                 } else {
-                    detail("Installs a private, per-user bridge and creates local OAuth credentials. Existing installations are not overwritten.")
+                    detail("Installs a private bridge and creates local OAuth credentials. Existing installations stay untouched.")
                     if state.checked && !state.pythonAvailable {
                         action("Install Python 3.10+", symbol: "arrow.up.right.square") { open("https://www.python.org/downloads/macos/") }
                     }
@@ -136,23 +165,31 @@ struct ConnectorSetupView: View {
                 }
             }
 
-            step(number: 4, title: "Connect your MCP client", complete: publicReady && (bridge.snapshot.approvedClientCount ?? 0) > 0) {
-                detail("Add the copied MCP URL in your client and complete its OAuth prompt. Set exact redirect URLs in bridge Settings for clients that require their own callbacks.")
+            step(number: 4, title: "MCP client authorization", complete: clientReady) {
+                if !clientReady {
+                    detail("Add the URL in your client and complete OAuth. For custom callbacks, open Permissions.")
+                }
                 if let url = bridge.snapshot.publicURL, publicReady {
-                    action("Copy URL & open Gemini", symbol: "arrow.up.right.square") {
-                        copy(url.absoluteString)
-                        open("https://gemini.google.com/customize/connectors")
-                    }
-                    action("Copy Codex command", symbol: "terminal") {
-                        ConnectorCommandCopy.copyCodex(url: url, name: "mac-mcp", requiresOAuth: true)
-                    }
-                    if let folder = bridge.snapshot.configurationFolder {
-                        Button("Reveal local credential file") {
-                            NSWorkspace.shared.activateFileViewerSelecting([folder.appendingPathComponent(".env")])
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            clientActions(url)
                         }
-                        .font(.system(size: 11.5))
-                        .buttonStyle(.link)
-                        .help("Opens Finder. The app never displays or copies the owner credential.")
+                        VStack(alignment: .leading, spacing: 6) {
+                            clientActions(url)
+                        }
+                    }
+                    if let folder = bridge.snapshot.stateFolder {
+                        Button {
+                            NSWorkspace.shared.open(folder)
+                        } label: {
+                            Label("Open Storage", systemImage: "folder")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .frame(height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
+                        .help("Opens the private state folder in Finder. Credentials are not displayed.")
                     }
                     if let count = bridge.snapshot.approvedClientCount, count > 0 {
                         detail("\(count) approved OAuth \(count == 1 ? "client" : "clients")")
@@ -174,19 +211,33 @@ struct ConnectorSetupView: View {
     }
 
     private func step<Content: View>(number: Int, title: String, complete: Bool, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: complete ? "checkmark.circle.fill" : "\(number).circle")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(complete ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
-                    .accessibilityHidden(true)
-                Text(title).font(.system(size: 13, weight: .semibold))
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: complete ? "checkmark.circle.fill" : "\(number).circle")
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(complete ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
-                Spacer(minLength: 3)
+                    .accessibilityAddTraits(.isHeader)
+                content()
             }
-            content()
-                .padding(.leading, 23)
-            Rectangle().fill(WorkspaceStyle.hairline).frame(height: 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 5)
+    }
+
+    @ViewBuilder
+    private func clientActions(_ url: URL) -> some View {
+        action("Gemini", symbol: "arrow.up.right.square") {
+            copy(url.absoluteString)
+            open("https://gemini.google.com/customize/connectors")
+        }
+        .help("Copy URL and open Gemini connectors")
+        action("Copy Codex command", symbol: "terminal") {
+            ConnectorCommandCopy.copyCodex(url: url, name: "mac-mcp", requiresOAuth: true)
         }
     }
 
@@ -203,8 +254,8 @@ struct ConnectorSetupView: View {
                 Text(title).font(.system(size: 12, weight: .medium))
             }
             .foregroundStyle(disabled ? WorkspaceStyle.disabledInk : WorkspaceStyle.inkPrimary)
-            .padding(.horizontal, 11)
-            .frame(height: 30)
+            .padding(.horizontal, 9)
+            .frame(height: 28)
             .contentShape(Rectangle())
         }
         .buttonStyle(WorkspaceButton(restingFill: true))

@@ -116,6 +116,22 @@ class GeminiMacMcpTests(unittest.TestCase):
             "git_status_cwd": "",
             "agy_bin": str(self.fake_agy),
         }
+        test_name = self._testMethodName
+        if test_name == "test_default_trash_permission_denied_preserves_file":
+            self.config.pop("trash_dir")
+        if test_name.startswith(("test_turbo_", "test_capability_")):
+            self.config["command_profile"] = "turbo"
+        if test_name == "test_turbo_commands_and_limits":
+            self.config.update(max_output_bytes=1024, max_file_read_bytes=1024, max_command_timeout=1)
+        if test_name.startswith("test_capability_"):
+            caps = {key: True for key in server.CAPABILITY_KEYS}
+            if test_name == "test_capability_read_denied":
+                caps["file_read"] = False
+            elif test_name == "test_capability_write_denied":
+                caps["file_write"] = False
+            elif test_name == "test_capability_commands_browser_trash_denied":
+                caps.update(commands=False, browser=False, trash=False)
+            self.config["capabilities"] = caps
         self.app, _ = server.build_app(self.config)
         uv_cfg = uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="error")
         self.uv_server = uvicorn.Server(uv_cfg)
@@ -460,6 +476,23 @@ class GeminiMacMcpTests(unittest.TestCase):
         self.assertFalse(self._call_tool("move_to_trash", {"path": "dir"})["ok"])
         self.assertTrue((self.root / "dir").is_dir())
 
+    def test_default_trash_permission_denied_preserves_file(self) -> None:
+        from unittest.mock import patch
+        src = self.root / "permission-fixture.txt"
+        src.write_text("fixture remains untouched")
+        real_mkdir = Path.mkdir
+        def deny_system_trash(path, *args, **kwargs):
+            if path == Path.home() / ".Trash":
+                raise PermissionError(1, "Operation not permitted")
+            return real_mkdir(path, *args, **kwargs)
+        # Never open or write the real user's Trash during tests.
+        with patch.object(Path, "mkdir", deny_system_trash):
+            result = self._call_tool("move_to_trash", {"path": str(src)})
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["permission_denied"])
+        self.assertEqual(result["destination_type"], "macos_trash")
+        self.assertEqual(src.read_text(), "fixture remains untouched")
+
     def test_workspace_command_profile(self) -> None:
         for cmd in ("mkdir demo", "touch demo/x.txt", "cp demo/x.txt demo/y.txt", "mv demo/y.txt demo/z.txt"):
             self.assertTrue(self._call_tool("run_command", {"cmd": cmd})["ok"], cmd)
@@ -480,6 +513,84 @@ class GeminiMacMcpTests(unittest.TestCase):
         self.assertEqual(literal["stdout"].strip(), "marker; touch should_not_exist")
         self.assertFalse((self.root / "should_not_exist").exists())
 
+
+    def test_turbo_commands_and_limits(self) -> None:
+        a, b = self.root / "one.txt", self.root / "two.txt"
+        a.write_text("z\na\na\n")
+        b.write_text("z\nb\n")
+        def cmd(command):
+            result = self._call_tool("run_command", {"cmd": command})
+            self.assertTrue(result["ok"], result)
+            return result
+        st = json.loads(cmd("stat one.txt")["stdout"])
+        self.assertEqual(st["size_bytes"], a.stat().st_size)
+        self.assertEqual(cmd("sha256 one.txt")["stdout"].strip(), hashlib.sha256(a.read_bytes()).hexdigest())
+        self.assertEqual(cmd("sort one.txt")["stdout"], "a\na\nz\n")
+        self.assertEqual(cmd("uniq one.txt")["stdout"], "z\na\n")
+        self.assertIn("+b", cmd("diff one.txt two.txt")["stdout"])
+        self.assertTrue(cmd("touch writable.txt")["ok"])
+        for command in ("stat -f one.txt", "sha256 ../outside/secret.txt", "sort one.txt two.txt",
+                        "diff one.txt", "uniq one.txt | cat", "python3 -c 'print(42)'"):
+            self.assertFalse(self._call_tool("run_command", {"cmd": command})["ok"], command)
+        (self.root / "big.txt").write_text("A" * 1025)
+        self.assertFalse(self._call_tool("run_command", {"cmd": "sha256 big.txt"})["ok"])
+        result = self._call_tool("run_command", {"cmd": "sleep 2", "timeout_sec": 12})
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["timed_out"], result)
+        result = cmd("echo " + "B"*2048)
+        self.assertTrue(result["truncated"])
+        batch = self._call_tool("batch_commands", {"commands": ["echo " + "B"*700, "echo " + "C"*700]})
+        self.assertTrue(batch["ok"], batch)
+        self.assertLessEqual(sum(len(r["stdout"].encode()) + len(r["stderr"].encode()) for r in batch["results"]), 1024)
+
+    def test_capability_read_denied(self) -> None:
+        f = self.root / "file.txt"
+        f.write_text("secret fixture")
+        for name, args in (
+            ("read_file", {"path": f.name}), ("list_dir", {"path": "."}), ("search_files", {"query": "secret"}),
+            ("edit_file", {"paths": [f.name], "search": "secret", "replacement": "changed"}),
+            ("agy_run", {"prompt": "fixture"}), ("agy_usage", {}),
+        ):
+            self.assertFalse(self._call_tool(name, args)["ok"], name)
+        for command in ("cat file.txt", "ls", "head file.txt", "tail file.txt", "wc file.txt",
+                        "cp file.txt copy.txt", "mv file.txt move.txt", "stat file.txt", "sha256 file.txt",
+                        "sort file.txt", "uniq file.txt", "diff file.txt file.txt"):
+            self.assertFalse(self._call_tool("run_command", {"cmd": command})["ok"], command)
+        self.assertTrue(self._call_tool("write_file", {"path": "new.txt", "content": "allowed"})["ok"])
+        self.assertEqual(f.read_text(), "secret fixture")
+        self.assertFalse((self.root / "copy.txt").exists())
+        self.assertFalse((self.root / "move.txt").exists())
+
+    def test_capability_write_denied(self) -> None:
+        f = self.root / "file.txt"
+        f.write_text("fixture")
+        for name, args in (
+            ("write_file", {"path": f.name, "content": "changed"}),
+            ("edit_file", {"paths": [f.name], "search": "fixture", "replacement": "changed", "dry_run": False}),
+            ("move_to_trash", {"path": f.name}), ("agy_usage", {}),
+        ):
+            self.assertFalse(self._call_tool(name, args)["ok"], name)
+        for command in ("touch new.txt", "mkdir newdir", "cp file.txt copy.txt", "mv file.txt move.txt"):
+            self.assertFalse(self._call_tool("run_command", {"cmd": command})["ok"], command)
+        self.assertTrue(self._call_tool("read_file", {"path": f.name})["ok"])
+        self.assertTrue(self._call_tool("run_command", {"cmd": "sha256 file.txt"})["ok"])
+        self.assertEqual(f.read_text(), "fixture")
+        self.assertEqual(list(self.trash_dir.iterdir()), [])
+
+    def test_capability_commands_browser_trash_denied(self) -> None:
+        f = self.root / "file.txt"
+        f.write_text("fixture")
+        for name, args in (
+            ("run_command", {"cmd": "echo not run"}), ("batch_commands", {"commands": ["echo not run"]}),
+            ("system_status", {}), ("agy_usage", {}),
+            ("run_isolated_browser", {"url": "https://example.com"}), ("move_to_trash", {"path": f.name}),
+        ):
+            self.assertFalse(self._call_tool(name, args)["ok"], name)
+        self.assertTrue(self._call_tool("read_file", {"path": f.name})["ok"])
+        self.assertTrue(self._call_tool("write_file", {"path": f.name, "content": "allowed"})["ok"])
+        self.assertEqual(f.read_text(), "allowed")
+        self.assertEqual(list(self.trash_dir.iterdir()), [])
+
     def test_runtime_settings_unknown_keys_and_private_mode(self) -> None:
         from unittest.mock import patch
         runtime = self.outside / "runtime.json"
@@ -488,6 +599,20 @@ class GeminiMacMcpTests(unittest.TestCase):
         runtime.chmod(0o600)
         with patch.object(server, "RUNTIME_SETTINGS", runtime):
             self.assertEqual(server._read_runtime_settings(), good)
+            caps = {key: True for key in server.CAPABILITY_KEYS}
+            expanded = {**good, "capabilities": caps, "command_profile": "turbo", "max_command_timeout": 1,
+                        "max_output_bytes": 1024, "max_file_read_bytes": 10_000_000}
+            runtime.write_text(json.dumps(expanded))
+            self.assertEqual(server._read_runtime_settings(), expanded)
+            for invalid in ({"capabilities": None}, {"capabilities": {"commands": True}},
+                            {"capabilities": {**caps, "admin": True}}, {"capabilities": {**caps, "file_read": 1}},
+                            {"max_command_timeout": 0}, {"max_command_timeout": True}, {"max_command_timeout": 601},
+                            {"max_output_bytes": 1023}, {"max_output_bytes": 1_000_001},
+                            {"max_file_read_bytes": 10_000_001}, {"max_file_read_bytes": 1023},
+                            {"max_file_read_bytes": "1024"}):
+                runtime.write_text(json.dumps({**good, **invalid}))
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    server._read_runtime_settings()
             callbacks = {**good, "oauth_redirect_uris": [self.custom_callback, "https://client.example.org/oauth/callback"]}
             runtime.write_text(json.dumps(callbacks))
             self.assertEqual(server._read_runtime_settings(), callbacks)

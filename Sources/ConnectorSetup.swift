@@ -31,6 +31,7 @@ final class ConnectorSetupModel: ObservableObject {
     var isBusy: Bool { operation != nil }
     private var checking = false
     var installFolder: URL { service.installFolder }
+    var stateFolder: URL { service.stateFolder }
 
     func refresh() async {
         guard !checking, !isBusy else { return }
@@ -88,13 +89,13 @@ final class ConnectorSetupModel: ObservableObject {
 private struct ConnectorSetupRuntime: Sendable {
     static let label = "com.iddictive.gemini-mac-mcp"
     static let localOrigin = "http://127.0.0.1:8787"
-    static let files = [".env.example", "server.py", "oauth_proxy.py", "browser_helper.py",
-                        "scoped_edit_helper.py", "requirements.txt", "setup.sh", "install-launchagent.sh", "test_server.py"]
+    static let files = [".env.example", "bridge_paths.py", "bridge_activity.py", "server.py", "oauth_proxy.py", "browser_helper.py",
+                        "scoped_edit_helper.py", "requirements.txt", "setup.sh", "install-launchagent.sh", "test_server.py", "test_bridge_activity.py", "start.sh", "README.md"]
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var resourceFolder: URL? { Bundle.main.resourceURL?.appendingPathComponent("GeminiBridge", isDirectory: true) }
-    var installFolder: URL {
-        home.appendingPathComponent("Library/Application Support/PortsKiller/gemini-mac-mcp", isDirectory: true)
-    }
+    var installFolder: URL { PortsKillerStorage.bridgeDirectory }
+    var stateFolder: URL { PortsKillerStorage.macMCPStateDirectory }
+    private var legacyStateFolder: URL { PortsKillerStorage.legacyMacMCPStateDirectory }
     private var plist: URL { home.appendingPathComponent("Library/LaunchAgents/\(Self.label).plist") }
     private var target: String { "gui/\(getuid())/\(Self.label)" }
     private var tailscale: String? {
@@ -245,7 +246,12 @@ private struct ConnectorSetupRuntime: Sendable {
         guard let python else { return "Install Python 3.10 or newer before continuing." }
         let folder = installFolder.standardizedFileURL
         let marker = folder.appendingPathComponent(".portskiller-install")
-        let state = home.appendingPathComponent(".gemini-remote", isDirectory: true)
+        let state = stateFolder.standardizedFileURL
+        // A previous install may own grants and audit state even when its agent
+        // is no longer loaded. Never hide or replace legacy state during setup.
+        guard lstat(legacyStateFolder.path, &info) != 0, errno == ENOENT else {
+            return "Legacy bridge state was found. Migrate or verify that installation before creating a new one."
+        }
         let existing = lstat(folder.path, &info) == 0
         do {
             if existing {
@@ -275,8 +281,17 @@ private struct ConnectorSetupRuntime: Sendable {
                 try Data("PortsKiller bridge setup\n".utf8).write(to: marker, options: .withoutOverwriting)
                 try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
             }
+            // A partial setup may have created private state. Reuse only a
+            // real user-owned 0700 directory, never a linked or untrusted path.
+            if lstat(state.path, &info) == 0 {
+                guard PortsKillerStorage.isPrivateDirectory(state) else {
+                    return "The PortsKiller bridge state directory is not private or uses a symbolic link."
+                }
+            } else if errno != ENOENT {
+                return "The PortsKiller state directory could not be verified."
+            }
             // Never follow symlinks to existing user credentials or Python env.
-            for url in [state, folder.appendingPathComponent(".venv"), folder.appendingPathComponent(".env")] {
+            for url in [folder.appendingPathComponent(".venv"), folder.appendingPathComponent(".env")] {
                 if lstat(url.path, &info) == 0 {
                     guard info.st_uid == getuid(), info.st_mode & S_IFMT != S_IFLNK else {
                         return "A setup path is not user-owned or is a symbolic link."
@@ -297,12 +312,23 @@ private struct ConnectorSetupRuntime: Sendable {
             let tests = Self.run(folder.appendingPathComponent(".venv/bin/python").path,
                                  [folder.appendingPathComponent("test_server.py").path], timeout: 120, capture: false)
             guard tests.status == 0 else { return "Bridge self-tests failed. The local service was not started." }
+            let telemetryTests = Self.run(folder.appendingPathComponent(".venv/bin/python").path,
+                                          [folder.appendingPathComponent("test_bridge_activity.py").path], timeout: 120, capture: false)
+            guard telemetryTests.status == 0 else { return "Bridge activity self-tests failed. The local service was not started." }
             guard lstat(plist.path, &info) != 0, errno == ENOENT,
                   Self.run("/bin/launchctl", ["print", target], timeout: 3).status == 113 else {
                 return "A bridge service appeared during setup. It was not overwritten."
             }
+            guard let appExecutable = Bundle.main.executableURL?.standardizedFileURL,
+                  Bundle.main.bundleURL.pathExtension == "app",
+                  appExecutable.path.hasPrefix(Bundle.main.bundleURL.standardizedFileURL.path + "/Contents/MacOS/"),
+                  fm.isExecutableFile(atPath: appExecutable.path),
+                  GeminiBridgeRuntime.verifiedWorkerExecutable(appExecutable.path) else {
+                return "Open the installed PortsKiller application before installing the background worker."
+            }
             let launcher = Self.run("/bin/bash", [folder.appendingPathComponent("install-launchagent.sh").path],
-                                    timeout: 20, capture: false)
+                                    timeout: 20, capture: false,
+                                    extraEnvironment: ["PORTSKILLER_APP_EXECUTABLE": appExecutable.path])
             guard launcher.status == 0 else { return "Dependency setup succeeded, but LaunchAgent installation failed." }
             return nil
         } catch { return "Could not securely install bridge files. No credentials were displayed." }
@@ -405,30 +431,7 @@ private struct ConnectorSetupRuntime: Sendable {
     }
 
     private func verifyInstallation(_ folder: URL) -> Bool {
-        var info = stat()
-        guard lstat(plist.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(), info.st_nlink == 1, info.st_mode & 0o077 == 0, info.st_size <= 65_536,
-              let data = try? Data(contentsOf: plist),
-              let object = try? PropertyListSerialization.propertyList(from: data, format: nil),
-              let config = object as? [String: Any], config["Label"] as? String == Self.label,
-              config["WorkingDirectory"] as? String == folder.path,
-              config["ProgramArguments"] as? [String] == [folder.appendingPathComponent(".venv/bin/python").path, folder.appendingPathComponent("server.py").path],
-              folder.lastPathComponent == "gemini-mac-mcp", folder.resolvingSymlinksInPath().path == folder.path,
-              folder.path.hasPrefix(home.resolvingSymlinksInPath().path + "/") else { return false }
-        let loaded = Self.run("/bin/launchctl", ["list", Self.label], timeout: 3)
-        guard loaded.status == 0, let text = String(data: loaded.data, encoding: .utf8) else { return false }
-        let rows = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-        guard rows.contains("\"Program\" = \"\(folder.appendingPathComponent(".venv/bin/python").path)\";"),
-              let start = rows.firstIndex(of: "\"ProgramArguments\" = ("),
-              let end = rows.indices.dropFirst(start + 1).first(where: { rows[$0] == ");" }),
-              Array(rows[(start + 1)..<end]) == [folder.appendingPathComponent(".venv/bin/python").path, folder.appendingPathComponent("server.py").path].map({ "\"\($0)\";" }),
-              let pidRow = rows.first(where: { $0.hasPrefix("\"PID\" = ") }),
-              let pid = Int32(pidRow.dropFirst("\"PID\" = ".count).trimmingCharacters(in: CharacterSet(charactersIn: " ;\""))),
-              pid > 1 else { return false }
-        let listener = Self.run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP:8787", "-sTCP:LISTEN", "-Fn"], timeout: 3)
-        guard listener.status == 0, let result = String(data: listener.data, encoding: .utf8) else { return false }
-        let names = result.split(separator: "\n").filter { $0.hasPrefix("n") }
-        return !names.isEmpty && names.allSatisfy { $0 == "n127.0.0.1:8787" }
+        GeminiBridgeRuntime().verifiesRunningListener(in: folder)
     }
 
     /// Rewrite only the public-base and allowed-hosts lines without interpreting

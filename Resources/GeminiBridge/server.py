@@ -20,6 +20,7 @@ from contextlib import contextmanager
 import stat
 import fnmatch
 import difflib
+import hashlib
 import threading
 from urllib.parse import urlsplit
 import signal
@@ -39,6 +40,8 @@ from starlette.requests import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from oauth_proxy import OAUTH_PATHS, OAuth21Store, handle_oauth_request, _is_valid_redirect_uri
+from bridge_paths import INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, state_dir, ensure_state_dir, state_file
+from bridge_activity import BridgeActivity
 
 try:
     import psutil  # type: ignore
@@ -51,7 +54,7 @@ except ImportError:
     Image = None
 
 PROJECT_DIR = Path(__file__).resolve().parent
-load_dotenv(PROJECT_DIR / ".env")
+
 
 WEAK_TOKEN_VALUES = {
     "changeme",
@@ -110,13 +113,25 @@ def validate_auth_token(token: str | None) -> str:
     return cleaned
 
 
-RUNTIME_SETTINGS = Path.home() / ".gemini-remote" / "runtime_settings.json"
-COMMAND_PROFILES = {"restricted", "workspace"}
+RUNTIME_SETTINGS = STATE_DIR / "runtime_settings.json"
+COMMAND_PROFILES = {"restricted", "workspace", "turbo"}
+CAPABILITY_KEYS = {"file_read", "file_write", "trash", "commands", "browser"}
+LIMIT_RANGES = {"max_command_timeout": (1,600), "max_output_bytes": (1024,1_000_000),
+                "max_file_read_bytes": (1024,10_000_000)}
+
+
+def _validated_capabilities(value):
+    if value is None:
+        return {key: True for key in CAPABILITY_KEYS}
+    if not isinstance(value, dict) or set(value) != CAPABILITY_KEYS or any(type(v) is not bool for v in value.values()):
+        raise ValueError("Capabilities must contain exact boolean file_read,file_write,trash,commands,browser keys.")
+    return value.copy()
+
 PRIVATE_NAMES = {".git", ".env", ".ssh", ".gemini-remote", ".antigravity", ".gemini",
                  ".npmrc", ".netrc", ".aws", ".gnupg", ".config", ".local", ".venv",
-                 ".git-credentials", "credentials", "secrets", "tokens", "node_modules"}
+                 ".git-credentials", "credentials", "secrets", "tokens", "node_modules", "macmcpstate"}
 BRIDGE_READABLE = {"README.md", "requirements.txt", "server.py", "browser_helper.py",
-                   "oauth_proxy.py", "test_server.py", "setup.sh", "start.sh", "scoped_edit_helper.py"}
+                   "oauth_proxy.py", "test_server.py", "setup.sh", "start.sh", "scoped_edit_helper.py", "bridge_paths.py", "bridge_activity.py", "install-launchagent.sh"}
 MUTATION_LOCK = threading.RLock()
 
 
@@ -137,9 +152,16 @@ def _read_runtime_settings() -> dict[str, Any]:
     except (ValueError, UnicodeError) as exc:
         raise ValueError("Invalid runtime_settings.json.") from exc
     required = {"allowed_roots", "command_profile", "agy_enabled"}
-    optional = {"oauth_redirect_uris"}
+    optional = {"oauth_redirect_uris","capabilities",*LIMIT_RANGES.keys()}
     if not isinstance(obj, dict) or not required <= set(obj) or set(obj) - required - optional:
         raise ValueError("Invalid runtime settings keys.")
+    if "capabilities" in obj:
+        if obj["capabilities"] is None:
+            raise ValueError("Capabilities cannot be null.")
+        _validated_capabilities(obj["capabilities"])
+    for limit,(low,high) in LIMIT_RANGES.items():
+        if limit in obj and (type(obj[limit]) is not int or not low <= obj[limit] <= high):
+            raise ValueError(f"Invalid {limit}.")
     if "oauth_redirect_uris" in obj:
         redirects = obj["oauth_redirect_uris"]
         if not isinstance(redirects, list) or len(redirects) > 32 or any(not _is_valid_redirect_uri(uri) or "?" in uri for uri in redirects):
@@ -205,13 +227,16 @@ def _parse_allowed_hosts() -> list[str]:
 
 
 def _build_config() -> dict[str, Any]:
+    env_path = PROJECT_DIR / ".env"
+    if env_path.exists() or env_path.is_symlink():
+        st = env_path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600:
+            raise ValueError("Bridge .env must be an owner-only regular file (0600).")
+        load_dotenv(env_path)
+    ensure_state_dir()
     token = validate_auth_token(os.getenv("MCP_AUTH_TOKEN"))
-    audit_path = Path(
-        os.getenv("AUDIT_LOG_PATH", "~/.gemini-remote/audit.jsonl")
-    ).expanduser()
-    oauth_state_path = Path(
-        os.getenv("OAUTH_STATE_PATH", "~/.gemini-remote/oauth_state.json")
-    ).expanduser()
+    audit_path = state_file("AUDIT_LOG_PATH", "audit.jsonl")
+    oauth_state_path = state_file("OAUTH_STATE_PATH", "oauth_state.json")
     owner_password = validate_auth_token(os.getenv("OAUTH_OWNER_PASSWORD"))
     if owner_password == token:
         raise ValueError("OAuth owner secret must differ from MCP token.")
@@ -253,11 +278,11 @@ def _build_config() -> dict[str, Any]:
         "port": port,
         "allowed_roots": roots,
         "allowed_hosts": hosts,
-        "max_output_bytes": _env_int("MAX_OUTPUT_BYTES", 65536, minimum=1024, maximum=5_000_000),
-        "max_file_read_bytes": _env_int(
+        "max_output_bytes": runtime.get("max_output_bytes", _env_int("MAX_OUTPUT_BYTES", 65536, minimum=1024, maximum=1_000_000)),
+        "max_file_read_bytes": runtime.get("max_file_read_bytes", _env_int(
             "MAX_FILE_READ_BYTES", 262144, minimum=1024, maximum=10_000_000
-        ),
-        "max_command_timeout": _env_int("MAX_COMMAND_TIMEOUT", 120, minimum=1, maximum=600),
+        )),
+        "max_command_timeout": runtime.get("max_command_timeout", _env_int("MAX_COMMAND_TIMEOUT", 120, minimum=1, maximum=600)),
         "enable_gui": _env_bool("ENABLE_GUI", False),
         "stateless_http": _env_bool("MCP_STATELESS", True),
         "healthz_public": _env_bool("HEALTHZ_PUBLIC", False),
@@ -269,6 +294,7 @@ def _build_config() -> dict[str, Any]:
         "agy_enable_remote": runtime.get("agy_enabled", _env_bool("AGY_ENABLE_REMOTE", False)),
         "agy_enabled": runtime.get("agy_enabled", True),
         "command_profile": command_profile,
+        "capabilities": _validated_capabilities(runtime.get("capabilities")),
         "require_explicit_agy_cwd": True,
     }
 
@@ -564,6 +590,7 @@ class BearerAndOAuthMiddleware:
         healthz_public: bool = False,
         allowed_hosts: list[str] | None = None,
         public_base_url: str = "",
+        activity: BridgeActivity | None = None,
     ) -> None:
         self.app = app
         self.oauth_store = oauth_store
@@ -571,6 +598,7 @@ class BearerAndOAuthMiddleware:
         self._healthz_public = healthz_public
         self._allowed_hosts = allowed_hosts or ["127.0.0.1:*", "localhost:*"]
         self._public_base_url = public_base_url
+        self.activity = activity
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -624,7 +652,10 @@ class BearerAndOAuthMiddleware:
             await self._send_401(send, "Invalid or expired Bearer token", base)
             return
 
-        await self.app(scope, receive, send)
+        if path == "/mcp" and self.activity is not None:
+            await self.activity.observe(self.app, scope, receive, send, self.oauth_store, provided)
+        else:
+            await self.app(scope, receive, send)
 
     async def _send_401(self, send: Send, message: str, base_url: str) -> None:
         if self.oauth_enabled:
@@ -690,6 +721,18 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     if command_profile not in COMMAND_PROFILES:
         raise ValueError("Invalid command_profile.")
     trash_dir = Path(config.get("trash_dir", Path.home() / ".Trash")).expanduser()
+    capabilities = _validated_capabilities(config.get("capabilities"))
+
+    def _permit(*keys):
+        if not all(capabilities[key] for key in keys):
+            raise PermissionError("Tool disabled by owner capability settings.")
+
+    def _disabled(*keys):
+        return not all(capabilities[key] for key in keys)
+
+    def _capability_error():
+        return {"ok":False,"error":"Tool disabled by owner capability settings.","exit_code":2}
+
 
     agy_slots = asyncio.Semaphore(1)
     browser_slots = asyncio.Semaphore(1)
@@ -751,7 +794,7 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
         return resolved
 
     def _agy_policy_flags(mode, workspace):
-        private = [PROJECT_DIR, Path.home() / ".gemini-remote", Path.home() / ".ssh",
+        private = [PROJECT_DIR, INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, Path.home() / ".ssh",
                    Path.home() / ".gemini", Path.home() / ".antigravity",
                    Path.home() / ".config", Path.home() / ".aws", Path.home() / ".gnupg",
                    Path.home() / "Library", workspace / ".git", workspace / ".env", workspace / ".npmrc", workspace / ".ssh"]
@@ -785,7 +828,7 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                 "--settings", json.dumps(settings, separators=(",", ":")), f"--mode={mode}"]
 
     def _agy_allowed():
-        return config.get("agy_enabled", True) and (not config.get("public_base_url", "").startswith("https://") or config.get("agy_enable_remote", False))
+        return not _disabled("file_read","file_write","commands") and config.get("agy_enabled", True) and (not config.get("public_base_url", "").startswith("https://") or config.get("agy_enable_remote", False))
 
     def _agy_workspace(cwd):
         if config.get("require_explicit_agy_cwd") and not cwd:
@@ -925,6 +968,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     async def agy_usage() -> dict[str, Any]:
         """Check Antigravity CLI model quota (`agy usage --json`)."""
         started = time.monotonic()
+        if not _agy_allowed():
+            return _capability_error()
         try:
             exe = _resolve_agy_binary()
             res = await _run_argv([exe, "usage", "--json"], allowed_roots[0], 20, max_output_bytes)
@@ -945,6 +990,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     async def agy_conversations(limit: int = 20) -> dict[str, Any]:
         """List saved Antigravity CLI conversations (`agy conversations list`)."""
         started = time.monotonic()
+        if not _agy_allowed():
+            return _capability_error()
         capped = max(1, min(int(limit), 100))
         data = [{"conversation_id": cid, "cwd": directory}
                 for cid, directory in list(bridge_conversations.items())[-capped:]]
@@ -958,11 +1005,13 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
         selector: str = "",
         timeout_sec: int = 30,
     ) -> dict[str, Any]:
-        """Open a URL in isolated Playwright Chromium (~/.gemini-remote/chromium-profile).
+        """Open a URL in isolated Playwright Chromium (PortsKiller/MacMCPState/chromium-profile).
 
         Never touches the user's active Safari browser.
         """
         started = time.monotonic()
+        if _disabled("browser"):
+            return _capability_error()
         effective_timeout = max(5, min(int(timeout_sec), 90))
         args_meta = {"url": url, "action": action, "selector": selector}
         if len(url) > 4096 or len(selector) > 1024 or not url.startswith(("https://", "http://")):
@@ -983,6 +1032,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
         argv = [
             sys.executable,
             str(helper),
+            "--profile-dir",
+            str(STATE_DIR / "chromium-profile"),
             "--url",
             url,
             "--action",
@@ -1036,6 +1087,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     ) -> dict[str, Any]:
         """Execute a shell command with timeout, output truncation, and audit logging."""
         started = time.monotonic()
+        if _disabled("commands"):
+            return _capability_error()
         effective_timeout = max(1, min(int(timeout_sec), max_command_timeout))
         args_meta = {"cmd": cmd, "cwd": cwd, "timeout_sec": effective_timeout}
 
@@ -1070,6 +1123,7 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
             elif verb == "sleep" and len(args) == 1 and re.fullmatch(r"[0-9]{1,3}", args[0]):
                 argv = ["/bin/sleep", args[0]]
             elif verb == "ls":
+                _permit("file_read")
                 # One optional literal workspace path; no options, recursion or dereference.
                 if len(args) > 1 or any(a.startswith("-") for a in args):
                     raise PermissionError("ls accepts at most one literal workspace path.")
@@ -1090,6 +1144,7 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                 return {"ok": True, "exit_code": 0, "cwd": str(work_dir), "stdout": out,
                         "stderr": "", "truncated": trunc or len(names) == 500, "timed_out": False}
             elif verb in {"cat", "head", "tail", "wc"} and len(args) == 1 and not args[0].startswith("-"):
+                _permit("file_read")
                 target = _resolve_allowed_path(str(work_dir / args[0]), allowed_roots)
                 with _open_regular(target, allowed_roots) as (f, st):
                     raw = f.read(max_file_read_bytes + 1)
@@ -1107,7 +1162,10 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                 _audit("run_command", args_meta, started, 0, True)
                 return {"ok": True, "exit_code": 0, "cwd": str(work_dir), "stdout": out,
                         "stderr": "", "truncated": trunc, "timed_out": False}
-            elif command_profile == "workspace" and verb in {"mkdir", "touch", "cp", "mv"}:
+            elif command_profile in {"workspace","turbo"} and verb in {"mkdir", "touch", "cp", "mv"}:
+                _permit("file_write")
+                if verb in {"cp","mv"}:
+                    _permit("file_read")
                 if any(arg.startswith("-") for arg in args):
                     raise PermissionError("Flags are not supported for workspace file commands.")
                 if verb in {"mkdir", "touch"} and len(args) == 1:
@@ -1128,6 +1186,49 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                 _audit("run_command", args_meta, started, 0, True)
                 return {"ok":True, "exit_code":0, "cwd":str(work_dir), "stdout":"", "stderr":"",
                         "truncated":False,"timed_out":False}
+            elif command_profile == "turbo" and verb in {"stat","sha256","sort","uniq","diff"}:
+                _permit("file_read")
+                required = 2 if verb == "diff" else 1
+                if len(args) != required or any(arg.startswith("-") for arg in args):
+                    raise ValueError("Turbo command requires literal scoped file paths only; no flags.")
+                data = []
+                for arg in args:
+                    target = _resolve_allowed_path(str(work_dir/arg),allowed_roots)
+                    with _open_regular(target,allowed_roots) as (f,st):
+                        if verb == "stat":
+                            data.append(json.dumps({"path":str(target),"size_bytes":st.st_size,
+                                "mtime":datetime.fromtimestamp(st.st_mtime,tz=timezone.utc).isoformat(),
+                                "mode":format(stat.S_IMODE(st.st_mode),"04o")}).encode())
+                        else:
+                            raw=f.read(max_file_read_bytes+1)
+                            if len(raw)>max_file_read_bytes:
+                                raise ValueError("Turbo file exceeds configured byte limit.")
+                            data.append(raw)
+                if verb=="stat":
+                    out=data[0]+b"\n"
+                elif verb=="sha256":
+                    out=(hashlib.sha256(data[0]).hexdigest()+"\n").encode()
+                else:
+                    if sum(len(raw) for raw in data)>2_000_000 or any(b"\x00" in raw for raw in data):
+                        raise ValueError("Turbo text operation requires bounded UTF-8 input.")
+                    lines=[raw.decode("utf-8",errors="strict").splitlines() for raw in data]
+                    if sum(len(row) for row in lines)>5000:
+                        raise ValueError("Turbo text operation exceeds line budget.")
+                    if verb=="sort":
+                        out=("\n".join(sorted(lines[0]))+"\n").encode()
+                    elif verb=="uniq":
+                        uniques=[]
+                        for line in lines[0]:
+                            if not uniques or line!=uniques[-1]:
+                                uniques.append(line)
+                        out=("\n".join(uniques)+"\n").encode()
+                    else:
+                        out="".join(difflib.unified_diff(data[0].decode().splitlines(keepends=True),
+                            data[1].decode().splitlines(keepends=True),fromfile=args[0],tofile=args[1])).encode()
+                stdout,trunc=_truncate_bytes(out,max_output_bytes)
+                _audit("run_command",args_meta,started,0,True)
+                return {"ok":True,"exit_code":0,"cwd":str(work_dir),"stdout":stdout,"stderr":"",
+                        "truncated":trunc,"timed_out":False}
             else:
                 raise PermissionError("Unsupported command in selected profile; no arbitrary shell/interpreter.")
             res = await _run_argv(argv, work_dir, effective_timeout, max_output_bytes)
@@ -1142,10 +1243,13 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                              timeout_sec: int = 30) -> dict[str, Any]:
         """Run up to 20 shell-free commands in sequence; timeout is the whole batch budget."""
         started = time.monotonic()
+        if _disabled("commands"):
+            return {**_capability_error(),"results":[]}
         if not commands or len(commands) > 20 or sum(len(cmd) for cmd in commands) > 64000:
             return {"ok": False, "error": "Batch requires 1–20 commands within 64K input.", "results": []}
         deadline = started + max(1, min(timeout_sec, max_command_timeout))
         results = []
+        output_remaining = max_output_bytes
         for i, cmd in enumerate(commands):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1156,6 +1260,12 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                 result = {"ok":False,"exit_code":124,"timed_out":True,"error":"Batch deadline exceeded."}
             result.setdefault("stdout", "")
             result.setdefault("stderr", "")
+            for stream in ("stdout","stderr"):
+                raw = result[stream].encode("utf-8")
+                if len(raw)>output_remaining:
+                    result[stream]=raw[:output_remaining].decode("utf-8",errors="ignore")
+                    result["truncated"]=True
+                output_remaining=max(0,output_remaining-len(raw))
             results.append({"cmd_index": i, **result})
             if stop_on_error and not result.get("ok"):
                 break
@@ -1169,6 +1279,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
                   dry_run: bool = True) -> dict[str, Any]:
         """Prepare bounded literal/regex multi-file text edits; dry run returns unified diffs."""
         started = time.monotonic()
+        if _disabled("file_read","file_write"):
+            return _capability_error()
         meta = {"count": len(paths), "regex":regex, "dry_run":dry_run}
         prepared = []
         try:
@@ -1260,6 +1372,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     def search_files(query: str, path: str = ".", regex: bool = False, max_results: int = 100) -> dict[str,Any]:
         """Search workspace filenames and UTF-8 content. Regex uses ripgrep on safely opened bytes."""
         started = time.monotonic()
+        if _disabled("file_read"):
+            return _capability_error()
         meta = {"regex":regex,"max_results":max_results}
         matches = []
         try:
@@ -1363,10 +1477,19 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     def move_to_trash(path: str) -> dict[str,Any]:
         """Move a single regular workspace file to the user's Trash with no overwrite; no permanent delete."""
         started=time.monotonic()
+        if _disabled("trash","file_write"):
+            return _capability_error()
         try:
             target=_writable_target(path,allowed_roots)
-            trash_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
-            tf=os.open(trash_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                trash_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
+                tf=os.open(trash_dir,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            except PermissionError:
+                if trash_dir == Path.home() / ".Trash":
+                    _audit("move_to_trash",{},started,1,False)
+                    return {"ok":False,"error":"macOS denied access to the system Trash for this background service. File was not moved. No alternate identity or permanent deletion attempted.",
+                            "permission_denied":True,"destination_type":"macos_trash"}
+                raise
             try:
                 st=os.fstat(tf)
                 if st.st_uid!=os.getuid() or stat.S_IMODE(st.st_mode)&0o077:
@@ -1407,6 +1530,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     ) -> dict[str, Any]:
         """Read a UTF-8 text file inside ALLOWED_ROOTS with optional 1-indexed line range."""
         started = time.monotonic()
+        if _disabled("file_read"):
+            return _capability_error()
         args_meta = {"path": path, "start_line": start_line, "end_line": end_line}
         try:
             target = _resolve_allowed_path(path, allowed_roots)
@@ -1454,6 +1579,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     def write_file(path: str, content: str) -> dict[str, Any]:
         """Atomically write UTF-8 text content to a file inside ALLOWED_ROOTS."""
         started = time.monotonic()
+        if _disabled("file_write"):
+            return _capability_error()
         args_meta = {"path": path, "bytes": len(content.encode("utf-8"))}
         try:
             target = _writable_target(path, allowed_roots)
@@ -1472,6 +1599,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     def list_dir(path: str = ".") -> dict[str, Any]:
         """List directory contents inside ALLOWED_ROOTS (max 500 entries)."""
         started = time.monotonic()
+        if _disabled("file_read"):
+            return _capability_error()
         args_meta = {"path": path}
         try:
             target = _resolve_allowed_path(path, allowed_roots)
@@ -1597,6 +1726,8 @@ def create_mcp_server(config: dict[str, Any]) -> FastMCP:
     def system_status() -> dict[str, Any]:
         """Return CPU, memory, disk, uptime, frontmost app (macOS), agy presence, and git status."""
         started = time.monotonic()
+        if _disabled("commands"):
+            return _capability_error()
         info: dict[str, Any] = {
             "ok": True,
             "os": platform.system(),
@@ -1767,6 +1898,11 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         public_base_url=cfg.get("public_base_url", ""),
         allowed_redirect_uris=cfg.get("oauth_allowed_redirect_uris"),
     )
+    activity_path = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent / "bridge_activity.json"
+    try:
+        activity = BridgeActivity(activity_path, cfg["auth_token"])
+    except (ValueError,OSError):
+        activity = None
     authed_app = BearerAndOAuthMiddleware(
         inner_app,
         oauth_store=oauth_store,
@@ -1774,6 +1910,7 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         healthz_public=cfg["healthz_public"],
         allowed_hosts=cfg["allowed_hosts"],
         public_base_url=cfg.get("public_base_url", ""),
+        activity=activity,
     )
     return authed_app, cfg
 

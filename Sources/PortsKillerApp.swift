@@ -5,6 +5,13 @@ import SwiftUI
 @main
 enum PortsKillerMain {
     @MainActor static func main() {
+        if CommandLine.arguments == [CommandLine.arguments[0], "--mcp-worker-capable"] {
+            print("1")
+            exit(0)
+        }
+        if CommandLine.arguments == [CommandLine.arguments[0], "--run-mcp-worker"] {
+            MCPWorker.runAndExit()
+        }
         if CommandLine.arguments.contains("--run-self-tests") {
             SelfTests.runAllAndExit()
         }
@@ -239,11 +246,11 @@ enum BridgeMenuStatus {
 
     var label: String {
         switch self {
-        case .ready: "Gemini Bridge: online"
-        case .checking: "Gemini Bridge: checking"
-        case .localOnly: "Gemini Bridge: local only"
-        case .stopped: "Gemini Bridge: stopped"
-        case .unavailable: "Gemini Bridge: unavailable"
+        case .ready: "Mac access: online"
+        case .checking: "Mac access: checking"
+        case .localOnly: "Mac access: local only"
+        case .stopped: "Mac access: stopped"
+        case .unavailable: "Mac access: unavailable"
         }
     }
 

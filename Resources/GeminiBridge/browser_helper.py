@@ -13,6 +13,7 @@ import ipaddress
 import socket
 from urllib.parse import urlsplit
 from pathlib import Path
+from bridge_paths import STATE_DIR, ensure_state_dir
 
 
 def main() -> int:
@@ -23,7 +24,7 @@ def main() -> int:
     parser.add_argument("--timeout-sec", type=int, default=30)
     parser.add_argument(
         "--profile-dir",
-        default=os.path.expanduser("~/.gemini-remote/chromium-profile"),
+        default=str(STATE_DIR / "chromium-profile"),
     )
     parser.add_argument("--headless", action="store_true", default=True)
     parser.add_argument("--allowed-host", action="append", default=[])
@@ -47,6 +48,12 @@ def main() -> int:
         return 1
 
     profile = Path(args.profile_dir).expanduser()
+    if profile == STATE_DIR / "chromium-profile":
+        try:
+            ensure_state_dir()
+        except (OSError, ValueError):
+            print(json.dumps({"ok":False,"error":"Unsafe Chromium state directory."}))
+            return 1
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = profile.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():

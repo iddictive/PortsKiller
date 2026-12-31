@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.5 (local)
+
+### Improved
+- The signed PortsKiller background worker supervises its own Mac MCP child under the existing LaunchAgent. Closing the UI does not stop remote access; the worker uses the same private configuration. macOS protected resources still require user-approved system permissions.
+
+## 0.15.4 (local)
+
+### Improved
+- Remote Access becomes a compact host-first control center with live client-to-tool activity, process controls, a setup flow, and app-owned storage.
+- Turbo offers scoped command operations, capability switches, and bounded resource limits. Existing OAuth state remains intact during storage migration.
+
 ## 0.15.3 (local)
 
 ### Added

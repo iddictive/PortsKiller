@@ -15,4 +15,5 @@ if [[ ! -f ".env" ]]; then
 fi
 
 source .venv/bin/activate
+export GEMINI_STATE_DIR="$HOME/Library/Application Support/PortsKiller/MacMCPState"
 exec python server.py

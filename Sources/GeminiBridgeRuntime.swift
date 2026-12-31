@@ -3,6 +3,7 @@ import Combine
 import CoreGraphics
 import Darwin
 import Foundation
+import Security
 
 enum GeminiBridgeState: String, Sendable {
     case unknown, notInstalled, stopped, starting, localOnly, healthy, unhealthy
@@ -14,9 +15,31 @@ struct GeminiBridgeActivity: Equatable, Sendable {
     let succeeded: Bool
 }
 
+struct GeminiBridgeApprovedClient: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let activeTokenCount: Int
+}
+
 enum GeminiBridgeCommandProfile: String, CaseIterable, Identifiable, Codable, Sendable {
-    case restricted, workspace
+    case restricted, workspace, turbo
     var id: Self { self }
+}
+
+struct GeminiBridgeCapabilities: Equatable, Codable, Sendable {
+    var fileRead = true
+    var fileWrite = true
+    var trash = true
+    var commands = true
+    var browser = true
+
+    static let allEnabled = Self()
+
+    private enum CodingKeys: String, CodingKey {
+        case fileRead = "file_read"
+        case fileWrite = "file_write"
+        case trash, commands, browser
+    }
 }
 
 struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
@@ -24,12 +47,22 @@ struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
     var commandProfile: GeminiBridgeCommandProfile
     var agyEnabled: Bool
     var oauthRedirectURIs: [String] = []
+    var capabilities: GeminiBridgeCapabilities = .allEnabled
+    var maxCommandTimeout: Int?
+    var maxOutputBytes: Int?
+    var maxFileReadBytes: Int?
 
-    init(allowedRoots: [String], commandProfile: GeminiBridgeCommandProfile, agyEnabled: Bool, oauthRedirectURIs: [String] = []) {
+    init(allowedRoots: [String], commandProfile: GeminiBridgeCommandProfile, agyEnabled: Bool,
+         oauthRedirectURIs: [String] = [], capabilities: GeminiBridgeCapabilities = .allEnabled,
+         maxCommandTimeout: Int? = nil, maxOutputBytes: Int? = nil, maxFileReadBytes: Int? = nil) {
         self.allowedRoots = allowedRoots
         self.commandProfile = commandProfile
         self.agyEnabled = agyEnabled
         self.oauthRedirectURIs = oauthRedirectURIs
+        self.capabilities = capabilities
+        self.maxCommandTimeout = maxCommandTimeout
+        self.maxOutputBytes = maxOutputBytes
+        self.maxFileReadBytes = maxFileReadBytes
     }
 
     init(from decoder: Decoder) throws {
@@ -37,7 +70,11 @@ struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
         allowedRoots = try container.decode([String].self, forKey: .allowedRoots)
         commandProfile = try container.decode(GeminiBridgeCommandProfile.self, forKey: .commandProfile)
         agyEnabled = try container.decode(Bool.self, forKey: .agyEnabled)
-        oauthRedirectURIs = try container.decodeIfPresent([String].self, forKey: .oauthRedirectURIs) ?? []
+        oauthRedirectURIs = container.contains(.oauthRedirectURIs) ? try container.decode([String].self, forKey: .oauthRedirectURIs) : []
+        capabilities = container.contains(.capabilities) ? try container.decode(GeminiBridgeCapabilities.self, forKey: .capabilities) : .allEnabled
+        maxCommandTimeout = container.contains(.maxCommandTimeout) ? try container.decode(Int.self, forKey: .maxCommandTimeout) : nil
+        maxOutputBytes = container.contains(.maxOutputBytes) ? try container.decode(Int.self, forKey: .maxOutputBytes) : nil
+        maxFileReadBytes = container.contains(.maxFileReadBytes) ? try container.decode(Int.self, forKey: .maxFileReadBytes) : nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -45,6 +82,10 @@ struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
         case commandProfile = "command_profile"
         case agyEnabled = "agy_enabled"
         case oauthRedirectURIs = "oauth_redirect_uris"
+        case capabilities
+        case maxCommandTimeout = "max_command_timeout"
+        case maxOutputBytes = "max_output_bytes"
+        case maxFileReadBytes = "max_file_read_bytes"
     }
 }
 
@@ -52,6 +93,8 @@ struct GeminiBridgeSnapshot: Equatable, Sendable {
     let checkedAt: Date?
     let installationPresent: Bool
     let serviceLoaded: Bool
+    /// launchd owns the supervisor; pid is the actual Python server if verified.
+    let launchPID: Int32?
     let pid: Int32?
     let localHTTPStatus: Int?
     let publicHTTPStatus: Int?
@@ -68,16 +111,58 @@ struct GeminiBridgeSnapshot: Equatable, Sendable {
     let publicIdentityVerified: Bool
     let discoveryVerified: Bool
     let configurationFolder: URL?
+    let stateFolder: URL?
+    let isCanonicalInstallation: Bool
     let serviceIdentityVerified: Bool
     let accessibilityGranted: Bool
     let screenRecordingGranted: Bool
+    let approvedClients: [GeminiBridgeApprovedClient]
+
+    init(
+        checkedAt: Date?, installationPresent: Bool, serviceLoaded: Bool,
+        launchPID: Int32?, pid: Int32?, localHTTPStatus: Int?,
+        publicHTTPStatus: Int?, discoveryHTTPStatus: Int?,
+        publicURL: URL?, funnelActive: Bool?,
+        approvedClientCount: Int?, activeTokenCount: Int?,
+        lastActivity: GeminiBridgeActivity?, listenerVerified: Bool?,
+        localIdentityVerified: Bool, publicIdentityVerified: Bool,
+        discoveryVerified: Bool, configurationFolder: URL?, stateFolder: URL?,
+        isCanonicalInstallation: Bool, serviceIdentityVerified: Bool,
+        accessibilityGranted: Bool, screenRecordingGranted: Bool,
+        approvedClients: [GeminiBridgeApprovedClient] = []
+    ) {
+        self.checkedAt = checkedAt
+        self.installationPresent = installationPresent
+        self.serviceLoaded = serviceLoaded
+        self.launchPID = launchPID
+        self.pid = pid
+        self.localHTTPStatus = localHTTPStatus
+        self.publicHTTPStatus = publicHTTPStatus
+        self.discoveryHTTPStatus = discoveryHTTPStatus
+        self.publicURL = publicURL
+        self.funnelActive = funnelActive
+        self.approvedClientCount = approvedClientCount
+        self.activeTokenCount = activeTokenCount
+        self.lastActivity = lastActivity
+        self.listenerVerified = listenerVerified
+        self.localIdentityVerified = localIdentityVerified
+        self.publicIdentityVerified = publicIdentityVerified
+        self.discoveryVerified = discoveryVerified
+        self.configurationFolder = configurationFolder
+        self.stateFolder = stateFolder
+        self.isCanonicalInstallation = isCanonicalInstallation
+        self.serviceIdentityVerified = serviceIdentityVerified
+        self.accessibilityGranted = accessibilityGranted
+        self.screenRecordingGranted = screenRecordingGranted
+        self.approvedClients = approvedClients
+    }
 
     static let empty = Self(
-        checkedAt: nil, installationPresent: false, serviceLoaded: false, pid: nil,
+        checkedAt: nil, installationPresent: false, serviceLoaded: false, launchPID: nil, pid: nil,
         localHTTPStatus: nil, publicHTTPStatus: nil, discoveryHTTPStatus: nil,
         publicURL: nil, funnelActive: nil, approvedClientCount: nil, activeTokenCount: nil,
         lastActivity: nil, listenerVerified: nil, localIdentityVerified: false,
-        publicIdentityVerified: false, discoveryVerified: false, configurationFolder: nil, serviceIdentityVerified: false,
+        publicIdentityVerified: false, discoveryVerified: false, configurationFolder: nil, stateFolder: nil, isCanonicalInstallation: false, serviceIdentityVerified: false,
         accessibilityGranted: false, screenRecordingGranted: false
     )
 
@@ -96,9 +181,9 @@ struct GeminiBridgeSnapshot: Equatable, Sendable {
         return .healthy
     }
 
-    var canStart: Bool { installationPresent && (!serviceLoaded || (serviceIdentityVerified && pid == nil)) }
-    var canStop: Bool { installationPresent && serviceLoaded && serviceIdentityVerified }
-    var canRestart: Bool { installationPresent && serviceLoaded && serviceIdentityVerified }
+    var canStart: Bool { installationPresent && isCanonicalInstallation && (!serviceLoaded || (serviceIdentityVerified && launchPID == nil)) }
+    var canStop: Bool { installationPresent && isCanonicalInstallation && serviceLoaded && serviceIdentityVerified }
+    var canRestart: Bool { installationPresent && isCanonicalInstallation && serviceLoaded && serviceIdentityVerified }
 }
 
 @MainActor
@@ -182,7 +267,8 @@ final class GeminiBridgeModel: ObservableObject {
 
 /// Read-only observations and exact-label launchd actions for an existing bridge.
 /// OAuth data is not migrated, duplicated, logged, or reissued by PortsKiller.
-private struct GeminiBridgeRuntime: Sendable {
+struct GeminiBridgeRuntime: Sendable {
+    init() {}
     enum Action: Sendable { case start, stop, restart }
     private static let label = "com.iddictive.gemini-mac-mcp"
     private static let port = 8787
@@ -203,12 +289,29 @@ private struct GeminiBridgeRuntime: Sendable {
 
     private struct Installation: Sendable {
         let program: String
+        let arguments: [String]
+        let worker: Bool
         let directory: URL
+        let stateFolder: URL
+        let isCanonical: Bool
+        var settingsURL: URL { stateFolder.appendingPathComponent("runtime_settings.json") }
     }
     private struct Loaded: Sendable {
         let exists: Bool
         let verified: Bool
         let pid: Int32?
+    }
+    private struct Server: Sendable {
+        let pid: Int32
+        let listener: Bool
+    }
+    private struct ProcessObservation: Equatable, Sendable {
+        let pid: Int32
+        let parentPID: Int32
+        let ownerUID: UInt32
+        let startSeconds: UInt64
+        let startMicroseconds: UInt64
+        let executable: String
     }
     private struct Funnel: Sendable {
         let active: Bool?
@@ -236,13 +339,14 @@ private struct GeminiBridgeRuntime: Sendable {
         let local = await Task.detached(priority: .utility) {
             let installation = self.installation()
             let loaded = self.loaded(installation)
-            let listener = loaded.pid.map { self.hasExactLoopbackListener(pid: $0) }
+            let server = installation.flatMap { self.verifiedServer($0, loaded: loaded) }
+            let listener = server?.listener
             let funnel = installation == nil ? Funnel(active: nil, origin: nil) : self.funnel()
-            let oauth = installation == nil ? (nil, nil) : self.oauthCounts()
-            let audit = installation == nil ? nil : self.lastActivity()
-            return (installation, loaded, listener, funnel, oauth.0, oauth.1, audit)
+            let oauth = installation.map { self.oauthSummary(in: $0.stateFolder) } ?? (nil, nil, [])
+            let audit = installation.flatMap { self.lastActivity(in: $0.stateFolder) }
+            return (installation, loaded, server, listener, funnel, oauth.0, oauth.1, oauth.2, audit)
         }.value
-        let (installation, loaded, listener, funnel, approved, active, audit) = local
+        let (installation, loaded, server, listener, funnel, approved, active, approvedClients, audit) = local
 
         async let localHTTP = listener == true ? probeMCP(Self.localOrigin) : HTTP.unavailable
         // Never contact an arbitrary host. The origin comes from Tailscale's
@@ -255,7 +359,7 @@ private struct GeminiBridgeRuntime: Sendable {
         let result = await (localHTTP, publicHTTP, discovery)
         return .init(
             checkedAt: Date(), installationPresent: installation != nil,
-            serviceLoaded: loaded.exists, pid: loaded.pid,
+            serviceLoaded: loaded.exists, launchPID: loaded.pid, pid: server?.pid,
             localHTTPStatus: result.0.status, publicHTTPStatus: result.1.status,
             discoveryHTTPStatus: result.2.status,
             publicURL: funnel.origin?.appendingPathComponent("mcp"), funnelActive: funnel.active,
@@ -263,9 +367,12 @@ private struct GeminiBridgeRuntime: Sendable {
             listenerVerified: listener, localIdentityVerified: result.0.verified,
             publicIdentityVerified: result.1.verified, discoveryVerified: result.2.verified,
             configurationFolder: installation?.directory,
+            stateFolder: installation.flatMap { PortsKillerStorage.isPrivateDirectory($0.stateFolder) ? $0.stateFolder : nil },
+            isCanonicalInstallation: installation?.isCanonical == true,
             serviceIdentityVerified: loaded.verified,
             accessibilityGranted: AXIsProcessTrusted(),
-            screenRecordingGranted: CGPreflightScreenCaptureAccess()
+            screenRecordingGranted: CGPreflightScreenCaptureAccess(),
+            approvedClients: approvedClients
         )
     }
 
@@ -273,6 +380,9 @@ private struct GeminiBridgeRuntime: Sendable {
         await Task.detached(priority: .utility) {
             guard let installation = self.installation() else {
                 return "The existing Gemini bridge LaunchAgent could not be verified."
+            }
+            guard installation.isCanonical else {
+                return "The existing bridge is read-only until its storage is migrated to PortsKiller."
             }
             let loaded = self.loaded(installation)
             guard !loaded.exists || loaded.verified else {
@@ -299,22 +409,18 @@ private struct GeminiBridgeRuntime: Sendable {
         }.value
     }
 
-    private var settingsURL: URL {
-        home.appendingPathComponent(".gemini-remote/runtime_settings.json")
-    }
-
     func configuration() async -> GeminiBridgeConfiguration? {
         await Task.detached(priority: .utility) {
             guard let installation = self.installation() else { return nil }
-            if let data = Self.privateFile(self.settingsURL, maxBytes: 64 * 1024) {
+            if let data = PortsKillerStorage.readPrivateFile(installation.settingsURL, maxBytes: 16 * 1024, requirePrivateParent: true) {
                 return try? JSONDecoder().decode(GeminiBridgeConfiguration.self, from: data)
             }
             // Invalid settings are not silently replaced with defaults. On older
             // installations with no settings file, inspect only the three owner-
             // controlled public configuration keys, not credentials.
-            guard !FileManager.default.fileExists(atPath: self.settingsURL.path) else { return nil }
+            guard !PortsKillerStorage.pathExists(installation.settingsURL) else { return nil }
             let dotenv = installation.directory.appendingPathComponent(".env")
-            guard let data = Self.privateFile(dotenv, maxBytes: 64 * 1024) else { return nil }
+            guard let data = PortsKillerStorage.readPrivateFile(dotenv, maxBytes: 64 * 1024) else { return nil }
             func setting(_ key: String) -> String? {
                 let prefix = Array((key + "=").utf8)
                 for line in data.split(separator: 10) where line.starts(with: prefix) {
@@ -348,6 +454,7 @@ private struct GeminiBridgeRuntime: Sendable {
     func saveConfiguration(_ config: GeminiBridgeConfiguration) async -> String? {
         await Task.detached(priority: .utility) {
             guard let installation = self.installation() else { return "The existing bridge installation could not be verified." }
+            guard installation.isCanonical else { return "Migrate the existing bridge to PortsKiller before editing its settings." }
             guard !config.allowedRoots.isEmpty, config.allowedRoots.count <= 32 else {
                 return "Select between 1 and 32 workspace folders."
             }
@@ -388,6 +495,11 @@ private struct GeminiBridgeRuntime: Sendable {
                 }
                 if !callbacks.contains(callback) { callbacks.append(callback) }
             }
+            guard config.maxCommandTimeout.map({ (1...600).contains($0) }) ?? true,
+                  config.maxOutputBytes.map({ (1_024...1_000_000).contains($0) }) ?? true,
+                  config.maxFileReadBytes.map({ (1_024...10_000_000).contains($0) }) ?? true else {
+                return "Limits must be within the bridge's supported timeout and byte budgets."
+            }
             var valid = config
             valid.allowedRoots = normalized
             valid.oauthRedirectURIs = callbacks
@@ -396,66 +508,39 @@ private struct GeminiBridgeRuntime: Sendable {
             guard let data = try? encoder.encode(valid), data.count <= 16 * 1024 else {
                 return "The settings exceed the bridge's 16 KiB configuration budget."
             }
-            guard Self.atomicPrivateWrite(data, to: self.settingsURL) else {
+            guard PortsKillerStorage.atomicPrivateWrite(data, to: installation.settingsURL),
+                  PortsKillerStorage.readPrivateFile(installation.settingsURL, maxBytes: 16 * 1024, requirePrivateParent: true) == data else {
                 return "Could not securely save the bridge settings. Existing settings were preserved."
             }
             return nil
         }.value
     }
 
-    private static func atomicPrivateWrite(_ data: Data, to url: URL) -> Bool {
-        let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard parent >= 0 else { return false }
-        defer { close(parent) }
-        var directoryInfo = stat()
-        guard fstat(parent, &directoryInfo) == 0, directoryInfo.st_uid == getuid(),
-              directoryInfo.st_mode & 0o077 == 0 else { return false }
-        // Refuse to replace a nonregular, linked or differently owned settings file.
-        var old = stat()
-        let oldStatus = fstatat(parent, url.lastPathComponent, &old, AT_SYMLINK_NOFOLLOW)
-        if oldStatus == 0 {
-            guard old.st_mode & S_IFMT == S_IFREG, old.st_uid == getuid(),
-                  old.st_mode & 0o077 == 0, old.st_nlink == 1 else { return false }
-        } else if errno != ENOENT { return false }
-        let temporary = ".runtime-settings-\(UUID().uuidString).tmp"
-        let fd = openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else { return false }
-        defer { close(fd); unlinkat(parent, temporary, 0) }
-        guard fchmod(fd, S_IRUSR | S_IWUSR) == 0 else { return false }
-        let written = data.withUnsafeBytes { bytes -> Bool in
-            guard let base = bytes.baseAddress else { return false }
-            var offset = 0
-            while offset < bytes.count {
-                let n = write(fd, base.advanced(by: offset), bytes.count - offset)
-                if n < 0, errno == EINTR { continue }
-                guard n > 0 else { return false }
-                offset += n
-            }
-            return fsync(fd) == 0
-        }
-        guard written,
-              renameat(parent, temporary, parent, url.lastPathComponent) == 0 else { return false }
-        _ = fsync(parent)
-        return true
-    }
-
     private func installation() -> Installation? {
         // Only recognize the known install, not arbitrary launch commands or
         // a path typed by a remote client. Do not read the bridge's .env.
-        guard let data = Self.privateFile(plist, maxBytes: 64 * 1024),
+        guard let data = PortsKillerStorage.readPrivateFile(plist, maxBytes: 64 * 1024),
               let object = try? PropertyListSerialization.propertyList(from: data, format: nil),
               let p = object as? [String: Any], p["Label"] as? String == Self.label,
               let cwd = p["WorkingDirectory"] as? String, cwd.hasPrefix("/"),
               let args = p["ProgramArguments"] as? [String], args.count == 2 else { return nil }
         let directory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         let realHome = home.standardizedFileURL.resolvingSymlinksInPath().path
+        let python = directory.appendingPathComponent(".venv/bin/python")
+        let server = directory.appendingPathComponent("server.py")
         guard directory.path.hasPrefix(realHome + "/"),
               directory.lastPathComponent == "gemini-mac-mcp",
-              args[0] == directory.appendingPathComponent(".venv/bin/python").path,
-              args[1] == directory.appendingPathComponent("server.py").path,
-              FileManager.default.isExecutableFile(atPath: args[0]),
-              FileManager.default.fileExists(atPath: args[1]) else { return nil }
-        return .init(program: args[0], directory: directory)
+              FileManager.default.isExecutableFile(atPath: python.path),
+              FileManager.default.fileExists(atPath: server.path) else { return nil }
+        let canonical = directory.path == PortsKillerStorage.bridgeDirectory.standardizedFileURL.path
+        let worker = args[1] == "--run-mcp-worker"
+        if worker {
+            guard canonical, Self.verifiedWorkerExecutable(args[0]) else { return nil }
+        } else {
+            guard args == [python.path, server.path] else { return nil }
+        }
+        let state = canonical ? PortsKillerStorage.macMCPStateDirectory : PortsKillerStorage.legacyMacMCPStateDirectory
+        return .init(program: args[0], arguments: args, worker: worker, directory: directory, stateFolder: state, isCanonical: canonical)
     }
 
     private func loaded(_ installation: Installation?) -> Loaded {
@@ -483,12 +568,113 @@ private struct GeminiBridgeRuntime: Sendable {
         } else {
             actualArgs = nil
         }
-        let expectedArgs = [installation.program, installation.directory.appendingPathComponent("server.py").path]
+        let expectedArgs = installation.arguments
             .map { "\"\($0)\";" }
         let verified = field("Label") == Self.label && field("Program") == installation.program
             && actualArgs == expectedArgs
         let pid = verified ? field("PID").flatMap(Int32.init).flatMap { $0 > 1 ? $0 : nil } : nil
         return Loaded(exists: true, verified: verified, pid: pid)
+    }
+
+    /// Recognize only the signed current app bundle or the standard installed
+    /// PortsKiller application. A path supplied by a remote client or arbitrary
+    /// helper is not an eligible launchd worker.
+    static func verifiedWorkerExecutable(_ path: String) -> Bool {
+        let standard = URL(fileURLWithPath: "/Applications/PortsKiller.app", isDirectory: true)
+        let candidates = [standard, Bundle.main.bundleURL]
+        for candidate in candidates {
+            guard candidate.pathExtension == "app",
+                  let bundle = Bundle(url: candidate), bundle.bundleIdentifier == "com.md.PortsKiller",
+                  let executable = bundle.executableURL?.standardizedFileURL,
+                  executable.path == path, executable.resolvingSymlinksInPath().path == path,
+                  FileManager.default.isExecutableFile(atPath: path) else { continue }
+            var code: SecStaticCode?
+            var requirement: SecRequirement?
+            guard SecStaticCodeCreateWithPath(candidate as CFURL, SecCSFlags(), &code) == errSecSuccess,
+                  let code,
+                  SecRequirementCreateWithString("identifier \"com.md.PortsKiller\"" as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+                  let requirement,
+                  SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)), requirement) == errSecSuccess else { continue }
+            return true
+        }
+        return false
+    }
+
+    /// Used by the setup wizard as well as status polling: no parallel launchctl
+    /// parser or trusting a reachable port owned by a foreign local process.
+    func verifiesRunningListener(in folder: URL) -> Bool {
+        guard let installed = installation(),
+              installed.directory.path == folder.standardizedFileURL.resolvingSymlinksInPath().path else { return false }
+        let job = loaded(installed)
+        return verifiedServer(installed, loaded: job)?.listener == true
+    }
+
+    private static func processObservation(_ pid: Int32) -> ProcessObservation? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_uid == getuid() else { return nil }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let count = buffer.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+        guard count > 0 else { return nil }
+        let path = String(decoding: buffer.prefix(while: { $0 != 0 }), as: UTF8.self)
+        guard path.hasPrefix("/") else { return nil }
+        return ProcessObservation(
+            pid: pid, parentPID: Int32(info.pbi_ppid), ownerUID: info.pbi_uid,
+            startSeconds: UInt64(info.pbi_start_tvsec), startMicroseconds: UInt64(info.pbi_start_tvusec),
+            executable: URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        )
+    }
+
+    private func verifiedPythonProcess(_ pid: Int32, installation: Installation,
+                                       parent: Int32?) -> ProcessObservation? {
+        guard let observation = Self.processObservation(pid),
+              parent.map({ observation.parentPID == $0 }) ?? true else { return nil }
+        let venv = installation.directory.appendingPathComponent(".venv/bin/python")
+        let resolved = venv.resolvingSymlinksInPath()
+        var executablePaths = [resolved.path]
+        // Framework Python's bin/python executable execs the Python.app binary
+        // at the matching framework version. Trust only that exact counterpart,
+        // never a process whose name merely contains "python".
+        if resolved.deletingLastPathComponent().lastPathComponent == "bin" {
+            let framework = resolved.deletingLastPathComponent().deletingLastPathComponent()
+            let packaged = framework.appendingPathComponent("Resources/Python.app/Contents/MacOS/Python")
+            if FileManager.default.isExecutableFile(atPath: packaged.path) {
+                executablePaths.append(packaged.resolvingSymlinksInPath().path)
+            }
+        }
+        guard executablePaths.contains(observation.executable) else { return nil }
+        let args = Self.run("/bin/ps", ["-ww", "-p", String(pid), "-o", "args="], timeout: 2)
+        guard args.status == 0,
+              let value = String(data: args.output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let serverPath = installation.directory.appendingPathComponent("server.py").path
+        let expected = Set([venv.path, observation.executable, resolved.path].map { $0 + " " + serverPath })
+        guard expected.contains(value), Self.processObservation(pid) == observation else { return nil }
+        return observation
+    }
+
+    private func verifiedServer(_ installation: Installation, loaded: Loaded) -> Server? {
+        guard loaded.verified, let launchPID = loaded.pid,
+              let launch = Self.processObservation(launchPID) else { return nil }
+        if !installation.worker {
+            guard let server = verifiedPythonProcess(launchPID, installation: installation, parent: nil),
+                  server == launch else { return nil }
+            let listener = hasExactLoopbackListener(pid: server.pid)
+            guard Self.processObservation(server.pid) == server else { return nil }
+            return Server(pid: server.pid, listener: listener)
+        }
+        let workerExecutable = URL(fileURLWithPath: installation.program).resolvingSymlinksInPath().path
+        guard launch.executable == workerExecutable else { return nil }
+        let direct = Self.run("/usr/bin/pgrep", ["-P", String(launchPID)], timeout: 2)
+        guard direct.status == 0, let output = String(data: direct.output, encoding: .utf8) else { return nil }
+        let pids = output.split(whereSeparator: { $0.isWhitespace }).compactMap { Int32($0) }
+        guard !pids.isEmpty, pids.count <= 32 else { return nil }
+        let candidates = Set(pids).compactMap { verifiedPythonProcess($0, installation: installation, parent: launchPID) }
+        guard candidates.count == 1, let server = candidates.first else { return nil }
+        let listener = hasExactLoopbackListener(pid: server.pid)
+        guard Self.processObservation(server.pid) == server, Self.processObservation(launchPID) == launch else { return nil }
+        return Server(pid: server.pid, listener: listener)
     }
 
     private func hasExactLoopbackListener(pid: Int32) -> Bool {
@@ -529,8 +715,8 @@ private struct GeminiBridgeRuntime: Sendable {
         return Funnel(active: false, origin: nil)
     }
 
-    private func oauthCounts() -> (Int?, Int?) {
-        guard let data = Self.privateFile(home.appendingPathComponent(".gemini-remote/oauth_state.json"), maxBytes: 2 * 1024 * 1024),
+    private func oauthCounts(in stateFolder: URL) -> (Int?, Int?) {
+        guard let data = PortsKillerStorage.readPrivateFile(stateFolder.appendingPathComponent("oauth_state.json"), maxBytes: 2 * 1024 * 1024, requirePrivateParent: true),
               let state = try? JSONDecoder().decode(OAuthMetadata.self, from: data) else { return (nil, nil) }
         let approved = Set(state.clients.compactMap { key, value -> String? in
             guard value.approved == true, value.client_name != "Local bridge smoke",
@@ -545,8 +731,8 @@ private struct GeminiBridgeRuntime: Sendable {
         return (approved.count, active)
     }
 
-    private func lastActivity() -> GeminiBridgeActivity? {
-        guard let data = Self.privateFile(home.appendingPathComponent(".gemini-remote/audit.jsonl"), maxBytes: 64 * 1024, tail: true) else { return nil }
+    private func lastActivity(in stateFolder: URL) -> GeminiBridgeActivity? {
+        guard let data = PortsKillerStorage.readPrivateFile(stateFolder.appendingPathComponent("audit.jsonl"), maxBytes: 64 * 1024, tail: true, requirePrivateParent: true) else { return nil }
         let decoder = JSONDecoder()
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -558,33 +744,6 @@ private struct GeminiBridgeRuntime: Sendable {
             return GeminiBridgeActivity(tool: record.tool, timestamp: timestamp, succeeded: record.ok)
         }
         return nil
-    }
-
-    /// Read only owner-controlled regular files, no links, no public copies.
-    /// Decoder DTOs only retain non-secret counts and audit fields.
-    private static func privateFile(_ url: URL, maxBytes: Int, tail: Bool = false) -> Data? {
-        let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard parent >= 0 else { return nil }
-        defer { close(parent) }
-        let fd = openat(parent, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
-              info.st_mode & 0o077 == 0, info.st_nlink == 1, info.st_size >= 0 else { return nil }
-        guard tail || info.st_size <= maxBytes else { return nil }
-        if tail && info.st_size > maxBytes {
-            guard lseek(fd, info.st_size - off_t(maxBytes), SEEK_SET) >= 0 else { return nil }
-        }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while data.count < maxBytes {
-            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, min($0.count, maxBytes - data.count)) }
-            if count == 0 { break }
-            if count < 0 { if errno == EINTR { continue }; return nil }
-            data.append(contentsOf: buffer.prefix(count))
-        }
-        return data
     }
 
     private func probeMCP(_ origin: URL) async -> HTTP {

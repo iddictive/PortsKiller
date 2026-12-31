@@ -5,3 +5,7 @@ DerivedData/
 *.xcuserstate
 Package.resolved
 .codex/ui-lifecycle/
+
+# Bundled Python source fixtures
+__pycache__/
+*.pyc

@@ -282,6 +282,14 @@ final class GitHubUpdater: ObservableObject {
         dmgPath="\(dmgPath)"
         expectedVersion="\(expectedVersion)"
         executableName="PortsKiller"
+        executablePath="$appPath/Contents/MacOS/$executableName"
+        ownerUID="$(/usr/bin/id -u)"
+        workerLabel="com.iddictive.gemini-mac-mcp"
+        workerDomain="gui/$ownerUID"
+        workerTarget="$workerDomain/$workerLabel"
+        workerPlist="$HOME/Library/LaunchAgents/$workerLabel.plist"
+        workerSuspended=0
+        workerPlistHash=""
         needsRollback=0
 
         exec >> "$logPath" 2>&1
@@ -290,23 +298,177 @@ final class GitHubUpdater: ObservableObject {
             printf '%s %s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
         }
 
+        # Distinguish the installed user-facing GUI from its background
+        # worker and other same-named binaries/CLI invocations.
+        gui_pids() {
+            /bin/ps -ww -axo pid=,uid=,command= | /usr/bin/awk -v owner="$ownerUID" -v exe="$executablePath" '
+                $2 == owner {
+                    pid=$1
+                    sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0)
+                    if ($0 == exe) { print pid; next }
+                    if (index($0, exe " ") != 1) next
+                    arg=substr($0, length(exe)+2)
+                    if (arg == "--show-agents" || arg == "--show-gemini-bridge" || arg ~ /^-psn_[0-9_]+$/) print pid
+                }'
+        }
+
+        worker_pids() {
+            /bin/ps -ww -axo pid=,uid=,command= | /usr/bin/awk -v owner="$ownerUID" -v exe="$executablePath" '
+                $2 == owner {
+                    pid=$1
+                    sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0)
+                    if ($0 == exe " --run-mcp-worker") print pid
+                }'
+        }
+
+        stop_gui() {
+            for guiPID in $(gui_pids); do
+                if gui_pids | /usr/bin/grep -qx "$guiPID"; then
+                    kill -TERM "$guiPID" 2>/dev/null || true
+                fi
+            done
+            for _ in {1..30}; do
+                [ -z "$(gui_pids)" ] && return 0
+                sleep 0.1
+            done
+            log "Cannot replace the app while its GUI is still running"
+            return 1
+        }
+
+        managed_worker_plist() {
+            [ -f "$workerPlist" ] && [ ! -L "$workerPlist" ] || return 1
+            [ "$(/usr/bin/stat -f '%u' "$workerPlist")" = "$ownerUID" ] || return 1
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$workerPlist" 2>/dev/null)" = "$workerLabel" ] || return 1
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$workerPlist" 2>/dev/null)" = "$executablePath" ] || return 1
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$workerPlist" 2>/dev/null)" = "--run-mcp-worker" ] || return 1
+            if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$workerPlist" >/dev/null 2>&1; then return 1; fi
+            plistProgram="$(/usr/libexec/PlistBuddy -c 'Print :Program' "$workerPlist" 2>/dev/null || true)"
+            [ -z "$plistProgram" ] || [ "$plistProgram" = "$executablePath" ]
+        }
+
+        # Verify the loaded launchd job, not merely its plist or process name.
+        # Output only its PID (0 for a loaded but currently idle worker).
+        loaded_worker_pid() {
+            jobPath="$(/bin/launchctl print "$workerTarget" 2>/dev/null | /usr/bin/awk '
+                /^[[:space:]]+path = / {
+                    sub(/^[[:space:]]+path = /, "", $0); print; exit
+                }')"
+            [ "$jobPath" = "$workerPlist" ] || return 1
+            /bin/launchctl list "$workerLabel" 2>/dev/null | /usr/bin/awk -v label="$workerLabel" -v exe="$executablePath" '
+                BEGIN { pid=0; n=0; inargs=0; labelok=0; programok=0; argsok=0 }
+                {
+                    line=$0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+                    q=sprintf("%c", 34)
+                    if (line == q "Label" q " = " q label q ";") labelok=1
+                    if (line == q "Program" q " = " q exe q ";") programok=1
+                    if (line ~ /^"PID" = [0-9]+;$/) { split(line, parts, " "); pid=parts[3]+0 }
+                    if (line == q "ProgramArguments" q " = (") { inargs=1; next }
+                    if (inargs && line == ");") { inargs=0; argsok=(n==2 && a==q exe q ";" && b==q "--run-mcp-worker" q ";"); next }
+                    if (inargs) { n++; if (n==1) a=line; if (n==2) b=line }
+                }
+                END { if (labelok && programok && argsok && !inargs) print pid; else exit 1 }'
+        }
+
+        worker_plist_hash() {
+            /usr/bin/shasum -a 256 "$workerPlist" | /usr/bin/awk '{print $1}'
+        }
+
+        suspend_worker() {
+            if ! managed_worker_plist; then
+                [ -z "$(worker_pids)" ] || { log "Unverified worker is running; update deferred"; return 1; }
+                return 0
+            fi
+            if ! /bin/launchctl print "$workerTarget" >/dev/null 2>&1; then
+                [ -z "$(worker_pids)" ] || { log "Worker is not owned by the managed LaunchAgent; update deferred"; return 1; }
+                return 0
+            fi
+            if ! workerPID="$(loaded_worker_pid)"; then
+                log "Loaded worker could not be verified; update deferred"
+                return 1
+            fi
+            runningWorkerPIDs="$(worker_pids)"
+            if { [ "$workerPID" = "0" ] && [ -n "$runningWorkerPIDs" ]; } ||
+               { [ "$workerPID" != "0" ] && [ "$runningWorkerPIDs" != "$workerPID" ]; }; then
+                log "Worker processes do not exclusively match the loaded LaunchAgent; update deferred"
+                return 1
+            fi
+            workerPlistHash="$(worker_plist_hash)"
+            [ -n "$workerPlistHash" ] || return 1
+            # A loaded idle job must also be quiesced: launchd may start it
+            # while the application bundle is being replaced.
+            if ! /bin/launchctl bootout "$workerTarget"; then
+                # If launchd removed the job despite the reported error, the
+                # exit handler must restore that job instead of losing access.
+                if ! /bin/launchctl print "$workerTarget" >/dev/null 2>&1; then workerSuspended=1; fi
+                return 1
+            fi
+            workerSuspended=1
+            for _ in {1..40}; do
+                [ -z "$(worker_pids)" ] && return 0
+                sleep 0.1
+            done
+            log "Managed worker did not exit; update deferred"
+            return 1
+        }
+
+        resume_worker() {
+            [ "$workerSuspended" = "1" ] || return 0
+            managed_worker_plist || { log "Worker plist changed; cannot resume automatically"; return 1; }
+            [ "$(worker_plist_hash)" = "$workerPlistHash" ] || { log "Worker plist changed; cannot resume automatically"; return 1; }
+            if ! /bin/launchctl print "$workerTarget" >/dev/null 2>&1; then
+                /bin/launchctl bootstrap "$workerDomain" "$workerPlist" || return 1
+            fi
+            for _ in {1..40}; do
+                if workerPID="$(loaded_worker_pid)" && [ "$workerPID" != "0" ] && worker_pids | /usr/bin/grep -qx "$workerPID"; then
+                    workerSuspended=0
+                    log "Managed worker resumed"
+                    return 0
+                fi
+                sleep 0.25
+            done
+            log "Managed worker did not relaunch"
+            return 1
+        }
+
         rollback() {
             log "Rolling back to previous app"
-            pkill -x "$executableName" 2>/dev/null || true
-            rm -rf "$appPath"
-            if [ -d "$backupAppPath" ]; then
-                ditto "$backupAppPath" "$appPath"
-                open "$appPath"
-                log "Rollback complete"
-            else
+            if [ ! -d "$backupAppPath" ]; then
                 log "Rollback skipped: backup missing"
+                return 1
             fi
+            # A failed post-install worker resume may have loaded the same job.
+            # Quiesce only that exact job before restoring its old executable.
+            if [ "$workerSuspended" = "1" ] && /bin/launchctl print "$workerTarget" >/dev/null 2>&1; then
+                managed_worker_plist && [ "$(worker_plist_hash)" = "$workerPlistHash" ] && loaded_worker_pid >/dev/null || return 1
+                /bin/launchctl bootout "$workerTarget" || return 1
+                for _ in {1..40}; do
+                    [ -z "$(worker_pids)" ] && break
+                    sleep 0.1
+                done
+                [ -z "$(worker_pids)" ] || return 1
+            fi
+            stop_gui || return 1
+            rm -rf "$appPath" || return 1
+            ditto "$backupAppPath" "$appPath" || return 1
+            codesign --verify --deep --strict "$appPath" || return 1
+            open "$appPath" || return 1
+            log "Rollback restored previous app"
         }
 
         finish() {
             status=$?
+            trap - EXIT
+            set +e
             if [ "$status" -ne 0 ] && [ "$needsRollback" = "1" ]; then
-                rollback
+                rollback || { log "Rollback incomplete; previous app backup retained"; status=1; }
+            fi
+            if [ "$workerSuspended" = "1" ]; then
+                if codesign --verify --deep --strict "$appPath" && resume_worker; then
+                    log "Managed worker restored"
+                else
+                    log "Managed worker needs attention"
+                    status=1
+                fi
             fi
             hdiutil detach "$mountPath" -quiet 2>/dev/null || true
             rm -rf "$mountPath" "$stagedAppPath"
@@ -347,6 +509,9 @@ final class GitHubUpdater: ObservableObject {
             exit 1
         fi
 
+        stop_gui
+        suspend_worker
+
         rm -rf "$backupAppPath"
         if [ -d "$appPath" ]; then
             ditto "$appPath" "$backupAppPath"
@@ -355,15 +520,18 @@ final class GitHubUpdater: ObservableObject {
 
         rm -rf "$appPath"
         ditto "$stagedAppPath" "$appPath"
+        codesign --verify --deep --strict "$appPath"
+        installedVersion="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$appPath/Contents/Info.plist" 2>/dev/null || true)"
+        [ "$installedVersion" = "$stagedVersion" ] || { log "Installed version verification failed"; exit 1; }
         log "Installed version $stagedVersion"
 
         open "$appPath"
         smokePassed=0
         for _ in {1..30}; do
             sleep 0.5
-            if pgrep -x "$executableName" >/dev/null; then
+            if [ -n "$(gui_pids)" ]; then
                 sleep 3
-                if pgrep -x "$executableName" >/dev/null; then
+                if [ -n "$(gui_pids)" ]; then
                     smokePassed=1
                     break
                 fi
@@ -375,6 +543,7 @@ final class GitHubUpdater: ObservableObject {
             exit 1
         fi
 
+        resume_worker
         needsRollback=0
         rm -rf "$backupAppPath"
         log "Update install succeeded"

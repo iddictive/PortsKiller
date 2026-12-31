@@ -84,9 +84,9 @@
 
 <br />
 
-### MCP connectors
+### Remote access to this Mac
 
-**Connectors (`⌘7`)** manages a locally installed Mac MCP bridge and your own Streamable HTTP MCP endpoints. It shows local and public health, supports safe runtime settings and OAuth callbacks, and guides a new Mac through Tailscale authorization, bridge setup, and client connection. The user signs in to their own accounts; OAuth tokens and bridge secrets stay local. A saved endpoint is a connection profile, not remote OS control.
+**Remote Access (`⌘7`)** shares this Mac’s own MCP endpoint with authorized Gemini, Codex or custom clients. It shows local and public health, the live client-to-tool graph and scoped runtime permissions (including Turbo), supports exact OAuth callbacks, and guides a new Mac through Tailscale authorization, bridge setup, and client connection. The managed bridge runs as a child of a headless PortsKiller worker and its private state lives in PortsKiller’s Application Support directory. macOS system permissions are separate from MCP authorization. The user signs in to their own accounts; OAuth tokens and bridge secrets stay local. The endpoint is for access to this Mac; the graph shows observed authenticated requests, not assumed agent identity.
 
 ### Reference
 

@@ -163,7 +163,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             ("Activity", #selector(openActivityFromStatusMenu), "4"),
             ("Workspace", #selector(openOperationsFromStatusMenu), "5"),
             ("Spending", #selector(openSpendingFromStatusMenu), "6"),
-            ("Connectors", #selector(openBridgeFromStatusMenu), "7"),
+            ("Remote Access", #selector(openBridgeFromStatusMenu), "7"),
         ]
         for (title, selector, key) in routes {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)

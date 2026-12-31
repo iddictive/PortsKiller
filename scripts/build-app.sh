@@ -20,7 +20,7 @@ cp "$ROOT_DIR/.build/release/PortsKiller" "$MACOS_DIR/PortsKiller"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 # Only the reviewed connector source manifest is packaged. No local settings/state.
 mkdir -p "$RESOURCES_DIR/GeminiBridge"
-for file in server.py oauth_proxy.py browser_helper.py scoped_edit_helper.py test_server.py setup.sh start.sh install-launchagent.sh requirements.txt .env.example README.md; do
+for file in server.py oauth_proxy.py browser_helper.py scoped_edit_helper.py bridge_paths.py bridge_activity.py test_server.py test_bridge_activity.py setup.sh start.sh install-launchagent.sh requirements.txt .env.example README.md; do
     cp "$ROOT_DIR/Resources/GeminiBridge/$file" "$RESOURCES_DIR/GeminiBridge/$file"
 done
 

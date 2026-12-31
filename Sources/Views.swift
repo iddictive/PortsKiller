@@ -63,17 +63,11 @@ struct MenuContentView: View {
                 if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
                 } else if showingGeminiBridge {
-                    ScrollView {
-                        ConnectorsView(
-                            bridgeModel: geminiBridgeModel,
-                            profilesModel: connectorProfilesModel,
-                            selection: $connectorSelection
-                        )
-                            .padding(.horizontal, WorkspaceStyle.gutter)
-                            .padding(.top, 4)
-                            .padding(.bottom, 22)
-                    }
-                    .workspaceScrollEdges()
+                    ConnectorsView(
+                        bridgeModel: geminiBridgeModel,
+                        profilesModel: connectorProfilesModel,
+                        selection: $connectorSelection
+                    )
                     .task { await geminiBridgeModel.refresh() }
                 } else if showingSpending {
                     ScrollView {
@@ -200,7 +194,7 @@ struct MenuContentView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(showingSettings ? "Settings" : showingGeminiBridge ? "Connectors" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
+                Text(showingSettings ? "Settings" : showingGeminiBridge ? "Remote Access" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
                     .font(.system(size: 18, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(WorkspaceStyle.ink)
@@ -393,7 +387,7 @@ struct MenuContentView: View {
                 showingGeminiBridge = true
             } label: {
                 navLabel(
-                    "Connectors",
+                    "Remote Access",
                     symbol: "link",
                     shortcut: "⌘7",
                     selected: showingGeminiBridge,
@@ -404,8 +398,8 @@ struct MenuContentView: View {
             .keyboardShortcut("7", modifiers: .command)
             .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
             .accessibilityIdentifier("workspace.gemini-bridge-tab")
-            .accessibilityValue("Gemini Bridge: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
-            .help("Connectors (⌘7)")
+            .accessibilityValue("Mac access: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
+            .help("Remote Access (⌘7)")
 
             Spacer(minLength: 12)
 
@@ -2617,6 +2611,32 @@ struct PreferencesView: View {
                         )
                     }
                     .padding(.top, 4)
+                }
+
+                SettingsBlock {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Application data")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(WorkspaceStyle.ink)
+                            Text("Saved projects, connector settings and private runtime storage")
+                                .font(.system(size: 12))
+                                .foregroundStyle(WorkspaceStyle.mutedInk)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            let directory = PortsKillerStorage.appDirectory
+                            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                            NSWorkspace.shared.activateFileViewerSelecting([directory])
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(width: 32, height: 30)
+                        }
+                        .buttonStyle(WorkspaceButton(restingFill: true))
+                        .help("Reveal PortsKiller application data")
+                        .accessibilityLabel("Reveal application data")
+                    }
                 }
 
                 SettingsBlock {
