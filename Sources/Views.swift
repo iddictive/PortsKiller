@@ -66,7 +66,8 @@ struct MenuContentView: View {
                     ConnectorsView(
                         bridgeModel: geminiBridgeModel,
                         profilesModel: connectorProfilesModel,
-                        selection: $connectorSelection
+                        selection: $connectorSelection,
+                        registeredProjects: model.projects
                     )
                     .task { await geminiBridgeModel.refresh() }
                 } else if showingSpending {

@@ -45,6 +45,7 @@ struct ConnectorsView: View {
     // on this host-sharing surface.
     let profilesModel: ConnectorProfilesModel
     @Binding var selection: ConnectorSelection
+    var registeredProjects: [ManualProject] = []
 
     @ConnectorState private var bridgeSection: GeminiBridgeSection = .status
     @ConnectorState private var pendingAction: BridgeControl?
@@ -113,7 +114,8 @@ struct ConnectorsView: View {
                             section: bridgeSection,
                             configurationDraft: $configurationDraft,
                             configurationBaseline: $configurationBaseline,
-                            onSelectSection: selectSection
+                            onSelectSection: selectSection,
+                            registeredProjects: registeredProjects
                         )
                     }
                 }

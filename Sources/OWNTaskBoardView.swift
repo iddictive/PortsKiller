@@ -6,7 +6,9 @@ private typealias BoardState<Value> = SwiftUI.State<Value>
 /// "online agents"; a lease says who owns the task, not who is typing now.
 struct OWNTaskBoardView: View {
     let serviceRunning: Bool
+    var registeredProjects: [ManualProject] = []
     @StateObject private var model = OWNTaskBoardModel()
+    @StateObject private var runtimeRegistry = OWNRuntimeRegistryModel()
     @ObservedObject private var commentDrafts = OWNCommentDraftStore.shared
     @BoardState private var showSettings = false
     @BoardState private var showWakeProfiles = false
@@ -20,6 +22,10 @@ struct OWNTaskBoardView: View {
     @BoardState private var detailDraft = ""
     @BoardState private var showCreate = false
     @BoardState private var projection: Projection = .list
+    @BoardState private var runtimeWorkspaces: [OWNRuntimeRegisteredWorkspace] = []
+    @BoardState private var runtimeWorkspaceScanAt: Date?
+    @BoardState private var runtimeProjectIDs: [UUID] = []
+    @BoardState private var runtimeDirectories: Set<String> = []
     @BoardState private var expanded: String?
     @BoardState private var noteDraft = ""
     @BoardState private var noteAction: String?
@@ -35,6 +41,7 @@ struct OWNTaskBoardView: View {
     private enum Projection: String, CaseIterable, Identifiable {
         case list = "List"
         case kanban = "Kanban"
+        case runtimes = "Runtimes"
         var id: Self { self }
     }
 
@@ -149,6 +156,10 @@ struct OWNTaskBoardView: View {
                         "No tasks yet",
                         detail: board.projectName == nil ? "Choose a project before creating tasks." : "Create a task to queue shared work."
                     )
+                } else if projection == .runtimes {
+                    OWNRuntimeRegistryView(model: runtimeRegistry, onSelectTask: { reference in
+                        selectTask(reference.taskID)
+                    })
                 } else if projection == .kanban {
                     kanban(board)
                     if board.tasks.isEmpty {
@@ -168,11 +179,18 @@ struct OWNTaskBoardView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: serviceRunning) { await model.poll(serviceRunning: serviceRunning) }
+        .task(id: projection == .runtimes && serviceRunning) {
+            guard projection == .runtimes && serviceRunning else {
+                runtimeRegistry.markUnavailable()
+                return
+            }
+            await pollRuntimeRegistry()
+        }
         .onChange(of: model.board) { board in commentDrafts.reconcile(board) }
         .onAppear { commentDrafts.reconcile(model.board) }
         .onChange(of: projection) { _ in clearTaskSelection() }
         .sheet(isPresented: Binding(
-            get: { projection == .kanban && expanded != nil },
+            get: { projection != .list && expanded != nil },
             set: { if !$0 { clearTaskSelection() } }
         )) {
             kanbanInspector
@@ -320,7 +338,7 @@ struct OWNTaskBoardView: View {
 
     private var taskProjectionToolbar: some View {
         HStack(spacing: 8) {
-            Text("Tasks")
+            Text(projection == .runtimes ? "Runtime registry" : "Tasks")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(WorkspaceStyle.inkPrimary)
                 .accessibilityAddTraits(.isHeader)
@@ -336,6 +354,42 @@ struct OWNTaskBoardView: View {
             )
             .fixedSize()
             .accessibilityIdentifier("own-board.projection")
+        }
+    }
+
+    /// Only the selected projection performs a bounded read-only inventory.
+    /// Do not launch process scans while List/Kanban or another workspace is visible.
+    @MainActor
+    private func pollRuntimeRegistry() async {
+        while !Task.isCancelled, projection == .runtimes {
+            if let identity = model.identity, model.isOnline {
+                let observedAt = Date()
+                let observations = await Task.detached(priority: .utility) {
+                    OWNRuntimeProcessInventory.scanVerified()
+                }.value
+                guard !Task.isCancelled, projection == .runtimes else { return }
+                if let observations, model.isOnline, model.identity == identity {
+                    let projects = registeredProjects
+                    let ids = projects.map(\.id)
+                    let directories = Set(observations.compactMap { $0.cwd?.path })
+                    if runtimeProjectIDs != ids || runtimeDirectories != directories
+                        || runtimeWorkspaceScanAt.map({ observedAt.timeIntervalSince($0) >= 60 }) != false {
+                        let workspaces = await Task.detached(priority: .utility) {
+                            OWNRuntimeWorkspaceInventory.read(projects: projects, observations: observations)
+                        }.value
+                        guard !Task.isCancelled, projection == .runtimes, model.identity == identity else { return }
+                        runtimeWorkspaces = workspaces
+                        runtimeWorkspaceScanAt = observedAt
+                        runtimeProjectIDs = ids
+                        runtimeDirectories = directories
+                    }
+                    runtimeRegistry.replace(deviceID: identity.deviceID,
+                        processes: observations, workspaces: runtimeWorkspaces, bridgeActivity: model.activity,
+                        verifiedBridgeRunning: serviceRunning, board: model.board,
+                        boardVerifiedCurrent: model.isOnline, observedAt: Date())
+                } else { runtimeRegistry.markUnavailable() }
+            } else { runtimeRegistry.markUnavailable() }
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
         }
     }
 

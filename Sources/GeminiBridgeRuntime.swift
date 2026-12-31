@@ -48,18 +48,20 @@ struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
     var commandProfile: GeminiBridgeCommandProfile
     var agyEnabled: Bool
     var oauthRedirectURIs: [String] = []
+    var allowNativeLoopbackCallbacks = false
     var capabilities: GeminiBridgeCapabilities = .allEnabled
     var maxCommandTimeout: Int?
     var maxOutputBytes: Int?
     var maxFileReadBytes: Int?
 
     init(allowedRoots: [String], commandProfile: GeminiBridgeCommandProfile, agyEnabled: Bool,
-         oauthRedirectURIs: [String] = [], capabilities: GeminiBridgeCapabilities = .allEnabled,
+         oauthRedirectURIs: [String] = [], allowNativeLoopbackCallbacks: Bool = false, capabilities: GeminiBridgeCapabilities = .allEnabled,
          maxCommandTimeout: Int? = nil, maxOutputBytes: Int? = nil, maxFileReadBytes: Int? = nil) {
         self.allowedRoots = allowedRoots
         self.commandProfile = commandProfile
         self.agyEnabled = agyEnabled
         self.oauthRedirectURIs = oauthRedirectURIs
+        self.allowNativeLoopbackCallbacks = allowNativeLoopbackCallbacks
         self.capabilities = capabilities
         self.maxCommandTimeout = maxCommandTimeout
         self.maxOutputBytes = maxOutputBytes
@@ -72,6 +74,7 @@ struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
         commandProfile = try container.decode(GeminiBridgeCommandProfile.self, forKey: .commandProfile)
         agyEnabled = try container.decode(Bool.self, forKey: .agyEnabled)
         oauthRedirectURIs = container.contains(.oauthRedirectURIs) ? try container.decode([String].self, forKey: .oauthRedirectURIs) : []
+        allowNativeLoopbackCallbacks = container.contains(.allowNativeLoopbackCallbacks) ? try container.decode(Bool.self, forKey: .allowNativeLoopbackCallbacks) : false
         capabilities = container.contains(.capabilities) ? try container.decode(GeminiBridgeCapabilities.self, forKey: .capabilities) : .allEnabled
         maxCommandTimeout = container.contains(.maxCommandTimeout) ? try container.decode(Int.self, forKey: .maxCommandTimeout) : nil
         maxOutputBytes = container.contains(.maxOutputBytes) ? try container.decode(Int.self, forKey: .maxOutputBytes) : nil
@@ -83,6 +86,7 @@ struct GeminiBridgeConfiguration: Equatable, Codable, Sendable {
         case commandProfile = "command_profile"
         case agyEnabled = "agy_enabled"
         case oauthRedirectURIs = "oauth_redirect_uris"
+        case allowNativeLoopbackCallbacks = "allow_native_loopback_callbacks"
         case capabilities
         case maxCommandTimeout = "max_command_timeout"
         case maxOutputBytes = "max_output_bytes"

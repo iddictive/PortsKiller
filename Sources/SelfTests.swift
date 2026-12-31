@@ -42,6 +42,13 @@ enum SelfTests {
         let old = Data(#"{"allowed_roots":["/example/workspace"],"command_profile":"workspace","agy_enabled":true}"#.utf8)
         let config = try? JSONDecoder().decode(GeminiBridgeConfiguration.self, from: old)
         expect(config?.oauthRedirectURIs == [], "Old configuration reads without OAuth overrides")
+        expect(config?.allowNativeLoopbackCallbacks == false, "Legacy configuration does not enable native callback registration")
+        let native = Data(#"{"allowed_roots":["/example/workspace"],"command_profile":"workspace","agy_enabled":true,"allow_native_loopback_callbacks":true}"#.utf8)
+        expect((try? JSONDecoder().decode(GeminiBridgeConfiguration.self, from: native))?.allowNativeLoopbackCallbacks == true,
+               "Explicit native OAuth switch decodes")
+        let malformed = Data(#"{"allowed_roots":["/example/workspace"],"command_profile":"workspace","agy_enabled":true,"allow_native_loopback_callbacks":"true"}"#.utf8)
+        expect((try? JSONDecoder().decode(GeminiBridgeConfiguration.self, from: malformed)) == nil,
+               "Native OAuth switch rejects non-boolean values")
         expect(GeminiBridgeSnapshot.empty.canRestart == false, "Unknown launchd owner not controllable")
     }
 

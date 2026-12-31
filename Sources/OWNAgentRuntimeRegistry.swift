@@ -143,10 +143,15 @@ struct OWNAgentRuntimeRecord: Equatable, Identifiable, Sendable {
 /// The injectable reduction is also usable with a pre-existing ps snapshot.
 enum OWNRuntimeProcessInventory {
     static func scan(registeredExecutables: [OWNRuntimeExecutableRegistration] = []) -> [OWNRuntimeProcessObservation] {
+        scanVerified(registeredExecutables: registeredExecutables) ?? []
+    }
+
+    static func scanVerified(registeredExecutables: [OWNRuntimeExecutableRegistration] = []) -> [OWNRuntimeProcessObservation]? {
         let before = Date()
         let result = Shell.run("/bin/ps", ["-U", String(getuid()), "-ww", "-o", "pid=,ppid=,comm="])
-        guard result.status == 0 else { return [] }
-        return observe(samples: AgentActivityScanner.samples(result.output), ownerUID: getuid(),
+        let samples = AgentActivityScanner.samples(result.output)
+        guard result.status == 0, !samples.isEmpty else { return nil }
+        return observe(samples: samples, ownerUID: getuid(),
                        observedBefore: before, registeredExecutables: registeredExecutables,
                        inspect: kernelObserve)
     }
@@ -224,6 +229,41 @@ enum OWNRuntimeProcessInventory {
         let cwd = AgentActivityScanner.workingDirectory(pid)
         guard ProcessIdentityReader.read(pid: pid) == first, parent() == ppid, path() == executable else { return nil }
         return .init(identity: first, parentPID: ppid, executablePath: executable, cwd: cwd)
+    }
+}
+
+/// Reads only branch metadata for explicitly saved Dev projects that contain
+/// an observed runtime. No repository-wide traversal, status scan, hooks, or remote Git.
+enum OWNRuntimeWorkspaceInventory {
+    static func read(projects: [ManualProject], observations: [OWNRuntimeProcessObservation]) -> [OWNRuntimeRegisteredWorkspace] {
+        let directories = observations.compactMap(\.cwd).map { $0.standardizedFileURL.resolvingSymlinksInPath().path }
+        guard !directories.isEmpty else { return [] }
+        let now = Date()
+        var roots = Set<String>()
+        return projects.prefix(64).compactMap { project in
+            guard project.cwd.hasPrefix("/"),
+                  OperationsWorkspaceSource.hasGitRepository(at: project.cwd) else { return nil }
+            let selected = URL(fileURLWithPath: project.cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+            guard directories.contains(where: { $0 == selected.path || $0.hasPrefix(selected.path + "/") }),
+                  let root = try? OperationsWorkspaceSource.workingTree(at: selected),
+                  root.isFileURL else { return nil }
+            let canonical = root.standardizedFileURL.resolvingSymlinksInPath()
+            guard canonical.path != "/", canonical.path != FileManager.default.homeDirectoryForCurrentUser.path,
+                  directories.contains(where: { $0 == canonical.path || $0.hasPrefix(canonical.path + "/") }),
+                  roots.insert(canonical.path).inserted else { return nil }
+            guard let (data, status) = try? OperationsWorkspaceSource.git(["symbolic-ref", "--quiet", "--short", "HEAD"], at: canonical) else {
+                return .init(id: project.id, root: canonical, branch: nil, metadataObservedAt: nil)
+            }
+            if status == 0, data.count <= 1024, data.last == 10,
+               let name = String(data: data.dropLast(), encoding: .utf8),
+               !name.isEmpty, !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) {
+                return .init(id: project.id, root: canonical, branch: name, metadataObservedAt: now)
+            }
+            if status == 1, let (_, verify) = try? OperationsWorkspaceSource.git(["rev-parse", "--verify", "HEAD"], at: canonical), verify == 0 {
+                return .init(id: project.id, root: canonical, branch: nil, metadataObservedAt: now)
+            }
+            return .init(id: project.id, root: canonical, branch: nil, metadataObservedAt: nil)
+        }
     }
 }
 

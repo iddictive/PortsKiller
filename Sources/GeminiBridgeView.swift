@@ -81,6 +81,7 @@ struct GeminiBridgeView: View {
     @Binding var configurationDraft: GeminiBridgeConfiguration?
     @Binding var configurationBaseline: GeminiBridgeConfiguration?
     let onSelectSection: (GeminiBridgeSection) -> Void
+    var registeredProjects: [ManualProject] = []
 
     @BridgeState private var showCustom = false
     @BridgeState private var redirectDraft = ""
@@ -100,7 +101,8 @@ struct GeminiBridgeView: View {
             } else if section == .tasks {
                 OWNTaskBoardView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
                     && snapshot.serviceIdentityVerified && snapshot.pid != nil
-                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified)
+                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified,
+                    registeredProjects: registeredProjects)
             } else if section == .settings {
                 settingsContent
             }
@@ -681,6 +683,16 @@ struct GeminiBridgeView: View {
                         storageCard
                     }
                 }
+                OWNClientPermissionsView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
+                    && snapshot.serviceIdentityVerified && snapshot.pid != nil
+                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified)
+                    .padding(12)
+                    .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous))
+                    .accessibilityIdentifier("remote-access.client-permissions")
+                OWNNativeGUIApprovalView()
+                    .padding(12)
+                    .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous))
+                    .accessibilityIdentifier("remote-access.native-gui-lab")
             }
         } else {
             Text(model.isBusy ? "Reading settings…" : "Settings unavailable")
@@ -972,6 +984,23 @@ struct GeminiBridgeView: View {
                 Spacer(minLength: 4)
             }
 
+            Toggle(isOn: Binding(
+                get: { configurationDraft?.allowNativeLoopbackCallbacks ?? false },
+                set: { configurationDraft?.allowNativeLoopbackCallbacks = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Native desktop OAuth")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("Allows only loopback callbacks used by Codex desktop. New clients still need individual permissions.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .accessibilityIdentifier("gemini-bridge.native-oauth-callbacks")
+            WorkspaceSeparator()
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(draft.oauthRedirectURIs, id: \.self) { uri in
                     HStack(spacing: 8) {
@@ -1138,7 +1167,7 @@ struct GeminiBridgeView: View {
             VStack(alignment: .leading, spacing: 0) {
                 dataRow("Remote GUI over HTTPS", value: "Disabled")
                 WorkspaceSeparator()
-                dataRow("Resource / GUI lease locking", value: "Planned", tint: WorkspaceStyle.subtleInk)
+                dataRow("Native GUI lease", value: "Local test fixture", tint: WorkspaceStyle.mutedInk)
                 WorkspaceSeparator()
                 dataRow(
                     "Accessibility",
