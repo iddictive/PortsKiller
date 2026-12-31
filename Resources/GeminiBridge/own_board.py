@@ -16,6 +16,7 @@ from typing import Any
 
 MAX_BOARD_BYTES = 256 * 1024
 MAX_TASKS = 100
+MAX_INVITED_CLIENTS = 16
 ALIAS_RE = re.compile(r"^[a-f0-9]{24}$")
 TASK_RE = re.compile(r"^[a-f0-9]{32}$")
 CREDENTIAL_RE = re.compile(r"(?i)(?:\bbearer\s+\S+|\bauthorization\s*:|\b(?:password|token|secret|api[_ -]?key)\s*[:=]\s*\S+|\b(?:gma_|gmr_|gmc_|ghp_|sk-)[A-Za-z0-9_-]{16,}\b)")
@@ -93,9 +94,43 @@ def _clear_claim(task: dict[str, Any]) -> None:
 
 def _initial() -> dict[str, Any]:
     return {
-        "version": 1, "revision": 0, "updated_at": 0.0, "project_name": None,
-        "enabled": False, "client_alias": None, "tasks": [],
+        "version": 2, "revision": 0, "updated_at": 0.0, "project_name": None,
+        "enabled": False, "client_alias": None, "client_aliases": [], "tasks": [],
     }
+
+
+def _members(board: dict[str, Any]) -> list[str]:
+    if board["version"] == 1:
+        alias = board["client_alias"]
+        return [] if alias is None else [alias]
+    return board["client_aliases"]
+
+
+def _valid_members(value: Any) -> bool:
+    return (isinstance(value,list) and len(value) <= MAX_INVITED_CLIENTS
+            and all(isinstance(alias,str) and ALIAS_RE.fullmatch(alias) for alias in value)
+            and len(value) == len(set(value)))
+
+
+def _replace_members(board: dict[str, Any], members: list[str], enabled: bool, now: float) -> None:
+    """Remove only affected claims/assignments; keep historical attribution."""
+    removed = set(_members(board)) - set(members)
+    for task in board["tasks"]:
+        changed = False
+        if task["assigned_to"] in removed:
+            task["assigned_to"] = None
+            changed = True
+        if task["claimed_by"] in removed:
+            task["status"] = "todo"
+            _clear_claim(task)
+            changed = True
+        if changed:
+            if task["revision"] >= 2**53 - 1:
+                raise _storage()
+            task["revision"] += 1
+            task["updated_at"] = now
+    board.update(version=2,enabled=enabled,client_aliases=list(members),
+                 client_alias=members[0] if members else None)
 
 
 class OWNBoard:
@@ -138,6 +173,12 @@ class OWNBoard:
                 raise _storage()
             data = json.loads(raw)
             self._validate(data)
+            if data["version"] == 1:
+                # Lazy migration: no data write or revision bump on a read.
+                # The first changed owner/task mutation persists v2 atomically.
+                members = _members(data)
+                data["version"] = 2
+                data["client_aliases"] = members
             return data
         except (OSError, ValueError, UnicodeError, TypeError, KeyError, OverflowError):
             raise _storage() from None
@@ -147,9 +188,12 @@ class OWNBoard:
             os.close(fd)
 
     def _validate(self, board: Any) -> None:
+        if not isinstance(board,dict) or type(board.get("version")) is not int or board["version"] not in (1,2):
+            raise _storage()
         keys = {"version", "revision", "updated_at", "project_name", "enabled", "client_alias", "tasks"}
-        if (not isinstance(board, dict) or set(board) != keys or board["version"] != 1
-                or not _integer(board["revision"]) or not _timestamp(board["updated_at"])
+        if board["version"] == 2:
+            keys.add("client_aliases")
+        if (set(board) != keys or not _integer(board["revision"]) or not _timestamp(board["updated_at"])
                 or type(board["enabled"]) is not bool or not isinstance(board["tasks"], list)
                 or len(board["tasks"]) > MAX_TASKS):
             raise _storage()
@@ -158,9 +202,12 @@ class OWNBoard:
         if project is not None:
             if _text(project, 100, self._forbidden, required=True) != project:
                 raise _storage()
-        if board["enabled"] and (project is None or alias is None):
-            raise _storage()
         if alias is not None and (not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias)):
+            raise _storage()
+        members = _members(board)
+        if not _valid_members(members) or alias != (members[0] if members else None):
+            raise _storage()
+        if board["enabled"] and (project is None or not members):
             raise _storage()
         task_keys = {"id","revision","title","detail","status","created_at","updated_at","created_by",
                      "assigned_to","claimed_by","lease_until","handoff_note","completed_by","completed_at"}
@@ -180,10 +227,10 @@ class OWNBoard:
                 raise _storage()
             if t["handoff_note"] is not None and _text(t["handoff_note"], 1200, self._forbidden) != t["handoff_note"]:
                 raise _storage()
-            if t["assigned_to"] is not None and t["assigned_to"] not in ("owner", alias):
+            if t["assigned_to"] is not None and t["assigned_to"] not in ("owner", *members):
                 raise _storage()
             if t["status"] == "claimed":
-                if (not _actor(t["claimed_by"]) or t["claimed_by"] not in ("owner", alias)
+                if (not _actor(t["claimed_by"]) or t["claimed_by"] not in ("owner", *members)
                         or not _timestamp(t["lease_until"])):
                     raise _storage()
             elif t["claimed_by"] is not None or t["lease_until"] is not None:
@@ -235,7 +282,7 @@ class OWNBoard:
             raise _denied()
         if principal.owner and (owner_read or board["project_name"] is not None):
             return
-        if not board["enabled"] or not board["client_alias"] or principal.id != board["client_alias"]:
+        if not board["enabled"] or principal.id not in _members(board):
             raise _denied()
 
     def _response(self, board: dict[str, Any], principal: BoardPrincipal) -> dict[str, Any]:
@@ -274,7 +321,9 @@ class OWNBoard:
             raise _invalid()
         action = request.get("action")
         fields = {
-            "configure": {"action","expected_revision","project_name","enabled","client_alias"},
+            "configure": {"action","expected_revision","project_name","enabled","client_alias","client_aliases"},
+            "invite": {"action","expected_revision","client_alias"},
+            "remove_invite": {"action","expected_revision","client_alias"},
             "create": {"action","expected_revision","title","detail"},
             "update": {"action","expected_revision","task_id","title","detail"},
             "assign": {"action","expected_revision","task_id","assignee"},
@@ -290,7 +339,7 @@ class OWNBoard:
         expected = request.get("expected_revision")
         if not _integer(expected):
             raise _invalid("An exact current revision is required.")
-        if action in {"configure","assign","reopen"} and not principal.owner:
+        if action in {"configure","invite","remove_invite","assign","reopen"} and not principal.owner:
             raise _denied("Only the local owner can perform this board operation.")
         forbidden = self._forbidden + principal.forbidden
         with self._lock:
@@ -298,10 +347,10 @@ class OWNBoard:
             try:
                 board = self._read(dfd)
                 now = self._clock()
-                self._permission(board, principal, owner_read=action == "configure")
+                self._permission(board, principal, owner_read=action in {"configure","invite","remove_invite"})
                 # Don't copy/store actor-provided credentials as task metadata.
                 self._response(board, principal)
-                if action in {"configure", "create"} and expected != board["revision"]:
+                if action in {"configure","invite","remove_invite","create"} and expected != board["revision"]:
                     raise _conflict()
                 if board["revision"] >= 2**53 - 1:
                     raise _storage()
@@ -309,33 +358,59 @@ class OWNBoard:
                     if not isinstance(request.get("project_name"), str) or type(request.get("enabled")) is not bool:
                         raise _invalid("Project name and enabled flag are required.")
                     name = _text(request["project_name"],100,forbidden,required=True)
-                    alias = request.get("client_alias")
-                    if request["enabled"] and alias is None:
-                        raise _invalid("Sharing requires an explicitly approved OAuth client.")
-                    if alias is not None and (not isinstance(alias,str) or not ALIAS_RE.fullmatch(alias)
-                                              or ((request["enabled"] or alias != board["client_alias"])
-                                                  and alias not in (eligible_aliases or set()))):
-                        raise _invalid("Select an explicitly approved OAuth client.")
+                    previous_members = _members(board)
+                    enabled = request["enabled"]
+                    if "client_aliases" in request:
+                        members = request["client_aliases"]
+                        if not _valid_members(members):
+                            raise _invalid(f"Use distinct approved client aliases, at most {MAX_INVITED_CLIENTS}.")
+                        if "client_alias" in request and request["client_alias"] != (members[0] if members else None):
+                            raise _invalid("Legacy client alias does not match the participant list.")
+                    elif "client_alias" in request:
+                        if len(previous_members) > 1:
+                            raise _invalid("Use the full participant list for a board with multiple clients.")
+                        member = request["client_alias"]
+                        members = [] if member is None else [member]
+                        if not _valid_members(members):
+                            raise _invalid("Select an explicitly approved OAuth client.")
+                    else:
+                        # Omitting the participant field must not silently revoke
+                        # existing invitations. Explicit [] removes all.
+                        members = previous_members
+                    if enabled and not members:
+                        raise _invalid("Sharing requires explicitly approved OAuth clients.")
+                    required_eligible = set(members) if enabled else set(members)-set(previous_members)
+                    if not required_eligible.issubset(eligible_aliases or set()):
+                        raise _invalid("Select only explicitly approved OAuth clients.")
                     if board["tasks"] and board["project_name"] != name:
                         raise _invalid("This board already belongs to another project.")
-                    old_alias = board["client_alias"]
-                    if (name == board["project_name"] and alias == old_alias
-                            and request["enabled"] == board["enabled"]):
+                    if (name == board["project_name"] and members == previous_members
+                            and enabled == board["enabled"]):
                         return self._response(board,principal)
-                    if old_alias and old_alias != alias:
-                        for task in board["tasks"]:
-                            changed = False
-                            if task["assigned_to"] == old_alias:
-                                task["assigned_to"] = None
-                                changed = True
-                            if task["claimed_by"] == old_alias:
-                                task["status"] = "todo"
-                                _clear_claim(task)
-                                changed = True
-                            if changed:
-                                task["revision"] += 1
-                                task["updated_at"] = now
-                    board.update(project_name=name,enabled=request["enabled"],client_alias=alias)
+                    _replace_members(board,members,enabled,now)
+                    board["project_name"] = name
+                elif action in {"invite","remove_invite"}:
+                    if board["project_name"] is None:
+                        raise _invalid("Configure the project first.")
+                    alias = request.get("client_alias")
+                    if not isinstance(alias,str) or not ALIAS_RE.fullmatch(alias):
+                        raise _invalid("Select an explicitly approved OAuth client.")
+                    members = list(_members(board))
+                    if action == "invite":
+                        if alias not in (eligible_aliases or set()):
+                            raise _invalid("Select an explicitly approved OAuth client.")
+                        if alias in members:
+                            return self._response(board,principal)
+                        if len(members) >= MAX_INVITED_CLIENTS:
+                            raise _invalid("Board invitation limit reached.")
+                        members.append(alias)
+                    else:
+                        if alias not in members:
+                            return self._response(board,principal)
+                        members.remove(alias)
+                    # Invitation itself does not silently enable public sharing.
+                    # Removing the final participant automatically makes it private.
+                    _replace_members(board,members,board["enabled"] and bool(members),now)
                 elif action == "create":
                     if len(board["tasks"]) >= MAX_TASKS:
                         raise _invalid("Board task limit reached.")
@@ -366,8 +441,8 @@ class OWNBoard:
                         if active or task["status"] == "done":
                             raise _conflict()
                         assignee = request.get("assignee")
-                        if assignee is not None and (not _actor(assignee) or assignee not in ("owner",board["client_alias"])):
-                            raise _invalid("Assign only to the owner or invited client.")
+                        if assignee is not None and (not _actor(assignee) or assignee not in ("owner",*_members(board))):
+                            raise _invalid("Assign only to the owner or an invited client.")
                         task["assigned_to"] = assignee
                     elif action == "claim":
                         if task["status"] not in ("todo","claimed") or (active and not holder):

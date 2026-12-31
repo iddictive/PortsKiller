@@ -117,6 +117,105 @@ class BoardUnitTests(unittest.TestCase):
         self.assertIsNone(handed["claimed_by"])
 
 
+    def test_v1_lazy_migration_multiple_invites_and_removal(self):
+        second_alias="b"*24
+        second=BoardPrincipal(second_alias,False)
+        self.configure()
+        first=self.create("First task")["tasks"][0]
+        first=self.op(self.owner,"assign",first,assignee=self.alias)["tasks"][0]
+        first=self.op(self.remote,"claim",first)["tasks"][0]
+        old=json.loads(self.path.read_text())
+        old["version"]=1
+        old.pop("client_aliases")
+        self.path.write_text(json.dumps(old))
+        migrated=OWNBoard(self.path,clock=lambda:self.now)
+        snapshot=migrated.list(self.owner)
+        self.assertEqual(snapshot["version"],2)
+        self.assertEqual(snapshot["client_aliases"],[self.alias])
+        self.assertEqual(snapshot["client_alias"],self.alias)
+        self.assertEqual(snapshot["revision"],old["revision"])
+        self.assertEqual(snapshot["tasks"][0],first)
+        self.assertEqual(json.loads(self.path.read_text())["version"],1)
+        self.assertEqual(migrated.list(self.remote)["tasks"][0],first)
+        with self.assertRaises(BoardError):
+            migrated.manage(self.owner,{"action":"invite","expected_revision":snapshot["revision"],"client_alias":second_alias},{self.alias})
+        invited=migrated.manage(self.owner,{"action":"invite","expected_revision":snapshot["revision"],"client_alias":second_alias},{self.alias,second_alias})
+        self.assertEqual(invited["client_aliases"],[self.alias,second_alias])
+        self.assertEqual(invited["client_alias"],self.alias)
+        self.assertEqual(invited["tasks"][0],first)
+        self.assertEqual(json.loads(self.path.read_text())["version"],2)
+        self.assertEqual(migrated.list(second)["tasks"][0],first)
+        # The previous UI's single-choice configure must never remove the new client.
+        with self.assertRaises(BoardError):
+            migrated.manage(self.owner,{"action":"configure","expected_revision":invited["revision"],
+                    "project_name":"Fixture","enabled":True,"client_alias":self.alias},{self.alias,second_alias})
+        self.assertEqual(migrated.list(second)["revision"],invited["revision"])
+        parent=migrated.manage(second,{"action":"create","expected_revision":invited["revision"],"title":"Second task"})
+        t=parent["tasks"][1]
+        assigned=migrated.manage(self.owner,{"action":"assign","expected_revision":t["revision"],"task_id":t["id"],"assignee":second_alias})
+        t=assigned["tasks"][1]
+        with self.assertRaises(BoardError):
+            migrated.manage(self.remote,{"action":"claim","expected_revision":t["revision"],"task_id":t["id"]})
+        claimed=migrated.manage(second,{"action":"claim","expected_revision":t["revision"],"task_id":t["id"]})
+        second_task=claimed["tasks"][1]
+        # Preserve historical attribution for already completed tasks.
+        created=migrated.manage(second,{"action":"create","expected_revision":claimed["revision"],"title":"Completed second"})
+        done=created["tasks"][2]
+        started=migrated.manage(second,{"action":"claim","expected_revision":done["revision"],"task_id":done["id"]})
+        done=started["tasks"][2]
+        completed=migrated.manage(second,{"action":"complete","expected_revision":done["revision"],"task_id":done["id"],"note":"Finished"})
+        historical=completed["tasks"][2]
+        restarted=OWNBoard(self.path,clock=lambda:self.now)
+        self.assertEqual(restarted.list(self.owner),completed)
+        removed=restarted.manage(self.owner,{"action":"remove_invite","expected_revision":completed["revision"],"client_alias":second_alias})
+        self.assertEqual(removed["client_aliases"],[self.alias])
+        self.assertEqual(removed["tasks"][0],first)
+        self.assertEqual(removed["tasks"][1]["status"],"todo")
+        self.assertIsNone(removed["tasks"][1]["assigned_to"])
+        self.assertIsNone(removed["tasks"][1]["claimed_by"])
+        self.assertIsNone(removed["tasks"][1]["lease_until"])
+        self.assertEqual(removed["tasks"][1]["revision"],second_task["revision"]+1)
+        self.assertEqual(removed["tasks"][2],historical)
+        with self.assertRaises(BoardError):
+            restarted.list(second)
+        self.assertEqual(restarted.list(self.remote)["client_aliases"],[self.alias])
+        last=restarted.manage(self.owner,{"action":"remove_invite","expected_revision":removed["revision"],"client_alias":self.alias})
+        self.assertFalse(last["enabled"])
+        self.assertEqual(last["client_aliases"],[])
+        self.assertIsNone(last["client_alias"])
+        self.assertEqual(last["tasks"][0]["status"],"todo")
+        with self.assertRaises(BoardError):
+            restarted.list(self.remote)
+        self.assertEqual(last["tasks"][2]["created_by"],second_alias)
+        self.assertEqual(last["tasks"][2]["completed_by"],second_alias)
+
+    def test_multi_member_exact_approval_bounds_and_private_invite(self):
+        private=self.configure(False)
+        second_alias="b"*24
+        second=BoardPrincipal(second_alias,False)
+        invalid_lists = ([self.alias,self.alias],[self.alias,"not-an-alias"],[self.alias,second_alias],
+                         [format(n,"024x") for n in range(17)])
+        for members in invalid_lists:
+            with self.assertRaises(BoardError):
+                self.board.manage(self.owner,{"action":"configure","expected_revision":private["revision"],
+                    "project_name":"Fixture","enabled":True,"client_aliases":members},{self.alias})
+        invite=self.board.manage(self.owner,{"action":"invite","expected_revision":private["revision"],"client_alias":second_alias},{second_alias})
+        self.assertFalse(invite["enabled"])
+        self.assertEqual(invite["client_aliases"],[second_alias])
+        with self.assertRaises(BoardError):
+            self.board.list(second)
+        enabled=self.board.manage(self.owner,{"action":"configure","expected_revision":invite["revision"],
+                    "project_name":"Fixture","enabled":True,"client_aliases":[second_alias,self.alias]},{second_alias,self.alias})
+        self.assertEqual(enabled["client_alias"],second_alias)
+        self.assertTrue(self.board.list(second)["enabled"])
+        self.assertTrue(self.board.list(self.remote)["enabled"])
+        with self.assertRaises(BoardError):
+            self.board.manage(second,{"action":"remove_invite","expected_revision":enabled["revision"],"client_alias":self.alias})
+        with self.assertRaises(BoardError):
+            self.board.manage(self.owner,{"action":"configure","expected_revision":enabled["revision"],
+                    "project_name":"Fixture","enabled":True,"client_aliases":[second_alias,self.alias],"client_alias":self.alias},{second_alias,self.alias})
+
+
 class BoardHTTPTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="own-board-http-")
@@ -235,11 +334,62 @@ class BoardHTTPTests(unittest.TestCase):
         rejected=self.client.post(self.base+"/mcp",headers=self.headers(t1),json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list","arguments":{}}})
         self.assertEqual(rejected.status_code,401)
 
+    def test_second_invite_exact_identity_removal_and_oauth_revoke(self):
+        c1,t1=self.mint("Same label");c2,t2=self.mint("Same label");c3,t3=self.mint("Same label")
+        a1=client_alias(self.static.encode(),b"oauth",c1.encode())
+        a2=client_alias(self.static.encode(),b"oauth",c2.encode())
+        a3=client_alias(self.static.encode(),b"oauth",c3.encode())
+        registered=self.client.post(self.base+"/register",json={"client_name":"Same label","redirect_uris":[self.callback],"token_endpoint_auth_method":"none"})
+        self.assertEqual(registered.status_code,201)
+        not_approved=client_alias(self.static.encode(),b"oauth",registered.json()["client_id"].encode())
+        configured=self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_aliases":[a1]})
+        self.assertEqual(configured.status_code,200)
+        board=configured.json()["board"]
+        self.assertNotIn(not_approved,{x["alias"] for x in configured.json()["eligible_clients"]})
+        self.assertEqual(self.endpoint({"action":"invite","expected_revision":board["revision"],"client_alias":not_approved}).status_code,400)
+        self.assertEqual(self.endpoint({"action":"invite","expected_revision":board["revision"],"client_alias":a2},token=t1).status_code,403)
+        self.assertEqual(self.rpc(t2,"board_list",{})["code"],"denied")
+        invited=self.endpoint({"action":"invite","expected_revision":board["revision"],"client_alias":a2})
+        self.assertEqual(invited.status_code,200)
+        board=invited.json()["board"]
+        self.assertEqual(board["client_aliases"],[a1,a2])
+        self.assertTrue(self.rpc(t1,"board_list",{})["ok"])
+        self.assertTrue(self.rpc(t2,"board_list",{})["ok"])
+        self.assertEqual(self.rpc(t3,"board_list",{})["code"],"denied")
+        created=self.rpc(t2,"board_manage",{"action":"create","expected_revision":board["revision"],"title":"Second member"})
+        task=created["board"]["tasks"][0]
+        assigned=self.endpoint({"action":"assign","expected_revision":task["revision"],"task_id":task["id"],"assignee":a2})
+        task=assigned.json()["board"]["tasks"][0]
+        self.assertEqual(self.rpc(t1,"board_manage",{"action":"claim","expected_revision":task["revision"],"task_id":task["id"]})["code"],"denied")
+        claimed=self.rpc(t2,"board_manage",{"action":"claim","expected_revision":task["revision"],"task_id":task["id"]})
+        self.assertTrue(claimed["ok"])
+        task=claimed["board"]["tasks"][0]
+        self.assertEqual(task["claimed_by"],a2)
+        removed=self.endpoint({"action":"remove_invite","expected_revision":claimed["board"]["revision"],"client_alias":a2})
+        self.assertEqual(removed.status_code,200)
+        board=removed.json()["board"]
+        self.assertEqual(board["client_aliases"],[a1])
+        self.assertEqual(board["tasks"][0]["status"],"todo")
+        self.assertIsNone(board["tasks"][0]["assigned_to"])
+        self.assertIsNone(board["tasks"][0]["claimed_by"])
+        self.assertEqual(self.rpc(t2,"board_list",{})["code"],"denied")
+        # Board membership does not widen or replace the existing OAuth gate.
+        self.assertTrue(self.rpc(t2,"system_status",{})["ok"])
+        invited=self.endpoint({"action":"invite","expected_revision":board["revision"],"client_alias":a2})
+        self.assertEqual(invited.status_code,200)
+        self.client.post(self.base+"/revoke",data={"token":t2,"token_type_hint":"access_token","client_id":c2})
+        rejected=self.client.post(self.base+"/mcp",headers=self.headers(t2),json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list","arguments":{}}})
+        self.assertEqual(rejected.status_code,401)
+        self.assertTrue(self.rpc(t1,"board_list",{})["ok"])
+        self.assertEqual(self.rpc(t3,"board_list",{})["code"],"denied")
+
     def test_stateful_session_never_inherits_owner_identity(self):
         c1,t1=self.mint("Invited")
-        _,t2=self.mint("Not invited")
+        c2,t2=self.mint("Second invited")
+        _,t3=self.mint("Not invited")
         alias=client_alias(self.static.encode(),b"oauth",c1.encode())
-        configured=self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_alias":alias})
+        second=client_alias(self.static.encode(),b"oauth",c2.encode())
+        configured=self.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_aliases":[alias,second]})
         self.assertEqual(configured.status_code,200)
         init=self.client.post(self.base+"/mcp",headers=self.headers(self.static),json={"jsonrpc":"2.0","id":1,"method":"initialize",
                "params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"Fixture","version":"1"}}})
@@ -256,10 +406,15 @@ class BoardHTTPTests(unittest.TestCase):
             self.assertEqual(result.status_code,200)
             obj=_parse_mcp_response(result)["result"]
             return obj.get("structuredContent") or json.loads(obj["content"][0]["text"])
+        self.assertEqual(call(t3)["code"],"denied")
+        self.assertTrue(call(t1)["ok"])
+        self.assertTrue(call(t2)["ok"])
+        self.assertTrue(call(self.static)["ok"])
+        removed=self.endpoint({"action":"remove_invite","expected_revision":configured.json()["board"]["revision"],"client_alias":second})
+        self.assertEqual(removed.status_code,200)
         self.assertEqual(call(t2)["code"],"denied")
         self.assertTrue(call(t1)["ok"])
-        self.assertTrue(call(self.static)["ok"])
-        self.assertEqual(call(t2)["code"],"denied")
+        self.assertEqual(call(t3)["code"],"denied")
 
 if __name__=="__main__":
     logging.disable(logging.CRITICAL)

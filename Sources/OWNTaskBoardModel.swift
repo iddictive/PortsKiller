@@ -74,19 +74,53 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
     let updatedAt: Double
     let projectName: String?
     let enabled: Bool
+    // Retained wire projection for legacy compatibility. Authorization is
+    // based exclusively on the normalized, ordered participant list.
     let clientAlias: String?
+    let clientAliases: [String]
     let tasks: [TaskRecord]
+
+    static let maxInvitedClients = 16
 
     enum CodingKeys: String, CodingKey {
         case version, revision, enabled, tasks
         case updatedAt = "updated_at", projectName = "project_name", clientAlias = "client_alias"
+        case clientAliases = "client_aliases"
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        version = try fields.decode(Int.self, forKey: .version)
+        revision = try fields.decode(Int.self, forKey: .revision)
+        updatedAt = try fields.decode(Double.self, forKey: .updatedAt)
+        projectName = try fields.decodeIfPresent(String.self, forKey: .projectName)
+        enabled = try fields.decode(Bool.self, forKey: .enabled)
+        guard fields.contains(.clientAlias) else {
+            throw DecodingError.keyNotFound(CodingKeys.clientAlias, .init(codingPath: fields.codingPath, debugDescription: "Missing client alias projection."))
+        }
+        clientAlias = try fields.decodeIfPresent(String.self, forKey: .clientAlias)
+        if version == 1 {
+            guard !fields.contains(.clientAliases) else {
+                throw DecodingError.dataCorruptedError(forKey: .clientAliases, in: fields, debugDescription: "Invalid legacy participant list.")
+            }
+            clientAliases = clientAlias.map { [$0] } ?? []
+        } else if version == 2 {
+            clientAliases = try fields.decode([String].self, forKey: .clientAliases)
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .version, in: fields, debugDescription: "Unsupported board version.")
+        }
+        tasks = try fields.decode([TaskRecord].self, forKey: .tasks)
     }
 
     func validated(now: Double = Date().timeIntervalSince1970) -> Self? {
-        guard version == 1, revision >= 0, Self.validTime(updatedAt, now: now),
+        let members = Set(clientAliases)
+        guard (version == 1 || version == 2), (0...9_007_199_254_740_991).contains(revision), Self.validTime(updatedAt, now: now),
               projectName.map({ Self.validText($0, limit: 100, allowEmpty: false) }) ?? true,
-              !enabled || (projectName != nil && clientAlias != nil),
-              clientAlias.map(Self.validAlias) ?? true, tasks.count <= 100 else { return nil }
+              !enabled || (projectName != nil && !clientAliases.isEmpty),
+              clientAlias == clientAliases.first,
+              clientAliases.count <= Self.maxInvitedClients, members.count == clientAliases.count,
+              clientAliases.allSatisfy(Self.validAlias),
+              version != 1 || clientAliases.count <= 1, tasks.count <= 100 else { return nil }
         var ids = Set<String>()
         for task in tasks {
             guard Self.validID(task.id), ids.insert(task.id).inserted, task.revision >= 1, task.revision <= revision,
@@ -100,10 +134,10 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
                   task.completedAt.map({ Self.validTime($0, now: now) }) ?? true,
                   task.leaseUntil.map({ $0.isFinite && $0 >= 0 && $0 <= now + 7200 }) ?? true else { return nil }
             if task.status == .claimed {
-                guard let actor = task.claimedBy, actor == "owner" || actor == clientAlias,
+                guard let actor = task.claimedBy, actor == "owner" || members.contains(actor),
                       task.leaseUntil != nil else { return nil }
             } else if task.claimedBy != nil || task.leaseUntil != nil { return nil }
-            if let actor = task.assignedTo, actor != "owner", actor != clientAlias { return nil }
+            if let actor = task.assignedTo, actor != "owner", !members.contains(actor) { return nil }
             if task.status == .done {
                 guard task.completedBy != nil, task.completedAt != nil else { return nil }
             } else if task.completedBy != nil || task.completedAt != nil { return nil }
@@ -161,7 +195,7 @@ private enum OWNTaskBoardFailure: Error {
         switch self {
         case .unavailable: "The local bridge is unavailable. The saved board is read-only."
         case .invalidResponse: "The board response was invalid. Nothing was displayed as live."
-        case .conflict: "The task changed elsewhere. Check the latest state and try again."
+        case .conflict: "The board or task changed elsewhere. Check the latest state and try again."
         case .denied: "This action is not permitted in the current task state."
         case .invalid: "The board rejected the request. Check the task fields."
         case .failed: "The bridge did not confirm the change. Check the latest state before retrying."
@@ -296,11 +330,36 @@ final class OWNTaskBoardModel: ObservableObject {
         isLoading = false
     }
 
-    func configure(project: String, enabled: Bool, clientAlias: String?) async -> Bool {
-        guard let board else { return false }
-        return await mutate(["action": "configure", "expected_revision": board.revision,
-                             "project_name": project, "enabled": enabled,
-                             "client_alias": clientAlias as Any? ?? NSNull()])
+    /// Changing the project/share switch never replaces invitations. Use the
+    /// full current participant list with its board revision, not a stale
+    /// single-client picker or an invitation draft.
+    func configure(project: String, enabled: Bool) async -> Bool {
+        guard let board, !enabled || !board.clientAliases.isEmpty else { return false }
+        var payload: [String: Any] = ["action": "configure", "expected_revision": board.revision,
+                                      "project_name": project, "enabled": enabled]
+        if board.version == 2 {
+            payload["client_aliases"] = board.clientAliases
+        } else {
+            // A still-running v1 service supports existing project/share
+            // settings only; its sole invitation is preserved unchanged.
+            payload["client_alias"] = board.clientAliases.first as Any? ?? NSNull()
+        }
+        return await mutate(payload)
+    }
+
+    func invite(alias: String) async -> Bool {
+        guard let board, board.version == 2, board.projectName != nil,
+              !board.clientAliases.contains(alias),
+              board.clientAliases.count < OWNTaskBoardDocument.maxInvitedClients,
+              clients.contains(where: { $0.alias == alias }) else { return false }
+        return await mutate(["action": "invite", "expected_revision": board.revision,
+                             "client_alias": alias])
+    }
+
+    func removeInvite(alias: String) async -> Bool {
+        guard let board, board.version == 2, board.clientAliases.contains(alias) else { return false }
+        return await mutate(["action": "remove_invite", "expected_revision": board.revision,
+                             "client_alias": alias])
     }
 
     func create(title: String, detail: String) async -> Bool {
@@ -322,10 +381,17 @@ final class OWNTaskBoardModel: ObservableObject {
     func actorName(_ actor: String?) -> String {
         guard let actor else { return "Unassigned" }
         if actor == "owner" { return "This Mac (owner)" }
-        let label = clients.first(where: { $0.alias == actor })?.name
-            ?? activity?.clients.first(where: { $0.id == actor })?.name
         let suffix = String(actor.prefix(8))
-        return "\(label ?? "Client") [\(suffix)]"
+        return "\(clientName(actor) ?? "Client") [\(suffix)]"
+    }
+
+    func clientName(_ alias: String) -> String? {
+        clients.first(where: { $0.alias == alias })?.name
+            ?? activity?.clients.first(where: { $0.id == alias })?.name
+    }
+
+    func isEligible(_ alias: String) -> Bool {
+        clients.contains { $0.alias == alias }
     }
 
     private func mutate(_ payload: [String: Any]) async -> Bool {

@@ -8,9 +8,13 @@ struct OWNTaskBoardView: View {
     let serviceRunning: Bool
     @StateObject private var model = OWNTaskBoardModel()
     @BoardState private var showSettings = false
+    @BoardState private var showWakeProfiles = false
     @BoardState private var projectDraft = ""
-    @BoardState private var inviteDraft = ""
     @BoardState private var shareDraft = false
+    @BoardState private var settingsProjectBaseline: String?
+    @BoardState private var settingsShareBaseline = false
+    @BoardState private var invitation: InvitationAction?
+    @BoardState private var showAllParticipants = false
     @BoardState private var titleDraft = ""
     @BoardState private var detailDraft = ""
     @BoardState private var showCreate = false
@@ -19,6 +23,12 @@ struct OWNTaskBoardView: View {
     @BoardState private var noteAction: String?
 
     private typealias Record = OWNTaskBoardDocument.TaskRecord
+
+    private struct InvitationAction {
+        let alias: String
+        let name: String
+        let removing: Bool
+    }
 
     private enum Group: String, CaseIterable, Identifiable {
         case available = "Available", assigned = "Assigned", claimed = "In progress", blocked = "Blocked", done = "Done"
@@ -57,11 +67,26 @@ struct OWNTaskBoardView: View {
                 }
                 Spacer(minLength: 6)
                 Button {
+                    showWakeProfiles.toggle()
+                    if showWakeProfiles { showSettings = false; showCreate = false }
+                } label: {
+                    Label("Wake", systemImage: "envelope.badge")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(WorkspaceButton(selected: showWakeProfiles, restingFill: true))
+                .accessibilityIdentifier("own-board.wake-profiles")
+                .help("Configure agent wake channels")
+                Button {
                     if showSettings { showSettings = false }
                     else if let board = model.board {
+                        showWakeProfiles = false
                         projectDraft = board.projectName ?? ""
-                        inviteDraft = board.clientAlias ?? ""
                         shareDraft = board.enabled
+                        settingsProjectBaseline = board.projectName
+                        settingsShareBaseline = board.enabled
                         showSettings = true
                     }
                 } label: {
@@ -72,10 +97,11 @@ struct OWNTaskBoardView: View {
                 }
                 .buttonStyle(WorkspaceButton(selected: showSettings, restingFill: true))
                 .accessibilityLabel("Board settings")
-                .help("Choose a project and invited client")
+                .help("Project and sharing settings")
                 .disabled(!model.canMutate)
                 Button {
                     showCreate.toggle()
+                    if showCreate { showWakeProfiles = false }
                 } label: {
                     Label("New task", systemImage: "plus")
                         .font(.system(size: 12, weight: .semibold))
@@ -87,6 +113,12 @@ struct OWNTaskBoardView: View {
                 .accessibilityIdentifier("own-board.new-task")
             }
 
+            if showWakeProfiles {
+                OWNWakeProfilesView()
+                    .padding(12)
+                    .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+                    .accessibilityIdentifier("own-board.wake-profile-settings")
+            }
             if showSettings, model.board != nil { settings }
             if showCreate { createForm }
 
@@ -102,6 +134,7 @@ struct OWNTaskBoardView: View {
                 ProgressView().controlSize(.small)
                     .frame(maxWidth: .infinity, minHeight: 72)
             } else if let board = model.board {
+                participants(board)
                 if board.tasks.isEmpty {
                     empty(
                         "No tasks yet",
@@ -110,7 +143,6 @@ struct OWNTaskBoardView: View {
                 } else {
                     queuedTasks(board)
                 }
-                clientsLine(board)
             } else {
                 empty("Board unavailable", detail: serviceRunning
                       ? "The verified local bridge did not return a valid board."
@@ -119,42 +151,80 @@ struct OWNTaskBoardView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: serviceRunning) { await model.poll(serviceRunning: serviceRunning) }
+        .alert(invitation?.removing == true ? "Remove board invitation?" : "Invite client to this board?",
+               isPresented: Binding(
+                get: { invitation != nil },
+                set: { if !$0 { invitation = nil } }
+               ), presenting: invitation) { action in
+            Button("Cancel", role: .cancel) { invitation = nil }
+            Button(action.removing ? "Remove invitation" : "Invite client", role: action.removing ? .destructive : nil) {
+                invitation = nil
+                Task {
+                    if action.removing { _ = await model.removeInvite(alias: action.alias) }
+                    else { _ = await model.invite(alias: action.alias) }
+                }
+            }
+        } message: { action in
+            if action.removing {
+                Text("\(action.name) will lose board access. Its task assignments and claims will be released. Other participants and MCP authorization are unchanged. If this is the final invitation, sharing turns off.")
+            } else if model.board?.enabled == true {
+                Text("\(action.name) will gain access to this project's shared task board. Existing invitations remain.")
+            } else {
+                Text("\(action.name) will be included in the invitations. Access stays paused until you enable board sharing in Settings.")
+            }
+        }
         .accessibilityIdentifier("own-board")
     }
 
     private var boardStatus: String {
         if model.isLoading { return "Checking local bridge…" }
-        guard model.isOnline else { return "Saved state · Read-only" }
+        guard model.isOnline else { return "Saved state, read-only" }
         guard let board = model.board else { return "Not available" }
-        if board.enabled, let client = board.clientAlias {
-            return "Shared with \(model.actorName(client))"
+        if board.enabled {
+            if board.clientAliases.count == 1, let alias = board.clientAliases.first {
+                return "Shared with \(model.actorName(alias))"
+            }
+            return "Shared with \(board.clientAliases.count) invited clients"
+        }
+        if !board.clientAliases.isEmpty {
+            return "Sharing paused, \(board.clientAliases.count) saved \(board.clientAliases.count == 1 ? "invitation" : "invitations")"
         }
         return "Private to this Mac"
+    }
+
+    private var settingsChangedElsewhere: Bool {
+        guard let board = model.board else { return true }
+        return board.projectName != settingsProjectBaseline || board.enabled != settingsShareBaseline
     }
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 9) {
             WorkspaceTextField(placeholder: "Project name", text: $projectDraft, symbol: "folder",
                                identifier: "own-board.project")
-                .disabled(!(model.board?.tasks.isEmpty ?? true))
-            Toggle("Share board with invited client", isOn: $shareDraft)
+                .disabled(!model.canMutate || !(model.board?.tasks.isEmpty ?? true))
+            Toggle("Allow invited clients to access board", isOn: $shareDraft)
                 .toggleStyle(.switch)
                 .font(.system(size: 12))
                 .foregroundStyle(WorkspaceStyle.inkPrimary)
-            Picker("Invited client", selection: $inviteDraft) {
-                Text("None").tag("")
-                if !inviteDraft.isEmpty, !model.clients.contains(where: { $0.alias == inviteDraft }) {
-                    Text("Previously invited [\(String(inviteDraft.prefix(8)))]").tag(inviteDraft)
-                }
-                ForEach(model.clients) { client in
-                    Text("\(client.name) [\(String(client.alias.prefix(8)))]").tag(client.alias)
-                }
+                .disabled(!model.canMutate || (model.board?.clientAliases.isEmpty ?? true))
+                .accessibilityIdentifier("own-board.sharing")
+            if model.board?.clientAliases.isEmpty == true {
+                Text("Invite authenticated clients in Participants before enabling sharing.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Pausing access keeps the invitations. Remove an individual invitation in Participants.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.system(size: 12))
-            Text("Invite only the client that should see this project. Labels are self-reported; the alias identifies the authenticated client.")
-                .font(.system(size: 11))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .fixedSize(horizontal: false, vertical: true)
+            if settingsChangedElsewhere {
+                Text("Board settings changed. Close and reopen Settings before applying.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceStyle.caution)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: 8) {
                 Spacer()
@@ -164,8 +234,7 @@ struct OWNTaskBoardView: View {
                 Button {
                     Task {
                         if await model.configure(project: projectDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                 enabled: shareDraft,
-                                                 clientAlias: !inviteDraft.isEmpty ? inviteDraft : nil) {
+                                                 enabled: shareDraft) {
                             showSettings = false
                         }
                     }
@@ -174,8 +243,10 @@ struct OWNTaskBoardView: View {
                         .padding(.horizontal, 14).frame(height: 30)
                 }
                 .buttonStyle(WorkspacePrimaryButton())
-                .disabled(!model.canMutate || projectDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                          || projectDraft.utf8.count > 100 || (shareDraft && inviteDraft.isEmpty))
+                .disabled(!model.canMutate || settingsChangedElsewhere
+                          || projectDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || projectDraft.utf8.count > 100
+                          || (shareDraft && (model.board?.clientAliases.isEmpty ?? true)))
             }
         }
         .padding(12)
@@ -313,7 +384,7 @@ struct OWNTaskBoardView: View {
                             noteAction = nil
                             noteDraft = ""
                         } label: {
-                            Image(systemName: "xmark").frame(width: 28, height: 30)
+                            Image(systemName: "xmark").frame(width: 28, height: 30).contentShape(Rectangle())
                         }
                         .buttonStyle(WorkspaceButton(restingFill: true))
                         .accessibilityLabel("Cancel")
@@ -350,10 +421,10 @@ struct OWNTaskBoardView: View {
         if task.status == .blocked { return task.assignedTo.map { "Assigned to \(model.actorName($0))" } ?? "Waiting to reopen" }
         if task.hasActiveLease(), let lease = task.leaseUntil {
             let remaining = max(1, Int(ceil((lease - Date().timeIntervalSince1970) / 60)))
-            return "\(model.actorName(task.claimedBy)) · \(remaining)m lease"
+            return "\(model.actorName(task.claimedBy)), \(remaining)m lease"
         }
         let assignee = task.assignedTo.map { "Assigned to \(model.actorName($0))" } ?? "Available to claim"
-        return task.status == .claimed ? "\(assignee) · Expired lease" : assignee
+        return task.status == .claimed ? "\(assignee), expired lease" : assignee
     }
 
     private func rowActions(_ task: Record, board: OWNTaskBoardDocument) -> some View {
@@ -362,9 +433,7 @@ struct OWNTaskBoardView: View {
                 Button("Reopen") { perform("reopen", task) }
                 if task.status == .blocked {
                     Button("Assign to owner") { perform("assign", task, assignee: "owner") }
-                    if let alias = board.clientAlias, board.enabled {
-                        Button("Assign to invited client") { perform("assign", task, assignee: alias) }
-                    }
+                    assignInvitedClients(board, task: task)
                     if task.assignedTo != nil { Button("Clear assignment") { perform("assign", task) } }
                 }
             } else if task.hasActiveLease() {
@@ -381,9 +450,7 @@ struct OWNTaskBoardView: View {
                     Button("Claim for myself") { perform("claim", task) }
                 }
                 Button("Assign to owner") { perform("assign", task, assignee: "owner") }
-                if let alias = board.clientAlias, board.enabled {
-                    Button("Assign to invited client") { perform("assign", task, assignee: alias) }
-                }
+                assignInvitedClients(board, task: task)
                 if task.assignedTo != nil {
                     Button("Clear assignment") { perform("assign", task) }
                 }
@@ -404,6 +471,18 @@ struct OWNTaskBoardView: View {
         .disabled(!model.canMutate)
     }
 
+    @ViewBuilder
+    private func assignInvitedClients(_ board: OWNTaskBoardDocument, task: Record) -> some View {
+        if board.enabled {
+            ForEach(board.clientAliases, id: \.self) { alias in
+                Button("Assign to \(model.actorName(alias))") {
+                    perform("assign", task, assignee: alias)
+                }
+                .disabled(!model.isEligible(alias))
+            }
+        }
+    }
+
     private func perform(_ action: String, _ task: Record, assignee: String? = nil) {
         Task { _ = await model.action(action, task: task, assignee: assignee) }
     }
@@ -414,42 +493,163 @@ struct OWNTaskBoardView: View {
         noteDraft = ""
     }
 
-    private func clientsLine(_ board: OWNTaskBoardDocument) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Participants")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-            HStack(spacing: 7) {
-                Image(systemName: "person.crop.circle")
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                Text("This Mac (owner)")
+    private func participants(_ board: OWNTaskBoardDocument) -> some View {
+        let availableClients = model.clients.filter { !board.clientAliases.contains($0.alias) }
+        let canInvite = model.canMutate && board.version == 2 && board.projectName != nil
+            && board.clientAliases.count < OWNTaskBoardDocument.maxInvitedClients && !availableClients.isEmpty
+        let displayedAliases = showAllParticipants ? board.clientAliases : Array(board.clientAliases.prefix(4))
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("Participants")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
-                Spacer()
-                Text("Local")
+                Text("\(1 + board.clientAliases.count)")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(WorkspaceStyle.subtleInk)
-            }
-            .font(.system(size: 11.5))
-            if board.enabled, let alias = board.clientAlias {
-                HStack(spacing: 7) {
-                    OWNClientMark(name: model.clients.first(where: { $0.alias == alias })?.name
-                                    ?? model.activity?.clients.first(where: { $0.id == alias })?.name ?? "",
-                                  size: 20, fallback: "person.crop.circle")
-                    Text(model.actorName(alias))
-                        .foregroundStyle(WorkspaceStyle.inkPrimary)
-                        .lineLimit(1)
-                    Spacer()
-                    if let seen = model.activity?.clients.first(where: { $0.id == alias })?.lastSeen {
-                        Text("Last request \(Date(timeIntervalSince1970: seen), style: .relative)")
-                            .foregroundStyle(WorkspaceStyle.subtleInk)
-                    } else {
-                        Text(model.activity == nil ? "Requests unavailable" : "No observed requests")
-                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                Spacer(minLength: 4)
+                Menu {
+                    ForEach(availableClients) { client in
+                        Button(model.actorName(client.alias)) {
+                            invitation = InvitationAction(
+                                alias: client.alias, name: model.actorName(client.alias), removing: false
+                            )
+                        }
                     }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.badge.plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Invite")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(canInvite ? WorkspaceStyle.inkPrimary : WorkspaceStyle.disabledInk)
+                    .padding(.horizontal, 8)
+                    .frame(height: 27)
+                    .background(WorkspaceStyle.control, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(Rectangle())
                 }
-                .font(.system(size: 11.5))
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(!canInvite)
+                .accessibilityLabel("Invite an approved MCP client")
+                .accessibilityIdentifier("own-board.invite")
+                .help("Invite another approved MCP client to this board")
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+                Text("This Mac (owner)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                Spacer(minLength: 4)
+                Text("Local")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                Color.clear.frame(width: 27, height: 1).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 29)
+
+            ForEach(displayedAliases, id: \.self) { alias in
+                participantRow(alias, board: board)
+            }
+
+            if board.clientAliases.count > 4 {
+                Button {
+                    showAllParticipants.toggle()
+                } label: {
+                    Text(showAllParticipants ? "Show fewer" : "Show all \(board.clientAliases.count) invited clients")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("own-board.show-participants")
+            }
+
+            if model.isOnline {
+                if board.version == 1 {
+                    participantHint("Update the local MCP runtime before changing invitations.")
+                } else if board.projectName == nil {
+                    participantHint("Set a project name in Board Settings before inviting clients.")
+                } else if board.clientAliases.count >= OWNTaskBoardDocument.maxInvitedClients {
+                    participantHint("Invitation limit reached (\(OWNTaskBoardDocument.maxInvitedClients)).")
+                } else if availableClients.isEmpty {
+                    participantHint("Authorize another MCP client in Remote Access before inviting it here.")
+                }
             }
         }
-        .padding(.top, 3)
+        .accessibilityIdentifier("own-board.participants")
+    }
+
+    private func participantRow(_ alias: String, board: OWNTaskBoardDocument) -> some View {
+        let name = model.clientName(alias) ?? ""
+        let canRemove = model.canMutate && board.version == 2
+        return HStack(alignment: .center, spacing: 8) {
+            OWNClientMark(name: name, size: 20, fallback: "person.crop.circle")
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.actorName(alias))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.actorName(alias))
+                if !board.enabled {
+                    Text("Invitation saved, access paused")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                } else if model.isOnline && !model.isEligible(alias) {
+                    Text("OAuth approval unavailable")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(WorkspaceStyle.caution)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let seen = model.activity?.clients.first(where: { $0.id == alias })?.lastSeen {
+                Text("Last request \(Date(timeIntervalSince1970: seen), style: .relative)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            } else {
+                Text(model.activity == nil ? "Requests unavailable" : "No observed requests")
+                    .font(.system(size: 11))
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            Button {
+                invitation = InvitationAction(alias: alias, name: model.actorName(alias), removing: true)
+            } label: {
+                Image(systemName: "person.badge.minus")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(canRemove ? WorkspaceStyle.mutedInk : WorkspaceStyle.disabledInk)
+                    .frame(width: 27, height: 27)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(WorkspaceButton(destructive: true, cornerRadius: 7))
+            .disabled(!canRemove)
+            .accessibilityLabel("Remove invitation for \(model.actorName(alias))")
+            .accessibilityIdentifier("own-board.remove-invite." + alias)
+            .help("Remove board invitation")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .frame(minHeight: 29)
+    }
+
+    private func participantHint(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(WorkspaceStyle.mutedInk)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 6)
+            .padding(.top, 3)
     }
 
     private func empty(_ title: String, detail: String) -> some View {

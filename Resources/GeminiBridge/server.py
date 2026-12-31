@@ -719,7 +719,7 @@ class BearerAndOAuthMiddleware:
                 except (ValueError,UnicodeError):
                     raise BoardError("invalid","Invalid board JSON.") from None
                 if isinstance(payload,dict) and isinstance(payload.get("action"),str) and payload.get("action") in {
-                    "configure","create","update","assign","claim","release","complete","handoff","block","reopen"
+                    "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen"
                 }:
                     action = payload["action"]
                 result = self.board.manage(principal,payload,{c["alias"] for c in candidates})
@@ -782,7 +782,7 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None) -> 
             "headless execution, isolated Playwright Chromium browser automation (never touches Safari), "
             "scoped shell/file operations within ALLOWED_ROOTS, system status, screenshot capture, "
             "and optional GUI actions when ENABLE_GUI=1. The cooperative OWN task board is available "
-            "only to the explicitly invited authenticated OAuth client or local owner."
+            "only to explicitly invited authenticated OAuth clients or the local owner."
         ),
         host=config["host"],
         port=config["port"],

@@ -384,6 +384,11 @@ struct GeminiBridgeView: View {
             }
         }
         .help("Copy this Mac's MCP URL and open Gemini connectors")
+        sharingButton("Connect ChatGPT", symbol: "arrow.up.right.square", clientName: "ChatGPT", identifier: "remote-access.connect-chatgpt") {
+            copyURL(url)
+            if let target = URL(string: "https://chatgpt.com/plugins") { NSWorkspace.shared.open(target) }
+        }
+        .help("Copy this Mac's URL and open ChatGPT Plugins. Add a custom MCP server and authorize in the client.")
         sharingButton("Copy Codex command", symbol: "terminal", clientName: "Codex", identifier: "gemini-bridge.copy-codex") {
             ConnectorCommandCopy.copyCodex(url: url, name: "mac-mcp", requiresOAuth: true)
         }
@@ -990,6 +995,26 @@ struct GeminiBridgeView: View {
                         .accessibilityLabel("Remove OAuth callback")
                     }
                 }
+                let chatGPTCallback = "https://chatgpt.com/connector_platform_oauth_redirect"
+                if !draft.oauthRedirectURIs.contains(chatGPTCallback) {
+                    Button {
+                        guard let uri = ConnectorProfile.validatedCallback(chatGPTCallback),
+                              !(configurationDraft?.oauthRedirectURIs.contains(uri) ?? true) else { return }
+                        configurationDraft?.oauthRedirectURIs.append(uri)
+                    } label: {
+                        HStack(spacing: 6) {
+                            OWNClientMark(name: "ChatGPT", size: 18, fallback: "link")
+                            Text("Add ChatGPT stable callback")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer(minLength: 5)
+                            Image(systemName: "plus").font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 9).frame(height: 29).contentShape(Rectangle())
+                    }
+                    .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
+                    .help("Drafts the official exact RFC 9207 callback. Review and Apply & Restart to save.")
+                    .accessibilityIdentifier("gemini-bridge.chatgpt-callback")
+                }
                 HStack(spacing: 6) {
                     WorkspaceTextField(
                         placeholder: "https://…/callback",
@@ -1023,7 +1048,7 @@ struct GeminiBridgeView: View {
             }
             .disabled(model.isBusy || configurationConflict)
 
-            Text("No wildcards. Existing Google callbacks remain supported.")
+            Text("No wildcards. Existing Google callbacks remain supported. Use the exact callback shown by a client if it differs.")
                 .font(.system(size: 11))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
         }

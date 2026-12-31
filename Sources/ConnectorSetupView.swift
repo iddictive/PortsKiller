@@ -377,6 +377,12 @@ struct ConnectorSetupView: View {
             open("https://gemini.google.com/customize/connectors")
         }
         .help("Copy URL and open Gemini connectors")
+        action(copiedTarget == "chatgpt" ? "URL copied · ChatGPT" : "ChatGPT / Dot",
+               symbol: copiedTarget == "chatgpt" ? "checkmark" : "arrow.up.right.square") {
+            copy(url.absoluteString, tag: "chatgpt")
+            open("https://chatgpt.com/plugins")
+        }
+        .help("Copy URL and open ChatGPT Plugins; add its exact OAuth callback under Permissions.")
         action(copiedTarget == "codex" ? "Command copied" : "Copy Codex command",
                symbol: copiedTarget == "codex" ? "checkmark" : "terminal") {
             ConnectorCommandCopy.copyCodex(url: url, name: "mac-mcp", requiresOAuth: true)
