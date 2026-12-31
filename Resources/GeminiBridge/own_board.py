@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import copy
+import fcntl
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -10,6 +13,7 @@ import secrets
 import stat
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,6 +55,192 @@ def _conflict() -> BoardError:
 
 def _storage() -> BoardError:
     return BoardError("storage", "Private board storage could not be verified.")
+
+
+def _identity_storage() -> BoardError:
+    return BoardError("storage", "Private host identity could not be verified.")
+
+
+def _private_parent(path: Path, failure=_storage) -> int:
+    parent = path.parent
+    try:
+        if not parent.is_absolute() or parent.resolve() != parent:
+            raise failure()
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (OSError, RuntimeError):
+        raise failure() from None
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise failure()
+        return fd
+    except OSError:
+        os.close(fd)
+        raise failure() from None
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+UUID4_RE = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$")
+IDENTITY_SEAL_RE = re.compile(r"^[a-f0-9]{64}$")
+MAX_IDENTITY_BYTES = 4096
+
+
+class OWNHostIdentity:
+    """One sealed logical device/board pair, independent of project labels.
+
+    Authenticated callers see only the two random UUIDs. The local seal binds
+    the stored identity to the installation credential, not to hardware or
+    someone's account name. Running processes pin the file identity and refuse
+    replacement/deletion rather than silently accepting changed routing IDs.
+    """
+
+    def __init__(self, path: Path, installation_key: bytes) -> None:
+        self.path = Path(path)
+        self._key = installation_key
+        self._lock = threading.RLock()
+        self._anchor: tuple[Any, ...] | None = None
+
+    def _seal(self, device: str, board: str) -> str:
+        if not isinstance(self._key,bytes) or not self._key:
+            raise _identity_storage()
+        return hmac.new(self._key,b"own-host-identity/1/" + device.encode("ascii") + b"/" + board.encode("ascii"),hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _lock_file(fd: int, mode: int) -> None:
+        # A competing creator may have published the hard link but not yet
+        # removed its temporary name. Wait briefly on the same inode, never
+        # block indefinitely on an unrelated holder.
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(fd,mode | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise _identity_storage() from None
+                time.sleep(0.01)
+            except InterruptedError:
+                if time.monotonic() >= deadline:
+                    raise _identity_storage() from None
+            except OSError:
+                raise _identity_storage() from None
+
+    @staticmethod
+    def _fingerprint(info: os.stat_result) -> tuple[int,...]:
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,
+                info.st_uid,stat.S_IMODE(info.st_mode),info.st_nlink)
+
+    @staticmethod
+    def _pairs(pairs):
+        result = {}
+        for key,value in pairs:
+            if key in result:
+                raise ValueError("duplicate identity field")
+            result[key] = value
+        return result
+
+    def _read(self, dfd: int) -> tuple[dict[str,Any],tuple[Any,...]] | None:
+        try:
+            fd = os.open(self.path.name,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _identity_storage() from None
+        try:
+            initial=os.fstat(fd)
+            if not stat.S_ISREG(initial.st_mode) or initial.st_uid != os.getuid() or stat.S_IMODE(initial.st_mode) != 0o600:
+                raise _identity_storage()
+            self._lock_file(fd,fcntl.LOCK_SH)
+            info=os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600
+                    or info.st_nlink!=1 or not 0<info.st_size<=MAX_IDENTITY_BYTES):
+                raise _identity_storage()
+            with os.fdopen(fd,"rb",closefd=False) as f:
+                raw=f.read(MAX_IDENTITY_BYTES+1)
+            after=os.fstat(fd)
+            at_path=os.stat(self.path.name,dir_fd=dfd,follow_symlinks=False)
+            fingerprint=self._fingerprint(info)
+            if (len(raw)>MAX_IDENTITY_BYTES or len(raw)!=info.st_size
+                    or self._fingerprint(after)!=fingerprint or self._fingerprint(at_path)!=fingerprint):
+                raise _identity_storage()
+            data=json.loads(raw,object_pairs_hook=self._pairs)
+            if (not isinstance(data,dict) or set(data)!={"version","device_id","board_id","seal"}
+                    or type(data["version"]) is not int or data["version"]!=1
+                    or not isinstance(data["device_id"],str) or not UUID4_RE.fullmatch(data["device_id"])
+                    or not isinstance(data["board_id"],str) or not UUID4_RE.fullmatch(data["board_id"])
+                    or data["device_id"]==data["board_id"]
+                    or not isinstance(data["seal"],str) or not IDENTITY_SEAL_RE.fullmatch(data["seal"])
+                    or not hmac.compare_digest(data["seal"],self._seal(data["device_id"],data["board_id"]))):
+                raise _identity_storage()
+            public={"version":1,"device_id":data["device_id"],"board_id":data["board_id"]}
+            return public,(*fingerprint,hashlib.sha256(raw).digest())
+        except (OSError,ValueError,UnicodeError,TypeError,KeyError,RecursionError):
+            raise _identity_storage() from None
+        finally:
+            os.close(fd)
+
+    def _create(self, dfd: int) -> None:
+        device=str(uuid.uuid4())
+        board=str(uuid.uuid4())
+        while board==device:
+            board=str(uuid.uuid4())
+        data=json.dumps({"version":1,"device_id":device,"board_id":board,"seal":self._seal(device,board)},
+                        separators=(",",":"),allow_nan=False).encode("ascii")
+        temp=".own-host-identity-"+secrets.token_hex(12)
+        fd=None
+        try:
+            fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=dfd)
+            os.fchmod(fd,0o600)
+            self._lock_file(fd,fcntl.LOCK_EX)
+            with os.fdopen(fd,"wb",closefd=False) as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                # Atomic publish without overwriting another creator's winner.
+                # The exclusive inode lock remains held until its temporary
+                # name is unlinked, so readers never accept a hard-linked file.
+                os.link(temp,self.path.name,src_dir_fd=dfd,dst_dir_fd=dfd,follow_symlinks=False)
+            except FileExistsError:
+                pass
+            os.unlink(temp,dir_fd=dfd)
+            temp=""
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+        except OSError:
+            raise _identity_storage() from None
+        finally:
+            if temp:
+                # Only remove our own temporary file if creation succeeded.
+                if fd is not None:
+                    try: os.unlink(temp,dir_fd=dfd)
+                    except OSError: pass
+            if fd is not None:
+                os.close(fd)
+
+    def get(self) -> dict[str,Any]:
+        with self._lock:
+            dfd=_private_parent(self.path,_identity_storage)
+            try:
+                result=self._read(dfd)
+                if result is None:
+                    if self._anchor is not None:
+                        raise _identity_storage()
+                    self._create(dfd)
+                    result=self._read(dfd)
+                if result is None:
+                    raise _identity_storage()
+                identity,anchor=result
+                if self._anchor is not None and anchor!=self._anchor:
+                    raise _identity_storage()
+                self._anchor=anchor
+                return identity
+            finally:
+                os.close(dfd)
 
 
 def _integer(value: Any, *, minimum: int = 0, maximum: int = 2**53 - 1) -> bool:
@@ -142,18 +332,7 @@ class OWNBoard:
         self._forbidden = forbidden
 
     def _parent(self) -> int:
-        parent = self.path.parent
-        if not parent.is_absolute() or parent.resolve() != parent:
-            raise _storage()
-        try:
-            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError:
-            raise _storage() from None
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            os.close(fd)
-            raise _storage()
-        return fd
+        return _private_parent(self.path)
 
     def _read(self, dfd: int) -> dict[str, Any]:
         try:

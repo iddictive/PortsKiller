@@ -7,10 +7,13 @@ import os
 import re
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -19,9 +22,113 @@ import httpx
 import uvicorn
 
 from bridge_activity import client_alias
-from own_board import OWNBoard, BoardError, BoardPrincipal
+from own_board import OWNBoard, OWNHostIdentity, BoardError, BoardPrincipal
 from test_server import _pick_free_port, _parse_mcp_response, _pkce_pair
 import server
+
+
+_IDENTITY_FIXTURE_KEY=b"own-host-identity-fixture-only-key-0123456789"
+
+
+class HostIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix="own-host-id-")
+        self.folder=Path(self.temp.name).resolve()
+        self.path=self.folder/"own_host_identity.json"
+    def tearDown(self):
+        self.temp.cleanup()
+    def test_private_persistent_identity_and_board_untouched(self):
+        legacy=self.folder/"own_board.json"
+        legacy.write_bytes(b"legacy-board-bytes")
+        original=legacy.read_bytes()
+        host=OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY)
+        identity=host.get()
+        self.assertEqual(set(identity),{"version","device_id","board_id"})
+        self.assertEqual(identity["version"],1)
+        for key in ("device_id","board_id"):
+            self.assertEqual(uuid.UUID(identity[key]).version,4)
+            self.assertEqual(str(uuid.UUID(identity[key])),identity[key])
+        self.assertNotEqual(identity["device_id"],identity["board_id"])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode),0o600)
+        first=self.path.read_bytes()
+        self.assertNotIn(_IDENTITY_FIXTURE_KEY,first)
+        self.assertEqual(host.get(),identity)
+        self.assertEqual(OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY).get(),identity)
+        self.assertEqual(self.path.read_bytes(),first)
+        self.assertEqual(legacy.read_bytes(),original)
+        # Credential mismatch/tampered IDs are not accepted or re-issued.
+        with self.assertRaises(BoardError):
+            OWNHostIdentity(self.path,b"different-installation-fixture-key").get()
+        bad=json.loads(first)
+        bad["board_id"]=str(uuid.uuid4())
+        self.path.write_text(json.dumps(bad))
+        with self.assertRaises(BoardError):
+            OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY).get()
+    def test_atomic_competing_process_creation(self):
+        marker=self.folder/"start-fixture"
+        child="""import json,sys,time
+from pathlib import Path
+from own_board import OWNHostIdentity
+from test_own_board import _IDENTITY_FIXTURE_KEY
+path,marker=map(Path,sys.argv[1:])
+deadline=time.monotonic()+8
+while not marker.exists():
+    if time.monotonic()>=deadline:raise SystemExit(2)
+    time.sleep(.005)
+print(json.dumps(OWNHostIdentity(path,_IDENTITY_FIXTURE_KEY).get()))
+"""
+        jobs=[]
+        try:
+            for _ in range(4):
+                jobs.append(subprocess.Popen([sys.executable,"-c",child,str(self.path),str(marker)],
+                           cwd=Path(__file__).resolve().parent,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True))
+            marker.touch()
+            values=[]
+            for job in jobs:
+                stdout,stderr=job.communicate(timeout=12)
+                self.assertEqual(job.returncode,0,"Identity creation fixture failed")
+                values.append(json.loads(stdout))
+            marker.unlink()
+            self.assertTrue(all(isinstance(v,dict) for v in values),values)
+            self.assertTrue(all(v==values[0] for v in values))
+            self.assertEqual(OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY).get(),values[0])
+            self.assertEqual(list(self.folder.iterdir()),[self.path])
+        finally:
+            for job in jobs:
+                if job.poll() is None:job.kill()
+                job.communicate(timeout=2)
+    def test_refuse_replacement_missing_symlink_and_malformed(self):
+        host=OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY)
+        identity=host.get()
+        previous=self.path.read_bytes()
+        replacement=self.folder/"replacement"
+        replacement.write_bytes(previous);replacement.chmod(0o600)
+        os.replace(replacement,self.path)
+        with self.assertRaises(BoardError):
+            host.get()
+        # Restart accepts exactly the same sealed identity, not arbitrary new IDs.
+        restarted=OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY)
+        self.assertEqual(restarted.get(),identity)
+        self.path.unlink()
+        with self.assertRaises(BoardError):
+            restarted.get()
+        self.assertFalse(self.path.exists())
+        other=self.folder/"other"; other.write_text("preserve")
+        self.path.symlink_to(other)
+        with self.assertRaises(BoardError):
+            OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY).get()
+        self.assertEqual(other.read_text(),"preserve")
+        self.path.unlink()
+        self.path.write_text("{}");self.path.chmod(0o600)
+        with self.assertRaises(BoardError):
+            OWNHostIdentity(self.path,_IDENTITY_FIXTURE_KEY).get()
+        self.assertEqual(self.path.read_text(),"{}")
+        self.path.unlink()
+        outside=self.folder/"outside";outside.mkdir(mode=0o700)
+        symlink=self.folder/"state-link";symlink.symlink_to(outside,target_is_directory=True)
+        with self.assertRaises(BoardError):
+            OWNHostIdentity(symlink/"own_host_identity.json",_IDENTITY_FIXTURE_KEY).get()
+        self.assertFalse((outside/"own_host_identity.json").exists())
 
 
 class BoardUnitTests(unittest.TestCase):
@@ -333,6 +440,64 @@ class BoardHTTPTests(unittest.TestCase):
         self.client.post(self.base+"/revoke",data={"token":t1,"token_type_hint":"access_token","client_id":c1})
         rejected=self.client.post(self.base+"/mcp",headers=self.headers(t1),json={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list","arguments":{}}})
         self.assertEqual(rejected.status_code,401)
+
+    def test_host_identity_authorized_scope_and_fail_closed_mutation(self):
+        identity_path=self.state/"own_host_identity.json"
+        board_path=self.state/"own_board.json"
+        self.assertEqual(self.client.get(self.base+"/own/board").status_code,401)
+        self.assertFalse(identity_path.exists())
+        cid,invited_token=self.mint("Invited")
+        _,uninvited_token=self.mint("Uninvited")
+        denied=self.rpc(uninvited_token,"board_list",{})
+        self.assertEqual(denied["code"],"denied")
+        self.assertNotIn("identity",denied)
+        self.assertFalse(identity_path.exists())
+        # Legacy board bytes survive authorized GET and identity enrollment.
+        legacy={"version":1,"revision":1,"updated_at":time.time(),"project_name":"Fixture",
+                "enabled":False,"client_alias":None,"tasks":[]}
+        board_path.write_text(json.dumps(legacy));board_path.chmod(0o600)
+        before=board_path.read_bytes()
+        owner=self.endpoint().json()
+        self.assertTrue(owner["ok"])
+        identity=owner["identity"]
+        self.assertEqual(set(identity),{"version","device_id","board_id"})
+        self.assertEqual(uuid.UUID(identity["device_id"]).version,4)
+        self.assertEqual(uuid.UUID(identity["board_id"]).version,4)
+        self.assertEqual(board_path.read_bytes(),before)
+        self.assertEqual(self.endpoint().json()["identity"],identity)
+        alias=client_alias(self.static.encode(),b"oauth",cid.encode())
+        configured=self.endpoint({"action":"configure","expected_revision":legacy["revision"],"project_name":"Fixture",
+                    "enabled":True,"client_aliases":[alias]})
+        self.assertEqual(configured.status_code,200)
+        self.assertEqual(configured.json()["identity"],identity)
+        admitted=self.rpc(invited_token,"board_list",{})
+        self.assertEqual(admitted["identity"],identity)
+        denied=self.rpc(uninvited_token,"board_list",{})
+        self.assertEqual(denied["code"],"denied")
+        self.assertNotIn("identity",denied)
+        owner_denied=self.endpoint(token=invited_token)
+        self.assertEqual(owner_denied.status_code,403)
+        self.assertNotIn("identity",owner_denied.json())
+        created=self.rpc(invited_token,"board_manage",{"action":"create","expected_revision":admitted["board"]["revision"],"title":"Fixture task"})
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["identity"],identity)
+        # A same-byte atomic replacement changes the pinned file identity and
+        # prevents both owner and MCP writes, even with valid credentials.
+        previous=identity_path.read_bytes()
+        replacement=self.state/"replacement"
+        replacement.write_bytes(previous);replacement.chmod(0o600)
+        os.replace(replacement,identity_path)
+        board_before=board_path.read_bytes()
+        failed=self.endpoint({"action":"create","expected_revision":created["board"]["revision"],"title":"No write"})
+        self.assertEqual(failed.status_code,503)
+        self.assertNotIn("identity",failed.json())
+        failed=self.rpc(invited_token,"board_manage",{"action":"create","expected_revision":created["board"]["revision"],"title":"No write"})
+        self.assertEqual(failed["code"],"storage")
+        self.assertNotIn("identity",failed)
+        self.assertEqual(board_path.read_bytes(),board_before)
+        denied=self.rpc(uninvited_token,"board_list",{})
+        self.assertEqual(denied["code"],"denied")
+        self.assertNotIn("identity",denied)
 
     def test_second_invite_exact_identity_removal_and_oauth_revoke(self):
         c1,t1=self.mint("Same label");c2,t2=self.mint("Same label");c3,t3=self.mint("Same label")

@@ -43,7 +43,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from oauth_proxy import OAUTH_PATHS, OAuth21Store, handle_oauth_request, _is_valid_redirect_uri
 from bridge_paths import INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, state_dir, ensure_state_dir, state_file
 from bridge_activity import BridgeActivity, authenticated_identity, eligible_oauth_clients
-from own_board import OWNBoard, BoardPrincipal, BoardError
+from own_board import OWNBoard, OWNHostIdentity, BoardPrincipal, BoardError
 
 try:
     import psutil  # type: ignore
@@ -594,6 +594,7 @@ class BearerAndOAuthMiddleware:
         public_base_url: str = "",
         activity: BridgeActivity | None = None,
         board: OWNBoard | None = None,
+        host_identity: OWNHostIdentity | None = None,
         board_audit_path: Path | None = None,
     ) -> None:
         self.app = app
@@ -604,6 +605,7 @@ class BearerAndOAuthMiddleware:
         self._public_base_url = public_base_url
         self.activity = activity
         self.board = board
+        self.host_identity = host_identity
         self.board_audit_path = board_audit_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -700,11 +702,12 @@ class BearerAndOAuthMiddleware:
         try:
             if principal is None or not principal.owner:
                 raise BoardError("denied","Only the local owner can use this board endpoint.")
-            if self.board is None:
+            if self.board is None or self.host_identity is None:
                 raise BoardError("storage","Board unavailable.")
             candidates = eligible_oauth_clients(self.oauth_store,self.oauth_store._static_token_bytes)
             if scope.get("method") == "GET":
                 result = self.board.list(principal)
+                identity = self.host_identity.get()
             elif scope.get("method") == "POST":
                 req = Request(scope,receive)
                 if req.headers.get("content-type","").split(";")[0].strip().lower() != "application/json":
@@ -722,10 +725,14 @@ class BearerAndOAuthMiddleware:
                     "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen"
                 }:
                     action = payload["action"]
+                # Verify logical host/board identity before mutating the board.
+                self.board.list(principal)
+                self.host_identity.get()
                 result = self.board.manage(principal,payload,{c["alias"] for c in candidates})
+                identity = self.host_identity.get()
             else:
                 raise BoardError("invalid","Use GET or POST.")
-            body = {"ok":True,"board":result,"eligible_clients":candidates}
+            body = {"ok":True,"identity":identity,"board":result,"eligible_clients":candidates}
         except BoardError as exc:
             status = {"denied":403,"invalid":400,"conflict":409,"storage":503}.get(exc.code,400)
             body = {"ok":False,"code":exc.code,"error":exc.message}
@@ -761,7 +768,8 @@ class BearerAndOAuthMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
-def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None) -> FastMCP:
+def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None,
+                      host_identity: OWNHostIdentity | None = None) -> FastMCP:
     """Create and configure the FastMCP server with scoped tools, agy wrappers, and isolated browser."""
     allowed_hosts = config["allowed_hosts"]
     if "*" in allowed_hosts:
@@ -1818,8 +1826,9 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None) -> 
     def board_list(ctx:Context) -> dict[str,Any]:
         """Read OWN's explicitly enabled cooperative task board. Lease expiry is time-derived; no file access is granted."""
         try:
-            if board is None: raise BoardError("storage","Board unavailable.")
-            return {"ok":True,"board":board.list(_board_actor(ctx))}
+            if board is None or host_identity is None: raise BoardError("storage","Board unavailable.")
+            result=board.list(_board_actor(ctx))
+            return {"ok":True,"identity":host_identity.get(),"board":result}
         except BoardError as exc:
             return {"ok":False,"code":exc.code,"error":exc.message}
 
@@ -1840,10 +1849,14 @@ def create_mcp_server(config: dict[str, Any], board: OWNBoard | None = None) -> 
         for key,value in (("task_id",task_id),("title",title),("detail",detail),("lease_seconds",lease_seconds),("note",note)):
             if value is not None: request[key]=value
         try:
-            if board is None: raise BoardError("storage","Board unavailable.")
-            result=board.manage(_board_actor(ctx),request)
+            if board is None or host_identity is None: raise BoardError("storage","Board unavailable.")
+            actor=_board_actor(ctx)
+            board.list(actor)
+            host_identity.get()
+            result=board.manage(actor,request)
+            identity=host_identity.get()
             _audit("board_manage",{},started,0,True)
-            return {"ok":True,"board":result}
+            return {"ok":True,"identity":identity,"board":result}
         except BoardError as exc:
             _audit("board_manage",{},started,1,False)
             return {"ok":False,"code":exc.code,"error":exc.message}
@@ -2017,7 +2030,8 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
     cfg = config if config is not None else _build_config()
     state_parent = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent
     board = OWNBoard(state_parent / "own_board.json", forbidden=(cfg["auth_token"],cfg.get("oauth_owner_password",cfg["auth_token"])))
-    mcp = create_mcp_server(cfg,board)
+    host_identity = OWNHostIdentity(state_parent / "own_host_identity.json",cfg["auth_token"].encode("utf-8"))
+    mcp = create_mcp_server(cfg,board,host_identity)
     inner_app = mcp.streamable_http_app()
     oauth_store = OAuth21Store(
         owner_secret=cfg.get("oauth_owner_password", cfg["auth_token"]),
@@ -2040,6 +2054,7 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         public_base_url=cfg.get("public_base_url", ""),
         activity=activity,
         board=board,
+        host_identity=host_identity,
         board_audit_path=Path(cfg["audit_log_path"]),
     )
     return authed_app, cfg
