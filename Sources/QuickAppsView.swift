@@ -19,6 +19,7 @@ struct QuickAppsView: View {
     let onOpenPrompts: () -> Void
     let onOpenBridge: () -> Void
     @ObservedObject private var bridgeModel = GeminiBridgeModel.shared
+    @ObservedObject private var localizer = OWNLocalizer.shared
     let onClose: () -> Void
     let onSizeChange: (CGSize) -> Void
     let maximumBodyHeight: CGFloat
@@ -210,10 +211,10 @@ struct QuickAppsView: View {
                     onOpenWorkspace()
                 } label: {
                     HStack(spacing: 8) {
-                        Text("Open OWN")
+                        Text(L("Open OWN"))
                         Spacer(minLength: 4)
                         if model.graphSnapshot.allPortsCount > 0 {
-                            Text(verbatim: "\(model.graphSnapshot.allPortsCount) ports")
+                            Text(verbatim: "\(model.graphSnapshot.allPortsCount) \(L("Ports").lowercased())")
                                 .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
@@ -251,8 +252,8 @@ struct QuickAppsView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(WorkspaceButton(restingFill: true))
-                .help("Repeat Prompts")
-                .accessibilityLabel("Repeat Prompts")
+                .help(L("Repeat Prompts"))
+                .accessibilityLabel(L("Repeat Prompts"))
                 .accessibilityIdentifier("quick-apps.repeat-prompts")
             }
             .padding(.top, 2)
@@ -370,7 +371,7 @@ struct QuickAppsView: View {
         WorkspaceSegmentedControl(
             options: Mode.allCases,
             selection: $mode,
-            title: \.rawValue,
+            title: { L($0.rawValue) },
             horizontalPadding: 10,
             height: 26,
             trackColor: WorkspaceStyle.surfaceRail,
@@ -384,8 +385,8 @@ struct QuickAppsView: View {
         WorkspaceFilterField(
             query: mode == .apps ? $appQuery : $processQuery,
             focus: $searchFocused,
-            prompt: mode == .apps ? "Filter apps or ports…" : "Filter processes, ports, or PID…",
-            label: mode == .apps ? "Filter running apps" : "Filter local processes by name, project, port, or PID",
+            prompt: L(mode == .apps ? "Filter apps or ports…" : "Filter processes, ports, or PID…"),
+            label: L(mode == .apps ? "Filter running apps" : "Filter local processes by name, project, port, or PID"),
             identifier: "quick-apps.search",
             height: 30,
             fillColor: WorkspaceStyle.surfaceInput
@@ -394,14 +395,14 @@ struct QuickAppsView: View {
 
     private var appSortMenu: some View {
         Menu {
-            Picker("Sort apps", selection: $appSort) {
+            Picker(L("Sort apps"), selection: $appSort) {
                 ForEach(AppSort.allCases) { option in
-                    Text(option.rawValue).tag(option)
+                    Text(L(option.rawValue)).tag(option)
                 }
             }
         } label: {
             HStack(spacing: 3) {
-                Text(appSort.rawValue)
+                Text(L(appSort.rawValue))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                 Image(systemName: appSort == .name ? "arrow.up" : "arrow.down")
