@@ -822,6 +822,130 @@ class BoardHTTPTests(unittest.TestCase):
         self.assertTrue(call(t1)["ok"])
         self.assertEqual(call(t3)["code"],"denied")
 
+
+class TaskGraphMetaHarnessTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="own-meta-graph-")
+        self.folder = Path(self.temp.name).resolve()
+        self.board = OWNBoard(self.folder / "own_board.json")
+        self.owner = BoardPrincipal("owner", True)
+        self.guest = BoardPrincipal("a" * 24, False)
+        self.board.manage(
+            self.owner,
+            {"action": "configure", "expected_revision": 0, "project_name": "OWN", "enabled": False},
+        )
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_bulk_create_dependencies_and_cycle_rejection(self):
+        current = self.board.list(self.owner)
+        res = self.board.manage(
+            self.owner,
+            {
+                "action": "bulk_create",
+                "expected_revision": current["revision"],
+                "tasks": [
+                    {"temp_id": "t1", "title": "Plan architecture", "detail": "Spec", "priority": "high", "target_provider": "antigravity"},
+                    {"temp_id": "t2", "title": "Implement engine", "detail": "Code", "priority": "urgent", "target_provider": "codex", "depends_on": ["t1"]},
+                ],
+            },
+        )
+        self.assertEqual(len(res["tasks"]), 2)
+        t1, t2 = res["tasks"]
+        self.assertEqual(t1["priority"], "high")
+        self.assertEqual(t1["target_provider"], "antigravity")
+        self.assertEqual(t2["depends_on"], [t1["id"]])
+        self.assertEqual(t2["stage"], "backlog")
+
+        # Attempt to introduce a cycle t1 -> t2 -> t1 must fail
+        with self.assertRaises(BoardError) as ctx:
+            self.board.manage(
+                self.owner,
+                {"action": "set_meta", "expected_revision": t1["revision"], "task_id": t1["id"], "depends_on": [t2["id"]]},
+            )
+        self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_stage_move_session_attach_approve_and_request_changes(self):
+        rev = self.board.list(self.owner)["revision"]
+        res = self.board.manage(
+            self.owner,
+            {"action": "create", "expected_revision": rev, "title": "Build Kanban", "detail": "Drag and drop", "priority": "high", "target_provider": "codex"},
+        )
+        task = res["tasks"][0]
+
+        # Attach provider session (Task != Chat)
+        s_res = self.board.manage(
+            self.owner,
+            {
+                "action": "upsert_session",
+                "task_id": task["id"],
+                "provider": "codex",
+                "external_session_id": "thr_abc123",
+                "branch": "feat/kanban",
+                "worktree_id": "wt_slot1",
+                "state": "running",
+                "summary": "Implementing drag and drop",
+            },
+        )
+        sessions = s_res["tasks"][0]["sessions"]
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["external_session_id"], "thr_abc123")
+        self.assertEqual(sessions[0]["state"], "running")
+
+        # Upsert same external_session_id updates in place
+        s_res2 = self.board.manage(
+            self.owner,
+            {
+                "action": "upsert_session",
+                "task_id": task["id"],
+                "provider": "codex",
+                "external_session_id": "thr_abc123",
+                "state": "completed",
+                "summary": "Done and tested",
+            },
+        )
+        self.assertEqual(len(s_res2["tasks"][0]["sessions"]), 1)
+        self.assertEqual(s_res2["tasks"][0]["sessions"][0]["state"], "completed")
+
+        # Move to review, then request changes, then approve
+        task = s_res2["tasks"][0]
+        r1 = self.board.manage(self.owner, {"action": "move_stage", "expected_revision": task["revision"], "task_id": task["id"], "stage": "review", "note": "Built cleanly"})
+        self.assertEqual(r1["tasks"][0]["stage"], "review")
+        task = r1["tasks"][0]
+
+        r2 = self.board.manage(
+            self.owner,
+            {
+                "action": "request_changes",
+                "expected_revision": task["revision"],
+                "task_id": task["id"],
+                "nonce": str(uuid.uuid4()),
+                "text": "Also add keyboard shortcut",
+                "target_provider": "antigravity",
+            },
+        )
+        task = r2["tasks"][0]
+        self.assertEqual(task["stage"], "backlog")
+        self.assertEqual(task["target_provider"], "antigravity")
+        self.assertEqual(len(task["comments"]), 1)
+
+        r3 = self.board.manage(self.owner, {"action": "approve", "expected_revision": task["revision"], "task_id": task["id"], "note": "Looks great"})
+        self.assertEqual(r3["tasks"][0]["stage"], "done")
+        self.assertEqual(r3["tasks"][0]["status"], "done")
+        self.assertEqual(r3["tasks"][0]["completed_by"], "owner")
+
+        # Persistence check after reload
+        reloaded = OWNBoard(self.folder / "own_board.json").list(self.owner)
+        self.assertEqual(reloaded["tasks"][0]["stage"], "done")
+        self.assertEqual(len(reloaded["tasks"][0]["sessions"]), 1)
+
+        # Guest cannot use owner-only meta actions
+        with self.assertRaises(BoardError) as ctx:
+            self.board.manage(self.guest, {"action": "approve", "expected_revision": r3["tasks"][0]["revision"], "task_id": task["id"]})
+        self.assertEqual(ctx.exception.code, "denied")
+
+
 if __name__=="__main__":
     logging.disable(logging.CRITICAL)
     unittest.main()

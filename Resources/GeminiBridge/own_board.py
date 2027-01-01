@@ -20,14 +20,23 @@ from typing import Any
 
 import own_project_registry as project_registry
 
-MAX_BOARD_BYTES = 256 * 1024
+MAX_BOARD_BYTES = 512 * 1024
 MAX_TASKS = 100
 MAX_INVITED_CLIENTS = 16
 MAX_COMMENTS_PER_TASK = 32
 MAX_BOARD_COMMENTS = 128
 MAX_COMMENT_BYTES = 1200
+MAX_DEPENDS_PER_TASK = 16
+MAX_SESSIONS_PER_TASK = 16
+STAGES = frozenset({"backlog", "in_progress", "review", "blocked", "done"})
+PRIORITIES = frozenset({"low", "normal", "high", "urgent"})
+SESSION_PROVIDERS = frozenset({"codex", "antigravity", "claude", "cloud", "owner"})
+SESSION_STATES = frozenset({"running", "idle", "completed", "failed", "cancelled"})
+VERIFY_STATUSES = frozenset({"unknown", "passed", "failed", "skipped"})
 ALIAS_RE = re.compile(r"^[a-f0-9]{24}$")
 TASK_RE = re.compile(r"^[a-f0-9]{32}$")
+SESSION_EXT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]{1,120}$")
 CREDENTIAL_RE = re.compile(r"(?i)(?:\bbearer\s+\S+|\bauthorization\s*:|\b(?:password|token|secret|api[_ -]?key)\s*[:=]\s*\S+|\b(?:gma_|gmr_|gmc_|ghp_|sk-)[A-Za-z0-9_-]{16,}\b)")
 PRIVATE_PATH_RE = re.compile(r"(?:^|[\s\"'])(?:~/(?:\.|Library/)|/(?:Users|home|private|etc|var|tmp|Library|Volumes)(?:/|\b))")
 
@@ -260,6 +269,56 @@ def _actor(value: Any) -> bool:
     return isinstance(value, str) and (value == "owner" or bool(ALIAS_RE.fullmatch(value)))
 
 
+def _target_provider(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value in ("auto", "codex", "antigravity", "claude", "owner"):
+        return True
+    if value.startswith("cloud:"):
+        return bool(ALIAS_RE.fullmatch(value[6:]))
+    return False
+
+
+def _derived_stage(task: dict[str, Any], now: float | None = None) -> str:
+    explicit = task.get("stage")
+    if isinstance(explicit, str) and explicit in STAGES:
+        return explicit
+    status = task.get("status")
+    if status == "done":
+        return "done"
+    if status == "blocked":
+        return "blocked"
+    if status == "claimed":
+        if now is None or _active(task, now):
+            return "in_progress"
+    if status == "todo" and task.get("handoff_note"):
+        return "review"
+    return "backlog"
+
+
+def _has_dependency_cycle(tasks: list[dict[str, Any]]) -> bool:
+    graph = {t["id"]: list(t.get("depends_on") or []) for t in tasks}
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+
+    def dfs(node: str) -> bool:
+        state[node] = 1
+        for dep in graph.get(node, ()):
+            if dep not in graph:
+                continue
+            st = state.get(dep, 0)
+            if st == 1:
+                return True
+            if st == 0 and dfs(dep):
+                return True
+        state[node] = 2
+        return False
+
+    for tid in graph:
+        if state.get(tid, 0) == 0 and dfs(tid):
+            return True
+    return False
+
+
 def _comment_nonce(value: Any) -> bool:
     return isinstance(value,str) and bool(UUID4_RE.fullmatch(value) or TASK_RE.fullmatch(value))
 
@@ -412,12 +471,16 @@ class OWNBoard:
             raise _storage()
         task_keys = {"id","revision","title","detail","status","created_at","updated_at","created_by",
                      "assigned_to","claimed_by","lease_until","handoff_note","completed_by","completed_at"}
+        optional_task_keys = {"comments","stage","priority","target_provider","depends_on","sessions","artifacts"}
+        session_keys = {"id","provider","external_session_id","branch","worktree_id","state","started_at","updated_at","summary"}
+        artifact_keys = {"branch","diff_stat","changed_files","verify_status","summary"}
         seen = set()
         comment_ids=set()
         comment_count=0
         comment_keys={"id","author","created_at","text","nonce"}
         for t in board["tasks"]:
-            if (not isinstance(t, dict) or set(t) not in (task_keys,task_keys|{"comments"}) or not isinstance(t["id"], str)
+            if (not isinstance(t, dict) or not task_keys.issubset(t) or not set(t).issubset(task_keys | optional_task_keys)
+                    or not isinstance(t["id"], str)
                     or not TASK_RE.fullmatch(t["id"]) or t["id"] in seen
                     or not _integer(t["revision"], minimum=1) or t["revision"] > board["revision"]
                     or t["status"] not in {"todo", "claimed", "blocked", "done"}
@@ -425,6 +488,50 @@ class OWNBoard:
                     or t["updated_at"] < t["created_at"] or not _actor(t["created_by"])):
                 raise _storage()
             seen.add(t["id"])
+            if "stage" in t and (not isinstance(t["stage"], str) or t["stage"] not in STAGES):
+                raise _storage()
+            if "priority" in t and (not isinstance(t["priority"], str) or t["priority"] not in PRIORITIES):
+                raise _storage()
+            if "target_provider" in t and not _target_provider(t["target_provider"]):
+                raise _storage()
+            if "depends_on" in t:
+                deps = t["depends_on"]
+                if (not isinstance(deps, list) or len(deps) > MAX_DEPENDS_PER_TASK
+                        or len(deps) != len(set(deps))
+                        or any(not isinstance(d, str) or not TASK_RE.fullmatch(d) or d == t["id"] for d in deps)):
+                    raise _storage()
+            if "sessions" in t:
+                sessions = t["sessions"]
+                if not isinstance(sessions, list) or len(sessions) > MAX_SESSIONS_PER_TASK:
+                    raise _storage()
+                sess_ids = set()
+                for s in sessions:
+                    if (not isinstance(s, dict) or set(s) != session_keys
+                            or not isinstance(s["id"], str) or not TASK_RE.fullmatch(s["id"]) or s["id"] in sess_ids
+                            or s["provider"] not in SESSION_PROVIDERS
+                            or (s["external_session_id"] is not None and (not isinstance(s["external_session_id"], str) or not SESSION_EXT_RE.fullmatch(s["external_session_id"])))
+                            or (s["branch"] is not None and (not isinstance(s["branch"], str) or not BRANCH_RE.fullmatch(s["branch"])))
+                            or (s["worktree_id"] is not None and (not isinstance(s["worktree_id"], str) or not SESSION_EXT_RE.fullmatch(s["worktree_id"])))
+                            or s["state"] not in SESSION_STATES
+                            or not _timestamp(s["started_at"]) or not _timestamp(s["updated_at"])
+                            or s["updated_at"] < s["started_at"]):
+                        raise _storage()
+                    if s["summary"] is not None and _text(s["summary"], 600, self._forbidden) != s["summary"]:
+                        raise _storage()
+                    sess_ids.add(s["id"])
+            if "artifacts" in t and t["artifacts"] is not None:
+                art = t["artifacts"]
+                if (not isinstance(art, dict) or not set(art).issubset(artifact_keys)
+                        or (art.get("branch") is not None and (not isinstance(art["branch"], str) or not BRANCH_RE.fullmatch(art["branch"])))
+                        or (art.get("diff_stat") is not None and _text(art["diff_stat"], 240, self._forbidden) != art["diff_stat"])
+                        or (art.get("verify_status") is not None and art["verify_status"] not in VERIFY_STATUSES)
+                        or (art.get("summary") is not None and _text(art["summary"], 800, self._forbidden) != art["summary"])):
+                    raise _storage()
+                if "changed_files" in art and art["changed_files"] is not None:
+                    cf = art["changed_files"]
+                    if (not isinstance(cf, list) or len(cf) > 64
+                            or any(not isinstance(p, str) or not p or len(p) > 240 or p.startswith("/") or ".." in p.split("/") or CREDENTIAL_RE.search(p) or PRIVATE_PATH_RE.search(p) for p in cf)):
+                        raise _storage()
             if _text(t["title"], 160, self._forbidden, required=True) != t["title"]:
                 raise _storage()
             if _text(t["detail"], 1200, self._forbidden) != t["detail"]:
@@ -529,6 +636,18 @@ class OWNBoard:
                     _text(t[key], limit, forbidden, required=key == "title")
             for comment in t.get("comments",[]):
                 _text(comment["text"],MAX_COMMENT_BYTES,forbidden,required=True)
+            for s in t.get("sessions",[]):
+                if s.get("summary") is not None:
+                    _text(s["summary"],600,forbidden)
+            if isinstance(t.get("artifacts"),dict):
+                for akey, alim in (("diff_stat",240),("summary",800)):
+                    if t["artifacts"].get(akey) is not None:
+                        _text(t["artifacts"][akey],alim,forbidden)
+            t["stage"] = _derived_stage(t, now)
+            t.setdefault("priority", "normal")
+            t.setdefault("target_provider", "auto")
+            t.setdefault("depends_on", [])
+            t.setdefault("sessions", [])
         if result["project_name"] is not None:
             _text(result["project_name"],100,forbidden,required=True)
         if "project_registry" in result:
@@ -621,8 +740,14 @@ class OWNBoard:
             "configure": {"action","expected_revision","project_name","enabled","client_alias","client_aliases"},
             "invite": {"action","expected_revision","client_alias"},
             "remove_invite": {"action","expected_revision","client_alias"},
-            "create": {"action","expected_revision","title","detail"},
+            "create": {"action","expected_revision","title","detail","priority","target_provider","depends_on","stage"},
+            "bulk_create": {"action","expected_revision","tasks","checkout_id","registry_revision"},
             "update": {"action","expected_revision","task_id","title","detail"},
+            "set_meta": {"action","expected_revision","task_id","priority","target_provider","depends_on","artifacts","title","detail"},
+            "move_stage": {"action","expected_revision","task_id","stage","note"},
+            "approve": {"action","expected_revision","task_id","note"},
+            "request_changes": {"action","expected_revision","task_id","nonce","text","target_provider"},
+            "upsert_session": {"action","expected_revision","task_id","session_id","provider","external_session_id","branch","worktree_id","state","summary"},
             "assign": {"action","expected_revision","task_id","assignee"},
             "claim": {"action","expected_revision","task_id","lease_seconds"},
             "release": {"action","expected_revision","task_id","note"},
@@ -639,10 +764,9 @@ class OWNBoard:
         if not isinstance(action, str) or action not in fields or set(request) - fields[action]:
             raise _invalid()
         expected = request.get("expected_revision")
-        if action=="comment":
-            # Comment appends deliberately don't conflict with a task's
-            # independent lease/update revision. Supplying a revision is
-            # tolerated for older generic callers but never changes this rule.
+        if action in {"comment", "upsert_session"}:
+            # Comment and session telemetry appends deliberately don't conflict
+            # with a task's independent lease/update revision.
             if expected is not None and not _integer(expected):
                 raise _invalid("Invalid optional revision.")
         elif not _integer(expected):
@@ -651,7 +775,8 @@ class OWNBoard:
         if action in project_actions and (not _integer(request.get("registry_revision")) or
                 (action in {"attach_checkout","unlink_checkout"} and not _integer(request.get("task_revision"),minimum=1))):
             raise _invalid("Exact registry and task revisions are required.")
-        if action in {"configure","invite","remove_invite","assign","reopen"}|project_actions and not principal.owner:
+        owner_only_actions = {"configure","invite","remove_invite","assign","reopen","bulk_create","move_stage","set_meta","approve","request_changes","upsert_session"} | project_actions
+        if action in owner_only_actions and not principal.owner:
             raise _denied("Only the local owner can perform this board operation.")
         forbidden = self._forbidden + principal.forbidden
         with self._lock:
@@ -662,7 +787,7 @@ class OWNBoard:
                 self._permission(board, principal, owner_read=action in {"configure","invite","remove_invite"}|project_actions)
                 # Don't copy/store actor-provided credentials as task metadata.
                 self._response(board, principal)
-                if action in {"configure","invite","remove_invite","create"}|project_actions and expected != board["revision"]:
+                if action in {"configure","invite","remove_invite","create","bulk_create"}|project_actions and expected != board["revision"]:
                     raise _conflict()
                 if board["revision"] >= 2**53 - 1:
                     raise _storage()
@@ -731,12 +856,158 @@ class OWNBoard:
                         raise _invalid("Board task limit reached.")
                     title = _text(request.get("title"),160,forbidden,required=True)
                     detail = _text(request.get("detail",""),1200,forbidden)
-                    board["tasks"].append({
+                    priority = request.get("priority", "normal")
+                    if priority not in PRIORITIES:
+                        raise _invalid("Invalid priority.")
+                    target_provider = request.get("target_provider", "auto")
+                    if not _target_provider(target_provider):
+                        raise _invalid("Invalid target provider.")
+                    stage = request.get("stage", "backlog")
+                    if stage not in ("backlog", "in_progress", "review", "blocked"):
+                        raise _invalid("Invalid initial stage.")
+                    existing_ids = {t["id"] for t in board["tasks"]}
+                    deps = request.get("depends_on", [])
+                    if (not isinstance(deps, list) or len(deps) > MAX_DEPENDS_PER_TASK
+                            or len(deps) != len(set(deps))
+                            or any(not isinstance(d, str) or d not in existing_ids for d in deps)):
+                        raise _invalid("Invalid task dependencies.")
+                    new_task: dict[str, Any] = {
                         "id":secrets.token_hex(16),"revision":1,"title":title,"detail":detail,
-                        "status":"todo","created_at":now,"updated_at":now,"created_by":principal.id,
+                        "status":"blocked" if stage == "blocked" else "todo","created_at":now,"updated_at":now,"created_by":principal.id,
                         "assigned_to":None,"claimed_by":None,"lease_until":None,"handoff_note":None,
                         "completed_by":None,"completed_at":None,"comments":[],
-                    })
+                        "stage":stage,"priority":priority,"target_provider":target_provider,
+                        "depends_on":list(deps),"sessions":[],
+                    }
+                    board["tasks"].append(new_task)
+                elif action == "bulk_create":
+                    items = request.get("tasks")
+                    if not isinstance(items, list) or not (1 <= len(items) <= 16):
+                        raise _invalid("Provide between 1 and 16 tasks.")
+                    if len(board["tasks"]) + len(items) > MAX_TASKS:
+                        raise _invalid("Board task limit reached.")
+                    existing_ids = {t["id"] for t in board["tasks"]}
+                    temp_to_real: dict[str, str] = {}
+                    prepared: list[tuple[dict[str, Any], list[str]]] = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            raise _invalid("Invalid task entry.")
+                        tid = secrets.token_hex(16)
+                        while tid in existing_ids:
+                            tid = secrets.token_hex(16)
+                        existing_ids.add(tid)
+                        temp_id = item.get("temp_id")
+                        if temp_id is not None:
+                            if not isinstance(temp_id, str) or not temp_id or len(temp_id) > 64 or temp_id in temp_to_real:
+                                raise _invalid("Invalid temp_id.")
+                            temp_to_real[temp_id] = tid
+                        title = _text(item.get("title"), 160, forbidden, required=True)
+                        detail = _text(item.get("detail", ""), 1200, forbidden)
+                        priority = item.get("priority", "normal")
+                        if priority not in PRIORITIES:
+                            raise _invalid("Invalid priority.")
+                        target_provider = item.get("target_provider", "auto")
+                        if not _target_provider(target_provider):
+                            raise _invalid("Invalid target provider.")
+                        raw_deps = item.get("depends_on", [])
+                        if not isinstance(raw_deps, list) or len(raw_deps) > MAX_DEPENDS_PER_TASK:
+                            raise _invalid("Invalid dependencies.")
+                        prepared.append(({
+                            "id": tid, "revision": 1, "title": title, "detail": detail,
+                            "status": "todo", "created_at": now, "updated_at": now, "created_by": principal.id,
+                            "assigned_to": None, "claimed_by": None, "lease_until": None, "handoff_note": None,
+                            "completed_by": None, "completed_at": None, "comments": [],
+                            "stage": "backlog", "priority": priority, "target_provider": target_provider,
+                            "depends_on": [], "sessions": [],
+                        }, raw_deps))
+                    for task_obj, raw_deps in prepared:
+                        resolved: list[str] = []
+                        for d in raw_deps:
+                            if not isinstance(d, str):
+                                raise _invalid("Invalid dependency ID.")
+                            target_id = temp_to_real.get(d, d)
+                            if target_id == task_obj["id"] or target_id not in existing_ids:
+                                raise _invalid("Unknown or self dependency.")
+                            if target_id not in resolved:
+                                resolved.append(target_id)
+                        task_obj["depends_on"] = resolved
+                        board["tasks"].append(task_obj)
+                    if _has_dependency_cycle(board["tasks"]):
+                        raise _invalid("Task dependencies cannot form a cycle.")
+                    cid = request.get("checkout_id")
+                    if cid is not None:
+                        if self._checkout_verifier is None:
+                            raise _invalid("Local checkout verification unavailable.")
+                        registry = board.get("project_registry", project_registry.initial_registry())
+                        if request.get("registry_revision") != registry["revision"]:
+                            raise _conflict()
+                        if not isinstance(cid, str) or cid not in registry["checkouts"]:
+                            raise _invalid("Checkout not registered.")
+                        try:
+                            evidence = self._checkout_verifier(registry["checkouts"][cid]["root"])
+                            all_ids = {t["id"] for t in board["tasks"]}
+                            updated_reg = registry
+                            for task_obj, _ in prepared:
+                                updated_reg = project_registry.attach_task(
+                                    updated_reg, expected_revision=updated_reg["revision"],
+                                    task_id=task_obj["id"], checkout_id=cid,
+                                    board_task_ids=all_ids, evidence=evidence, now=self._clock()
+                                )
+                            board["project_registry"] = updated_reg
+                        except project_registry.RegistryError as exc:
+                            raise _conflict() if str(exc) in ("revision_conflict", "checkout_evidence_mismatch") else _invalid("Checkout attach failed.") from None
+                        except (ValueError, OSError, RuntimeError, TypeError, KeyError):
+                            raise _invalid("Checkout verification failed.") from None
+                elif action == "upsert_session":
+                    tid = request.get("task_id")
+                    if not isinstance(tid, str) or not TASK_RE.fullmatch(tid):
+                        raise _invalid("Invalid task ID.")
+                    task = next((t for t in board["tasks"] if t["id"] == tid), None)
+                    if task is None:
+                        raise _invalid("Task not found.")
+                    provider = request.get("provider")
+                    state = request.get("state")
+                    if provider not in SESSION_PROVIDERS or state not in SESSION_STATES:
+                        raise _invalid("Invalid session provider or state.")
+                    ext_id = request.get("external_session_id")
+                    if ext_id is not None and (not isinstance(ext_id, str) or not SESSION_EXT_RE.fullmatch(ext_id)):
+                        raise _invalid("Invalid external session ID.")
+                    branch = request.get("branch")
+                    if branch is not None and (not isinstance(branch, str) or not BRANCH_RE.fullmatch(branch)):
+                        raise _invalid("Invalid branch name.")
+                    worktree_id = request.get("worktree_id")
+                    if worktree_id is not None and (not isinstance(worktree_id, str) or not SESSION_EXT_RE.fullmatch(worktree_id)):
+                        raise _invalid("Invalid worktree ID.")
+                    summary = request.get("summary")
+                    if summary is not None:
+                        summary = _text(summary, 600, forbidden)
+                    sessions = task.setdefault("sessions", [])
+                    sid = request.get("session_id")
+                    existing = None
+                    if isinstance(sid, str) and TASK_RE.fullmatch(sid):
+                        existing = next((s for s in sessions if s["id"] == sid), None)
+                    if existing is None and ext_id is not None:
+                        existing = next((s for s in sessions if s["provider"] == provider and s["external_session_id"] == ext_id), None)
+                    if existing is not None:
+                        existing["state"] = state
+                        existing["updated_at"] = max(existing["started_at"], now)
+                        if ext_id is not None:
+                            existing["external_session_id"] = ext_id
+                        if branch is not None:
+                            existing["branch"] = branch
+                        if worktree_id is not None:
+                            existing["worktree_id"] = worktree_id
+                        if summary is not None:
+                            existing["summary"] = summary
+                    else:
+                        new_sid = sid if (isinstance(sid, str) and TASK_RE.fullmatch(sid)) else secrets.token_hex(16)
+                        if len(sessions) >= MAX_SESSIONS_PER_TASK:
+                            sessions.pop(0)
+                        sessions.append({
+                            "id": new_sid, "provider": provider, "external_session_id": ext_id,
+                            "branch": branch, "worktree_id": worktree_id, "state": state,
+                            "started_at": now, "updated_at": now, "summary": summary,
+                        })
                 elif action=="comment":
                     tid=request.get("task_id")
                     if not isinstance(tid,str) or not TASK_RE.fullmatch(tid):
@@ -795,7 +1066,7 @@ class OWNBoard:
                         lease = request.get("lease_seconds",900)
                         if not _integer(lease,minimum=30,maximum=3600):
                             raise _invalid("Lease must be between 30 and 3600 seconds.")
-                        task.update(status="claimed",claimed_by=principal.id,lease_until=now+lease)
+                        task.update(status="claimed",stage="in_progress",claimed_by=principal.id,lease_until=now+lease)
                     elif action == "update":
                         if task["status"] == "done" or not (holder or (principal.owner and not active)):
                             raise _denied("Only the active holder or unclaimed-task owner can update.")
@@ -805,6 +1076,116 @@ class OWNBoard:
                             task["title"]=_text(request["title"],160,forbidden,required=True)
                         if "detail" in request:
                             task["detail"]=_text(request["detail"],1200,forbidden)
+                    elif action == "set_meta":
+                        changed_any = False
+                        if "title" in request:
+                            task["title"] = _text(request["title"], 160, forbidden, required=True)
+                            changed_any = True
+                        if "detail" in request:
+                            task["detail"] = _text(request["detail"], 1200, forbidden)
+                            changed_any = True
+                        if "priority" in request:
+                            if request["priority"] not in PRIORITIES:
+                                raise _invalid("Invalid priority.")
+                            task["priority"] = request["priority"]
+                            changed_any = True
+                        if "target_provider" in request:
+                            if not _target_provider(request["target_provider"]):
+                                raise _invalid("Invalid target provider.")
+                            task["target_provider"] = request["target_provider"]
+                            changed_any = True
+                        if "depends_on" in request:
+                            deps = request["depends_on"]
+                            valid_ids = {t["id"] for t in board["tasks"]}
+                            if (not isinstance(deps, list) or len(deps) > MAX_DEPENDS_PER_TASK
+                                    or len(deps) != len(set(deps))
+                                    or any(not isinstance(d, str) or d not in valid_ids or d == task["id"] for d in deps)):
+                                raise _invalid("Invalid task dependencies.")
+                            task["depends_on"] = list(deps)
+                            if _has_dependency_cycle(board["tasks"]):
+                                raise _invalid("Task dependencies cannot form a cycle.")
+                            changed_any = True
+                        if "artifacts" in request:
+                            art = request["artifacts"]
+                            if art is None:
+                                task.pop("artifacts", None)
+                            elif isinstance(art, dict):
+                                cleaned: dict[str, Any] = {}
+                                if art.get("branch") is not None:
+                                    if not isinstance(art["branch"], str) or not BRANCH_RE.fullmatch(art["branch"]):
+                                        raise _invalid("Invalid artifact branch.")
+                                    cleaned["branch"] = art["branch"]
+                                if art.get("diff_stat") is not None:
+                                    cleaned["diff_stat"] = _text(art["diff_stat"], 240, forbidden)
+                                if art.get("verify_status") is not None:
+                                    if art["verify_status"] not in VERIFY_STATUSES:
+                                        raise _invalid("Invalid verify status.")
+                                    cleaned["verify_status"] = art["verify_status"]
+                                if art.get("summary") is not None:
+                                    cleaned["summary"] = _text(art["summary"], 800, forbidden)
+                                if art.get("changed_files") is not None:
+                                    cf = art["changed_files"]
+                                    if (not isinstance(cf, list) or len(cf) > 64
+                                            or any(not isinstance(p, str) or not p or len(p) > 240 or p.startswith("/") or ".." in p.split("/") or CREDENTIAL_RE.search(p) or PRIVATE_PATH_RE.search(p) for p in cf)):
+                                        raise _invalid("Invalid changed files.")
+                                    cleaned["changed_files"] = list(cf)
+                                task["artifacts"] = cleaned
+                            else:
+                                raise _invalid("Invalid artifacts.")
+                            changed_any = True
+                        if not changed_any:
+                            raise _invalid("Nothing to update.")
+                    elif action == "move_stage":
+                        stage = request.get("stage")
+                        if stage not in STAGES:
+                            raise _invalid("Invalid target stage.")
+                        if "note" in request and request["note"] is not None:
+                            task["handoff_note"] = _text(request["note"], 1200, forbidden)
+                        task["stage"] = stage
+                        if stage == "done":
+                            _clear_claim(task)
+                            task.update(status="done", completed_by=principal.id, completed_at=now)
+                        elif stage == "blocked":
+                            _clear_claim(task)
+                            task.update(status="blocked", completed_by=None, completed_at=None)
+                        elif stage == "in_progress":
+                            task.update(status="claimed", claimed_by=principal.id, lease_until=now + 1800,
+                                        completed_by=None, completed_at=None)
+                        elif stage == "review":
+                            _clear_claim(task)
+                            task.update(status="todo", completed_by=None, completed_at=None)
+                            if not task.get("handoff_note"):
+                                task["handoff_note"] = "Ready for owner review."
+                        else:  # backlog
+                            _clear_claim(task)
+                            task.update(status="todo", completed_by=None, completed_at=None)
+                            if "note" not in request:
+                                task["handoff_note"] = None
+                    elif action == "approve":
+                        if "note" in request and request["note"] is not None:
+                            task["handoff_note"] = _text(request["note"], 1200, forbidden)
+                        _clear_claim(task)
+                        task.update(status="done", stage="done", completed_by=principal.id, completed_at=now)
+                    elif action == "request_changes":
+                        nonce = request.get("nonce")
+                        if not _comment_nonce(nonce):
+                            raise _invalid("A valid UUIDv4 or 32-hex nonce is required.")
+                        text = _text(request.get("text"), MAX_COMMENT_BYTES, forbidden, required=True)
+                        comments = task.setdefault("comments", [])
+                        existing_c = next((c for c in comments if c["author"] == principal.id and c["nonce"] == nonce), None)
+                        if existing_c is None:
+                            if len(comments) < MAX_COMMENTS_PER_TASK and sum(len(t.get("comments", [])) for t in board["tasks"]) < MAX_BOARD_COMMENTS:
+                                existing_ids = {c["id"] for t in board["tasks"] for c in t.get("comments", [])}
+                                cid = secrets.token_hex(16)
+                                while cid in existing_ids:
+                                    cid = secrets.token_hex(16)
+                                comments.append({"id": cid, "author": principal.id, "created_at": now, "text": text, "nonce": nonce})
+                        if "target_provider" in request and request["target_provider"] is not None:
+                            if not _target_provider(request["target_provider"]):
+                                raise _invalid("Invalid target provider.")
+                            task["target_provider"] = request["target_provider"]
+                        _clear_claim(task)
+                        task.update(status="todo", stage="backlog", handoff_note=None, completed_by=None, completed_at=None)
                     elif action in {"release","complete","handoff","block"}:
                         owner_block = action == "block" and principal.owner and not active and task["status"] != "done"
                         if not holder and not owner_block:
@@ -815,19 +1196,22 @@ class OWNBoard:
                             task["handoff_note"] = _text(request["note"],1200,forbidden,required=action in {"handoff","block"})
                         _clear_claim(task)
                         if action == "complete":
-                            task.update(status="done",completed_by=principal.id,completed_at=now)
+                            task.update(status="done",stage="done",completed_by=principal.id,completed_at=now)
                         elif action == "block":
-                            task["status"]="blocked"
+                            task.update(status="blocked",stage="blocked")
                         else:
                             task["status"]="todo"
                             if action=="handoff":
+                                task["stage"]="review"
                                 task["assigned_to"]=None
+                            else:
+                                task["stage"]="backlog"
                     elif action == "reopen":
                         if task["status"] not in ("done","blocked"):
                             raise _conflict()
                         if "note" in request:
                             task["handoff_note"]=_text(request["note"],1200,forbidden)
-                        task.update(status="todo",completed_by=None,completed_at=None)
+                        task.update(status="todo",stage="backlog",completed_by=None,completed_at=None)
                         _clear_claim(task)
                     if action != "claim" and task == original:
                         return self._response(board,principal)

@@ -44,7 +44,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from own_checkout_evidence import LocalCheckoutVerifier
 from oauth_proxy import OAUTH_PATHS, OAuth21Store, handle_oauth_request, _is_valid_redirect_uri
 from bridge_paths import INSTALL_DIR, STATE_DIR, LEGACY_STATE_DIR, state_dir, ensure_state_dir, state_file
-from bridge_activity import BridgeActivity, authenticated_identity, eligible_oauth_clients
+from bridge_activity import BridgeActivity, authenticated_identity, eligible_oauth_clients, client_alias
 from own_board import OWNBoard, OWNHostIdentity, BoardPrincipal, BoardError
 from own_client_policy import OWNClientPolicy, ClientPrincipal, PolicyError, ALIAS as OAUTH_ALIAS
 
@@ -200,7 +200,7 @@ def _read_runtime_settings() -> dict[str, Any]:
     except (ValueError, UnicodeError) as exc:
         raise ValueError("Invalid runtime_settings.json.") from exc
     required = {"allowed_roots", "command_profile", "agy_enabled"}
-    optional = {"oauth_redirect_uris","allow_native_loopback_callbacks","capabilities",*LIMIT_RANGES.keys()}
+    optional = {"oauth_redirect_uris","allow_native_loopback_callbacks","allow_device_authorization","capabilities",*LIMIT_RANGES.keys()}
     if not isinstance(obj, dict) or not required <= set(obj) or set(obj) - required - optional:
         raise ValueError("Invalid runtime settings keys.")
     if "capabilities" in obj:
@@ -210,8 +210,9 @@ def _read_runtime_settings() -> dict[str, Any]:
     for limit,(low,high) in LIMIT_RANGES.items():
         if limit in obj and (type(obj[limit]) is not int or not low <= obj[limit] <= high):
             raise ValueError(f"Invalid {limit}.")
-    if "allow_native_loopback_callbacks" in obj and type(obj["allow_native_loopback_callbacks"]) is not bool:
-        raise ValueError("allow_native_loopback_callbacks must be boolean.")
+    for key in ("allow_native_loopback_callbacks","allow_device_authorization"):
+        if key in obj and type(obj[key]) is not bool:
+            raise ValueError(f"{key} must be boolean.")
     if "oauth_redirect_uris" in obj:
         redirects = obj["oauth_redirect_uris"]
         if not isinstance(redirects, list) or len(redirects) > 32 or any(not _is_valid_redirect_uri(uri) or "?" in uri for uri in redirects):
@@ -322,6 +323,7 @@ def _build_config() -> dict[str, Any]:
         "public_base_url": public_url.rstrip("/"),
         "own_legacy_client_alias": _legacy_alias({"own_legacy_client_alias":os.getenv("OWN_LEGACY_CLIENT_ALIAS","").strip()}),
         "allow_native_loopback_callbacks": runtime.get("allow_native_loopback_callbacks", _env_bool("OAUTH_ALLOW_NATIVE_LOOPBACK_CALLBACKS", False)),
+        "allow_device_authorization": runtime.get("allow_device_authorization",False),
         "oauth_allowed_redirect_uris": list(dict.fromkeys(
             [v.strip() for v in os.getenv("OAUTH_ALLOWED_REDIRECT_URIS", "").split(",") if v.strip()]
             + runtime.get("oauth_redirect_uris", [])
@@ -733,6 +735,8 @@ class BearerAndOAuthMiddleware:
             await self._owner_board(scope, receive, send, principal)
         elif path == "/own/client-policy":
             await self._owner_client_policy(scope,receive,send,principal)
+        elif path == "/own/device-authorization":
+            await self._owner_device_authorization(scope,receive,send,principal)
         elif path == "/mcp" and self.activity is not None:
             await self.activity.observe(self.app, scope, receive, send, self.oauth_store, provided)
         else:
@@ -757,6 +761,55 @@ class BearerAndOAuthMiddleware:
             return None
         return BoardPrincipal("owner" if owner else alias, owner, forbidden)
 
+    async def _owner_device_authorization(self,scope:Scope,receive:Receive,send:Send,principal:BoardPrincipal|None) -> None:
+        """Direct loopback owner only. Never grants tool or Board permissions."""
+        status=200
+        store=self.oauth_store
+        enabled=self.oauth_enabled and store._allow_device_authorization
+        body={"ok":False,"code":"denied"}
+        try:
+            if principal is None or not principal.owner:
+                status=403
+            elif scope.get("method")=="GET":
+                body={"ok":True,"enabled":enabled,"pairing_open_until":store.device_pairing_until if enabled else None,
+                      "requests":store.owner_device_requests() if enabled else []}
+            elif scope.get("method")=="POST":
+                if not enabled:
+                    status=403
+                else:
+                    req=Request(scope,receive)
+                    if req.headers.get("content-type","").split(";")[0].strip().lower()!="application/json":
+                        raise ValueError("JSON required")
+                    raw=bytearray()
+                    async for chunk in req.stream():
+                        if len(raw)+len(chunk)>4096: raise ValueError("Body limit")
+                        raw.extend(chunk)
+                    def unique_object(pairs):
+                        if len({k for k,v in pairs})!=len(pairs): raise ValueError("duplicate key")
+                        return dict(pairs)
+                    payload=json.loads(raw,object_pairs_hook=unique_object)
+                    if not isinstance(payload,dict) or not all(isinstance(v,str) for v in payload.values()):
+                        raise ValueError("Invalid payload")
+                    action=payload.get("action")
+                    if action in ("open_pairing","close_pairing") and set(payload)=={"action"}:
+                        accepted=store.owner_set_device_pairing(action=="open_pairing")
+                    elif action in ("approve","deny") and set(payload)=={"action","request_id","user_code","expected_status"}:
+                        accepted=store.owner_decide_device(payload["request_id"],payload["user_code"],payload["expected_status"],action)
+                    else:
+                        raise ValueError("Invalid action")
+                    if not accepted:
+                        status=409;body={"ok":False,"code":"conflict"}
+                    else:
+                        body={"ok":True,"enabled":enabled,"pairing_open_until":store.device_pairing_until,
+                              "requests":store.owner_device_requests()}
+            else:
+                status=405;body={"ok":False,"code":"invalid_request"}
+        except (ValueError,UnicodeError,RecursionError):
+            status=400;body={"ok":False,"code":"invalid_request"}
+        except Exception:
+            status=503;body={"ok":False,"code":"unavailable"}
+        await JSONResponse(body,status_code=status,headers={"Cache-Control":"no-store"})(scope,receive,send)
+
     async def _owner_client_policy(self,scope:Scope,receive:Receive,send:Send,principal:BoardPrincipal|None) -> None:
         """Direct local owner only. No remote policy changes or credential output."""
         started=time.monotonic()
@@ -774,6 +827,7 @@ class BearerAndOAuthMiddleware:
             host_roots=self.policy_config.get("allowed_roots",[])
             supported=ENFORCED_CLIENT_CAPABILITIES & _host_client_caps(self.policy_config)
             method=scope.get("method")
+            board_state=self.board.list(principal) if self.board is not None else None
             if method=="GET":
                 state=self.client_policy.snapshot(owner)
             elif method=="POST":
@@ -793,12 +847,39 @@ class BearerAndOAuthMiddleware:
                     raise PolicyError("invalid_request")
                 action=data["action"]
                 alias=data.get("alias")
-                if alias==legacy and legacy is not None:
-                    # Do not pretend an ordinary grant revocation can revoke the
-                    # explicit owner-local compatibility setting. Remove it
-                    # locally and restart before issuing a scoped grant.
+                if alias==legacy and legacy is not None and action in {"set", "revoke"}:
                     raise PolicyError("legacy_local_config")
-                if action=="set":
+                if action in {"disconnect", "board_access"}:
+                    fields={"action","alias","expected_revision","board_revision"}
+                    if action=="board_access": fields.add("enabled")
+                    if set(data)!=fields or not isinstance(alias,str) or not OAUTH_ALIAS.fullmatch(alias) or board_state is None:
+                        raise PolicyError("invalid_request")
+                    state=self.client_policy.snapshot(owner)
+                    if type(data["expected_revision"]) is not int or data["expected_revision"]!=state["revision"] or type(data["board_revision"]) is not int or data["board_revision"]!=board_state["revision"]:
+                        raise PolicyError("conflict")
+                    members=board_state.get("client_aliases",[])
+                    if action=="board_access":
+                        audit_name="client_board_access"
+                        enabled=data["enabled"]
+                        if type(enabled) is not bool or (enabled and (alias not in eligible or not board_state.get("enabled"))):
+                            raise PolicyError("denied")
+                        board_state=self.board.manage(principal,{"action":"invite" if enabled else "remove_invite","expected_revision":board_state["revision"],"client_alias":alias},eligible)
+                    else:
+                        audit_name="client_disconnect"
+                        # Revoke the real OAuth identity FIRST. Even if secondary cleanup
+                        # fails, no future request can use the disconnected identity.
+                        matches=[cid for cid in self.oauth_store.clients if client_alias(self.oauth_store._static_token_bytes,b"oauth",cid.encode("utf-8"))==alias]
+                        if len(matches)>1: raise PolicyError("invalid_storage")
+                        if not matches and alias not in members and alias not in state["grants"]:
+                            raise PolicyError("denied")
+                        if matches: self.oauth_store.disconnect_client(matches[0])
+                        if alias in members:
+                            board_state=self.board.manage(principal,{"action":"remove_invite","expected_revision":board_state["revision"],"client_alias":alias},eligible)
+                        if alias in state["grants"]:
+                            state=self.client_policy.revoke(owner,alias,state["revision"])
+                        candidates=eligible_oauth_clients(self.oauth_store,self.oauth_store._static_token_bytes)
+                        eligible={c["alias"] for c in candidates}
+                elif action=="set":
                     audit_name="client_policy_set"
                     if set(data)!={"action","alias","capabilities","roots","expires_at","expected_revision"}:
                         raise PolicyError("invalid_request")
@@ -819,9 +900,23 @@ class BearerAndOAuthMiddleware:
                     raise PolicyError("invalid_request")
             else:
                 raise PolicyError("invalid_request")
+            # OAuth consent may outlive all usable tokens. Do not present a
+            # historical registration as a connected client or an active grant.
+            now=time.time()
+            usable={record.get("client_id") for record in (*self.oauth_store.access_tokens.values(), *self.oauth_store.refresh_tokens.values())
+                    if record.get("exp",0)>now and record.get("scope")=="mcp" and record.get("resource")==self.oauth_store._public_base_url+"/mcp"}
+            live_aliases={client_alias(self.oauth_store._static_token_bytes,b"oauth",cid.encode("utf-8"))
+                          for cid in usable if isinstance(cid,str) and self.oauth_store._client_redirects_allowed(cid)}
+            candidates=[{**c,"connected":c["alias"] in live_aliases} for c in candidates]
             body={"ok":True,"policy":state,"eligible_clients":candidates,
-                  "legacy_client_alias":legacy,"supported_capabilities":sorted(supported),
-                  "host_roots":[str(r) for r in host_roots]}
+                  "legacy_client_alias":legacy if legacy in eligible else None,"supported_capabilities":sorted(supported),
+                  "host_roots":[str(r) for r in host_roots],
+                  "board_revision":board_state["revision"] if board_state is not None else None,
+                  "board_members":board_state.get("client_aliases",[]) if board_state is not None else [],
+                  "board_enabled":bool(board_state and board_state.get("enabled"))}
+        except BoardError as exc:
+            status={"denied":403,"conflict":409,"storage":503}.get(exc.code,400)
+            body={"ok":False,"code":exc.code,"error":"Client access change not fully confirmed. Refresh current access."}
         except PolicyError as exc:
             status={"denied":403,"conflict":409,"invalid_storage":503,"storage_busy":503}.get(exc.code,400)
             body={"ok":False,"code":exc.code,"error":"Client policy request denied or invalid."}
@@ -852,7 +947,7 @@ class BearerAndOAuthMiddleware:
                     raise BoardError("invalid","JSON required.")
                 data = bytearray()
                 async for chunk in req.stream():
-                    if len(data)+len(chunk) > 8192:
+                    if len(data)+len(chunk) > 32768:
                         raise BoardError("invalid","Board request exceeds size budget.")
                     data.extend(chunk)
                 try:
@@ -860,8 +955,9 @@ class BearerAndOAuthMiddleware:
                 except (ValueError,UnicodeError):
                     raise BoardError("invalid","Invalid board JSON.") from None
                 if isinstance(payload,dict) and isinstance(payload.get("action"),str) and payload.get("action") in {
-                    "configure","invite","remove_invite","create","update","assign","claim","release","complete","handoff","block","reopen","comment",
-                    "register_project","register_checkout","attach_checkout","unlink_checkout"
+                    "configure","invite","remove_invite","create","bulk_create","update","set_meta","move_stage",
+                    "approve","request_changes","upsert_session","assign","claim","release","complete","handoff",
+                    "block","reopen","comment","register_project","register_checkout","attach_checkout","unlink_checkout"
                 }:
                     action = payload["action"]
                 # Verify logical host/board identity before mutating the board.
@@ -2281,6 +2377,7 @@ def build_app(config: dict[str, Any] | None = None) -> tuple[ASGIApp, dict[str, 
         public_base_url=cfg.get("public_base_url", ""),
         allowed_redirect_uris=cfg.get("oauth_allowed_redirect_uris"),
         allow_native_loopback_callbacks=cfg.get("allow_native_loopback_callbacks", False),
+        allow_device_authorization=cfg.get("allow_device_authorization",False) and cfg.get("oauth_enabled",True),
     )
     activity_path = Path(cfg.get("oauth_state_path") or cfg["audit_log_path"]).parent / "bridge_activity.json"
     try:

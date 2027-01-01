@@ -18,7 +18,7 @@ private enum SessionRecoveryPreference {
 }
 
 enum WorkspaceDestination: Equatable, Sendable {
-    case board, agents, dev, ports, activity, operations, spending, geminiBridge, settings
+    case board, projects, runs, agents, dev, ports, activity, operations, spending, geminiBridge, settings
 
     init(processMode: ProcessViewMode) {
         switch processMode {

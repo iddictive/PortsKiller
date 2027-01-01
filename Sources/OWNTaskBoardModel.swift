@@ -42,11 +42,98 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
         enum Status: String, Decodable, Sendable {
             case todo, claimed, blocked, done
         }
+        enum Stage: String, CaseIterable, Decodable, Identifiable, Sendable {
+            case backlog
+            case inProgress = "in_progress"
+            case review
+            case blocked
+            case done
+
+            var id: String { rawValue }
+            var title: String {
+                switch self {
+                case .backlog: "Backlog"
+                case .inProgress: "In Progress"
+                case .review: "Needs You"
+                case .blocked: "Blocked"
+                case .done: "Done"
+                }
+            }
+            var symbol: String {
+                switch self {
+                case .backlog: "tray"
+                case .inProgress: "bolt.circle.fill"
+                case .review: "person.crop.circle.badge.checkmark"
+                case .blocked: "exclamationmark.octagon"
+                case .done: "checkmark.circle.fill"
+                }
+            }
+        }
+        enum Priority: String, CaseIterable, Decodable, Identifiable, Sendable {
+            case low, normal, high, urgent
+            var id: String { rawValue }
+            var title: String {
+                switch self {
+                case .low: "Low"
+                case .normal: "Normal"
+                case .high: "High"
+                case .urgent: "Urgent"
+                }
+            }
+            var sortRank: Int {
+                switch self {
+                case .urgent: 0
+                case .high: 1
+                case .normal: 2
+                case .low: 3
+                }
+            }
+        }
+        struct SessionRecord: Decodable, Equatable, Identifiable, Sendable {
+            let id: String
+            let provider: String
+            let externalSessionID: String?
+            let branch: String?
+            let worktreeID: String?
+            let state: String
+            let startedAt: Double
+            let updatedAt: Double
+            let summary: String?
+
+            enum CodingKeys: String, CodingKey {
+                case id, provider, branch, state, summary
+                case externalSessionID = "external_session_id"
+                case worktreeID = "worktree_id"
+                case startedAt = "started_at"
+                case updatedAt = "updated_at"
+            }
+        }
+        struct ArtifactsRecord: Decodable, Equatable, Sendable {
+            let branch: String?
+            let diffStat: String?
+            let changedFiles: [String]?
+            let verifyStatus: String?
+            let summary: String?
+
+            enum CodingKeys: String, CodingKey {
+                case branch, summary
+                case diffStat = "diff_stat"
+                case changedFiles = "changed_files"
+                case verifyStatus = "verify_status"
+            }
+        }
+
         let id: String
         let revision: Int
         let title: String
         let detail: String
         let status: Status
+        let stage: Stage
+        let priority: Priority
+        let targetProvider: String
+        let dependsOn: [String]
+        let sessions: [SessionRecord]
+        let artifacts: ArtifactsRecord?
         let createdAt: Double
         let updatedAt: Double
         let createdBy: String
@@ -57,6 +144,19 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
         let completedBy: String?
         let completedAt: Double?
         let comments: [CommentRecord]
+
+        /// A handoff is awaiting owner review, not available for another worker.
+        var awaitsReview: Bool { stage == .review || (status == .todo && !(handoffNote ?? "").isEmpty) }
+
+        /// Effective Kanban lane combining explicit stage and live lease status.
+        func resolvedStage(now: Double = Date().timeIntervalSince1970) -> Stage {
+            if status == .done { return .done }
+            if status == .blocked { return .blocked }
+            if hasActiveLease(now: now) { return .inProgress }
+            if stage == .review || awaitsReview { return .review }
+            if stage == .inProgress && !hasActiveLease(now: now) { return .backlog }
+            return stage
+        }
 
         struct CommentRecord: Decodable, Equatable, Identifiable, Sendable {
             let id: String
@@ -72,7 +172,9 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, revision, title, detail, status, comments
+            case id, revision, title, detail, status, comments, stage, priority, sessions, artifacts
+            case targetProvider = "target_provider"
+            case dependsOn = "depends_on"
             case createdAt = "created_at", updatedAt = "updated_at", createdBy = "created_by"
             case assignedTo = "assigned_to", claimedBy = "claimed_by", leaseUntil = "lease_until"
             case handoffNote = "handoff_note", completedBy = "completed_by", completedAt = "completed_at"
@@ -97,6 +199,21 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
             // Old v1/v2 task snapshots have no comment array. An explicit
             // malformed or null array must not masquerade as an empty thread.
             comments = fields.contains(.comments) ? try fields.decode([CommentRecord].self, forKey: .comments) : []
+            if let decodedStage = try fields.decodeIfPresent(Stage.self, forKey: .stage) {
+                stage = decodedStage
+            } else {
+                switch status {
+                case .done: stage = .done
+                case .blocked: stage = .blocked
+                case .claimed: stage = .inProgress
+                case .todo: stage = !(handoffNote ?? "").isEmpty ? .review : .backlog
+                }
+            }
+            priority = (try fields.decodeIfPresent(Priority.self, forKey: .priority)) ?? .normal
+            targetProvider = (try fields.decodeIfPresent(String.self, forKey: .targetProvider)) ?? "auto"
+            dependsOn = (try fields.decodeIfPresent([String].self, forKey: .dependsOn)) ?? []
+            sessions = (try fields.decodeIfPresent([SessionRecord].self, forKey: .sessions)) ?? []
+            artifacts = try fields.decodeIfPresent(ArtifactsRecord.self, forKey: .artifacts)
         }
 
         func hasActiveLease(now: Double = Date().timeIntervalSince1970) -> Bool {
@@ -114,6 +231,9 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
     let clientAlias: String?
     let clientAliases: [String]
     let tasks: [TaskRecord]
+    let projectRegistry: OWNProjectRegistryDocument?
+
+    var registry: OWNProjectRegistryDocument { projectRegistry ?? .empty }
 
     static let maxInvitedClients = 16
     static let maxCommentsPerTask = 32
@@ -126,6 +246,7 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
         case version, revision, enabled, tasks
         case updatedAt = "updated_at", projectName = "project_name", clientAlias = "client_alias"
         case clientAliases = "client_aliases"
+        case projectRegistry = "project_registry"
     }
 
     init(from decoder: Decoder) throws {
@@ -150,6 +271,7 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
             throw DecodingError.dataCorruptedError(forKey: .version, in: fields, debugDescription: "Unsupported board version.")
         }
         tasks = try fields.decode([TaskRecord].self, forKey: .tasks)
+        projectRegistry = fields.contains(.projectRegistry) ? try fields.decode(OWNProjectRegistryDocument.self, forKey: .projectRegistry) : nil
     }
 
     func validated(now: Double = Date().timeIntervalSince1970) -> Self? {
@@ -161,7 +283,8 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
               clientAliases.count <= Self.maxInvitedClients, members.count == clientAliases.count,
               clientAliases.allSatisfy(Self.validAlias),
               version != 1 || clientAliases.count <= 1, tasks.count <= 100,
-              commentCount <= Self.maxCommentsPerBoard else { return nil }
+              commentCount <= Self.maxCommentsPerBoard,
+              projectRegistry == nil || (version == 2 && projectRegistry?.validated() != nil) else { return nil }
         var ids = Set<String>()
         var commentIDs = Set<String>()
         for task in tasks {
@@ -325,9 +448,9 @@ private enum OWNTaskBoardLocalAPI {
         guard let response = rawResponse as? HTTPURLResponse,
               response.url == request.url else { throw OWNTaskBoardFailure.invalidResponse }
         var data = Data()
-        // Persisted board is bounded to 256 KiB; the owner response also
+        // Persisted board is bounded to 512 KiB; the owner response also
         // contains the eligible OAuth client envelope.
-        let limit = 320 * 1024
+        let limit = 640 * 1024
         guard response.expectedContentLength <= Int64(limit) else { throw OWNTaskBoardFailure.invalidResponse }
         do {
             for try await byte in bytes {
@@ -355,13 +478,13 @@ private enum OWNTaskBoardLocalAPI {
 
     static func savedBoard() -> OWNTaskBoardDocument? {
         let url = PortsKillerStorage.macMCPStateDirectory.appendingPathComponent("own_board.json")
-        guard let data = PortsKillerStorage.readPrivateFile(url, maxBytes: 256 * 1024, requirePrivateParent: true),
+        guard let data = PortsKillerStorage.readPrivateFile(url, maxBytes: 512 * 1024, requirePrivateParent: true),
               let decoded = try? JSONDecoder().decode(OWNTaskBoardDocument.self, from: data) else { return nil }
         if let token = OWNLocalBridgeAuth.loadStaticToken() {
             let fields = [decoded.projectName ?? ""] + decoded.tasks.flatMap {
                 [$0.title, $0.detail, $0.handoffNote ?? ""] + $0.comments.map(\.text)
             }
-            guard !fields.contains(where: { $0.contains(token) }) else { return nil }
+            guard !(fields + decoded.registry.privateDisplayFields).contains(where: { $0.contains(token) }) else { return nil }
         }
         return decoded.validated()
     }
@@ -441,6 +564,8 @@ final class OWNCommentDraftStore: ObservableObject {
 
 @MainActor
 final class OWNTaskBoardModel: ObservableObject {
+    static let shared = OWNTaskBoardModel()
+
     @Published private(set) var board: OWNTaskBoardDocument?
     @Published private(set) var identity: OWNTaskBoardIdentity?
     @Published private(set) var clients: [OWNTaskBoardClient] = []
@@ -467,6 +592,7 @@ final class OWNTaskBoardModel: ObservableObject {
 
     func refresh(serviceRunning: Bool) async {
         guard !isMutating else { return }
+        verifiedService = serviceRunning
         let startGeneration = generation
         let observedActivity = await Task.detached(priority: .utility) {
             MCPActivityStore.read()
@@ -527,10 +653,145 @@ final class OWNTaskBoardModel: ObservableObject {
                              "client_alias": alias])
     }
 
-    func create(title: String, detail: String) async -> Bool {
+    func create(
+        title: String,
+        detail: String,
+        priority: OWNTaskBoardDocument.TaskRecord.Priority = .normal,
+        targetProvider: String = "auto",
+        dependsOn: [String] = [],
+        checkoutID: String? = nil
+    ) async -> Bool {
         guard let board else { return false }
-        return await mutate(["action": "create", "expected_revision": board.revision,
-                             "title": title, "detail": detail])
+        var payload: [String: Any] = [
+            "action": "create",
+            "expected_revision": board.revision,
+            "title": title,
+            "detail": detail,
+            "priority": priority.rawValue,
+            "target_provider": targetProvider,
+        ]
+        if !dependsOn.isEmpty { payload["depends_on"] = dependsOn }
+        let beforeIDs = Set(board.tasks.map(\.id))
+        guard await mutate(payload) else { return false }
+        if let checkoutID, let updated = self.board,
+           let created = updated.tasks.first(where: { !beforeIDs.contains($0.id) }),
+           let stamp = projectStamp(task: created) {
+            _ = await changeCheckout(taskID: created.id, checkoutID: checkoutID, unlink: false, stamp: stamp)
+        }
+        return true
+    }
+
+    struct BulkTaskDraft: Sendable {
+        let tempID: String
+        let title: String
+        let detail: String
+        let priority: OWNTaskBoardDocument.TaskRecord.Priority
+        let targetProvider: String
+        let dependsOn: [String]
+    }
+
+    func bulkCreate(tasks: [BulkTaskDraft], checkoutID: String? = nil) async -> Bool {
+        guard let board, !tasks.isEmpty else { return false }
+        let serialized: [[String: Any]] = tasks.map { item in
+            [
+                "temp_id": item.tempID,
+                "title": item.title,
+                "detail": item.detail,
+                "priority": item.priority.rawValue,
+                "target_provider": item.targetProvider,
+                "depends_on": item.dependsOn,
+            ]
+        }
+        var payload: [String: Any] = [
+            "action": "bulk_create",
+            "expected_revision": board.revision,
+            "tasks": serialized,
+        ]
+        if let checkoutID {
+            payload["checkout_id"] = checkoutID
+            payload["registry_revision"] = board.registry.revision
+        }
+        return await mutate(payload)
+    }
+
+    func moveStage(task: OWNTaskBoardDocument.TaskRecord, to stage: OWNTaskBoardDocument.TaskRecord.Stage, note: String? = nil) async -> Bool {
+        var payload: [String: Any] = [
+            "action": "move_stage",
+            "task_id": task.id,
+            "expected_revision": task.revision,
+            "stage": stage.rawValue,
+        ]
+        if let note { payload["note"] = note }
+        return await mutate(payload)
+    }
+
+    func setMeta(
+        task: OWNTaskBoardDocument.TaskRecord,
+        priority: OWNTaskBoardDocument.TaskRecord.Priority? = nil,
+        targetProvider: String? = nil,
+        dependsOn: [String]? = nil,
+        artifacts: [String: Any]? = nil
+    ) async -> Bool {
+        var payload: [String: Any] = [
+            "action": "set_meta",
+            "task_id": task.id,
+            "expected_revision": task.revision,
+        ]
+        if let priority { payload["priority"] = priority.rawValue }
+        if let targetProvider { payload["target_provider"] = targetProvider }
+        if let dependsOn { payload["depends_on"] = dependsOn }
+        if let artifacts { payload["artifacts"] = artifacts }
+        return await mutate(payload)
+    }
+
+    func upsertSession(
+        taskID: String,
+        sessionID: String? = nil,
+        provider: String,
+        externalSessionID: String? = nil,
+        branch: String? = nil,
+        worktreeID: String? = nil,
+        state: String,
+        summary: String? = nil
+    ) async -> Bool {
+        var payload: [String: Any] = [
+            "action": "upsert_session",
+            "task_id": taskID,
+            "provider": provider,
+            "state": state,
+        ]
+        if let sessionID { payload["session_id"] = sessionID }
+        if let externalSessionID { payload["external_session_id"] = externalSessionID }
+        if let branch { payload["branch"] = branch }
+        if let worktreeID { payload["worktree_id"] = worktreeID }
+        if let summary { payload["summary"] = summary }
+        return await mutate(payload)
+    }
+
+    func approve(task: OWNTaskBoardDocument.TaskRecord, note: String? = nil) async -> Bool {
+        var payload: [String: Any] = [
+            "action": "approve",
+            "task_id": task.id,
+            "expected_revision": task.revision,
+        ]
+        if let note { payload["note"] = note }
+        return await mutate(payload)
+    }
+
+    func requestChanges(
+        task: OWNTaskBoardDocument.TaskRecord,
+        feedback: String,
+        targetProvider: String? = nil
+    ) async -> Bool {
+        var payload: [String: Any] = [
+            "action": "request_changes",
+            "task_id": task.id,
+            "expected_revision": task.revision,
+            "nonce": UUID().uuidString.lowercased(),
+            "text": feedback,
+        ]
+        if let targetProvider { payload["target_provider"] = targetProvider }
+        return await mutate(payload)
     }
 
     func canAddComment(to taskID: String) -> Bool {
@@ -617,6 +878,52 @@ final class OWNTaskBoardModel: ObservableObject {
         return await mutate(request)
     }
 
+    func projectStamp(task: OWNTaskBoardDocument.TaskRecord? = nil) -> OWNProjectRevisionStamp? {
+        guard let board, board.version == 2 else { return nil }
+        return .init(board: board.revision, registry: board.registry.revision, task: task?.revision)
+    }
+
+    func registerProject(id: String, name: String, stamp: OWNProjectRevisionStamp) async -> Bool {
+        guard OWNProjectRegistryDocument.validUUID(id), OWNProjectRegistryDocument.validName(name),
+              projectStamp() == stamp else { return rejectStaleProjectAction() }
+        return await mutate(["action": "register_project", "expected_revision": stamp.board,
+                             "registry_revision": stamp.registry, "project_id": id, "name": name], receipt: {
+            ($0.revision == stamp.board && $0.registry.revision == stamp.registry
+             || $0.revision == stamp.board + 1 && $0.registry.revision == stamp.registry + 1)
+                && $0.registry.projects[id]?.name == name
+        })
+    }
+
+    func registerCheckout(id: String, projectID: String, root: String, stamp: OWNProjectRevisionStamp) async -> Bool {
+        guard OWNProjectRegistryDocument.validUUID(id), OWNProjectRegistryDocument.validRoot(root),
+              board?.registry.projects[projectID] != nil, projectStamp() == stamp else { return rejectStaleProjectAction() }
+        return await mutate(["action": "register_checkout", "expected_revision": stamp.board,
+                             "registry_revision": stamp.registry, "project_id": projectID, "checkout_id": id, "root": root], receipt: {
+            ($0.revision == stamp.board && $0.registry.revision == stamp.registry
+             || $0.revision == stamp.board + 1 && $0.registry.revision == stamp.registry + 1)
+                && $0.registry.checkouts[id]?.projectID == projectID && $0.registry.checkouts[id]?.root == root
+        })
+    }
+
+    func changeCheckout(taskID: String, checkoutID: String, unlink: Bool, stamp: OWNProjectRevisionStamp) async -> Bool {
+        guard let board, let task = board.tasks.first(where: { $0.id == taskID }), task.status != .claimed,
+              board.registry.checkouts[checkoutID] != nil, projectStamp(task: task) == stamp,
+              let taskRevision = stamp.task,
+              unlink ? board.registry.links[taskID] == checkoutID : board.registry.links[taskID] == nil else { return rejectStaleProjectAction() }
+        return await mutate(["action": unlink ? "unlink_checkout" : "attach_checkout", "expected_revision": stamp.board,
+                             "registry_revision": stamp.registry, "task_id": taskID, "task_revision": taskRevision,
+                             "checkout_id": checkoutID], receipt: {
+            $0.revision == stamp.board + 1 && $0.registry.revision == stamp.registry + 1
+                && $0.tasks.first(where: { $0.id == taskID })?.revision == taskRevision + 1
+                && (unlink ? $0.registry.links[taskID] == nil : $0.registry.links[taskID] == checkoutID)
+        })
+    }
+
+    private func rejectStaleProjectAction() -> Bool {
+        error = "Project association changed. Review the current board before retrying."
+        return false
+    }
+
     func actorName(_ actor: String?) -> String {
         guard let actor else { return "Unassigned" }
         if actor == "owner" { return "This Mac (owner)" }
@@ -633,7 +940,7 @@ final class OWNTaskBoardModel: ObservableObject {
         clients.contains { $0.alias == alias }
     }
 
-    private func mutate(_ payload: [String: Any]) async -> Bool {
+    private func mutate(_ payload: [String: Any], receipt: ((OWNTaskBoardDocument) -> Bool)? = nil) async -> Bool {
         guard canMutate, let body = try? JSONSerialization.data(withJSONObject: payload), body.count <= 32 * 1024 else { return false }
         generation += 1
         isMutating = true
@@ -645,6 +952,11 @@ final class OWNTaskBoardModel: ObservableObject {
             identity = observedIdentity
             isOnline = true
             isMutating = false
+            if let receipt, !receipt(document) {
+                error = "The bridge did not confirm the project change. Review the current board."
+                await refresh(serviceRunning: verifiedService)
+                return false
+            }
             return true
         } catch {
             self.error = (error as? OWNTaskBoardFailure ?? .failed).displayText

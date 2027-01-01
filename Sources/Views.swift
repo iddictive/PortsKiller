@@ -18,12 +18,22 @@ struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
     @ViewState private var destination: WorkspaceDestination
     private var showingBoard: Bool { destination == .board }
+    private var showingProjects: Bool { destination == .projects }
+    private var showingRuns: Bool { destination == .runs }
     private var showingSettings: Bool { destination == .settings }
     private var showingOperations: Bool { destination == .operations }
     private var showingSpending: Bool { destination == .spending }
     private var showingGeminiBridge: Bool { destination == .geminiBridge }
     @ObservedObject private var geminiBridgeModel = GeminiBridgeModel.shared
     @ObservedObject private var connectorProfilesModel = ConnectorProfilesModel.shared
+    @ObservedObject private var boardModel = OWNTaskBoardModel.shared
+    @ObservedObject private var orchestrator = OWNOrchestrator.shared
+    @ObservedObject private var projectDiscovery = OWNProjectDiscoveryModel.shared
+    @ObservedObject private var worktrees = OWNWorktreeManager.shared
+    @StateObject private var runtimeRegistry = OWNRuntimeRegistryModel()
+    @ViewState private var boardProjectFilter: OWNProjectFilter = .all
+    @ViewState private var selectedBoardTaskID: String?
+    @ViewState private var showToolsNav = true
     @ViewState private var connectorSelection: ConnectorSelection = .managedGemini
     @ViewState private var operationsSection: OperationsView.Section
     @StateObject private var operationsModel: OperationsModel
@@ -57,34 +67,112 @@ struct MenuContentView: View {
         _operationsModel = StateObject(wrappedValue: operationsModel ?? OperationsModel())
     }
 
+    private var bridgeServiceRunning: Bool {
+        geminiBridgeModel.snapshot.isCanonicalInstallation && geminiBridgeModel.snapshot.serviceLoaded
+            && geminiBridgeModel.snapshot.serviceIdentityVerified && geminiBridgeModel.snapshot.pid != nil
+            && geminiBridgeModel.snapshot.listenerVerified == true && geminiBridgeModel.snapshot.localIdentityVerified
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             navigation
             VStack(alignment: .leading, spacing: 0) {
-                if !showingBoard { headerBar }
+                if !showingBoard && !showingProjects && !showingRuns { headerBar }
                 if showingBoard {
+                    OWNTaskBoardView(
+                        serviceRunning: bridgeServiceRunning,
+                        registeredProjects: model.projects,
+                        model: boardModel,
+                        orchestrator: orchestrator,
+                        worktrees: worktrees,
+                        projectFilter: $boardProjectFilter,
+                        selectedTaskID: $selectedBoardTaskID,
+                        onOpenProjects: { selectDestination(.projects) },
+                        onOpenCloudHub: { selectDestination(.geminiBridge) }
+                    )
+                    .task { await geminiBridgeModel.refresh() }
+                } else if showingProjects {
                     ScrollView {
-                        OWNTaskBoardView(
-                            serviceRunning: geminiBridgeModel.snapshot.isCanonicalInstallation && geminiBridgeModel.snapshot.serviceLoaded
-                                && geminiBridgeModel.snapshot.serviceIdentityVerified && geminiBridgeModel.snapshot.pid != nil
-                                && geminiBridgeModel.snapshot.listenerVerified == true && geminiBridgeModel.snapshot.localIdentityVerified,
-                            registeredProjects: model.projects
+                        OWNProjectsHubView(
+                            boardModel: boardModel,
+                            discovery: projectDiscovery,
+                            worktrees: worktrees,
+                            manualProjects: model.projects,
+                            activeAgents: model.agentActivities,
+                            onOpenProjectOnBoard: { projectID in
+                                boardProjectFilter = .project(projectID)
+                                selectDestination(.board)
+                            }
                         )
                         .padding(.horizontal, WorkspaceStyle.gutter)
                         .padding(.top, 20)
                         .padding(.bottom, 22)
                     }
                     .workspaceScrollEdges()
-                    .task { await geminiBridgeModel.refresh() }
+                    .task {
+                        await geminiBridgeModel.refresh()
+                        await boardModel.refresh(serviceRunning: bridgeServiceRunning)
+                    }
+                } else if showingRuns {
+                    ScrollView {
+                        OWNRunsHubView(
+                            boardModel: boardModel,
+                            orchestrator: orchestrator,
+                            runtimeRegistry: runtimeRegistry,
+                            serviceRunning: bridgeServiceRunning,
+                            onSelectTask: { taskID in
+                                selectedBoardTaskID = taskID
+                                selectDestination(.board)
+                            }
+                        )
+                        .padding(.horizontal, WorkspaceStyle.gutter)
+                        .padding(.top, 20)
+                        .padding(.bottom, 22)
+                    }
+                    .workspaceScrollEdges()
+                    .task {
+                        await geminiBridgeModel.refresh()
+                        await boardModel.refresh(serviceRunning: bridgeServiceRunning)
+                        if let identity = boardModel.identity, boardModel.isOnline {
+                            let observations = await Task.detached(priority: .utility) {
+                                OWNRuntimeProcessInventory.scanVerified()
+                            }.value
+                            if let observations {
+                                let projects = model.projects
+                                let workspaces = await Task.detached(priority: .utility) {
+                                    OWNRuntimeWorkspaceInventory.read(projects: projects, observations: observations)
+                                }.value
+                                runtimeRegistry.replace(
+                                    deviceID: identity.deviceID,
+                                    boardIdentity: identity,
+                                    processes: observations,
+                                    workspaces: workspaces,
+                                    bridgeActivity: boardModel.activity,
+                                    verifiedBridgeRunning: bridgeServiceRunning,
+                                    board: boardModel.board,
+                                    boardVerifiedCurrent: boardModel.isOnline,
+                                    observedAt: Date()
+                                )
+                            }
+                        }
+                    }
                 } else if showingSettings {
                     PreferencesView(addProjectAction: addProjectAction.map { open in { open(nil) } })
                 } else if showingGeminiBridge {
-                    ConnectorsView(
-                        bridgeModel: geminiBridgeModel,
-                        profilesModel: connectorProfilesModel,
-                        selection: $connectorSelection
-                    )
-                    .task { await geminiBridgeModel.refresh() }
+                    ScrollView {
+                        OWNCloudHubView(
+                            bridgeModel: geminiBridgeModel,
+                            boardModel: boardModel
+                        )
+                        .padding(.horizontal, WorkspaceStyle.gutter)
+                        .padding(.top, 4)
+                        .padding(.bottom, 22)
+                    }
+                    .workspaceScrollEdges()
+                    .task {
+                        await geminiBridgeModel.refresh()
+                        await boardModel.refresh(serviceRunning: bridgeServiceRunning)
+                    }
                 } else if showingSpending {
                     ScrollView {
                         SpendingView(model: operationsModel)
@@ -117,21 +205,8 @@ struct MenuContentView: View {
                                     .padding(.bottom, 10)
                             }
                             if let error = model.lastError {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                    Text(verbatim: error)
-                                        .font(.callout)
-                                }
-                                .foregroundStyle(WorkspaceStyle.negative)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    WorkspaceStyle.negative.opacity(0.10),
-                                    in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
-                                )
-                                .padding(.bottom, 12)
+                                DSBanner(message: error, tone: .negative)
+                                    .padding(.bottom, DSTokens.Space.lg)
                             }
                             content
                         }
@@ -192,7 +267,7 @@ struct MenuContentView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(showingSettings ? "Settings" : showingGeminiBridge ? "Remote Access" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
+                Text(showingSettings ? "Settings" : showingGeminiBridge ? "Cloud & Bridge" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
                     .font(.system(size: 18, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(WorkspaceStyle.ink)
@@ -313,6 +388,8 @@ struct MenuContentView: View {
 
     private var navigationAnchor: String {
         if showingBoard { return "board" }
+        if showingProjects { return "projects" }
+        if showingRuns { return "runs" }
         if showingSettings { return "settings" }
         if showingGeminiBridge { return "remote-access" }
         if showingSpending { return "spending" }
@@ -347,7 +424,9 @@ struct MenuContentView: View {
     }
 
     private func navigationItems(contentWidth: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let activeRunCount = orchestrator.activeRuns.count
+        return VStack(alignment: .leading, spacing: 3) {
+            // Primary OWN Meta-Harness surfaces
             Button { selectDestination(.board) } label: {
                 navLabel("Board", symbol: "rectangle.3.group", shortcut: "⌘1", selected: showingBoard)
             }
@@ -357,68 +436,117 @@ struct MenuContentView: View {
             .accessibilityAddTraits(showingBoard ? .isSelected : [])
             .accessibilityIdentifier("workspace.board-tab")
             .id("board")
-            .padding(.bottom, 6)
 
-            ForEach(ProcessViewMode.allCases) { mode in
-                let selected = destination == WorkspaceDestination(processMode: mode)
-                let route = navigationRoute(for: mode)
-                Button {
-                    selectDestination(WorkspaceDestination(processMode: mode))
-                } label: {
-                    navLabel(mode.title, symbol: route.symbol, shortcut: route.hint, selected: selected)
+            Button { selectDestination(.projects) } label: {
+                navLabel("Projects", symbol: "folder.badge.gearshape", shortcut: "⌘2", selected: showingProjects)
+            }
+            .buttonStyle(WorkspaceButton(selected: showingProjects))
+            .keyboardShortcut("2", modifiers: .command)
+            .help("Projects & Suggested Repos (⌘2)")
+            .accessibilityAddTraits(showingProjects ? .isSelected : [])
+            .accessibilityIdentifier("workspace.projects-tab")
+            .id("projects")
+
+            Button { selectDestination(.runs) } label: {
+                navLabel(
+                    activeRunCount > 0 ? "Runs (\(activeRunCount))" : "Runs",
+                    symbol: "bolt.circle",
+                    shortcut: "⌘3",
+                    selected: showingRuns,
+                    iconTint: activeRunCount > 0 ? WorkspaceStyle.accentBlue : nil
+                )
+            }
+            .buttonStyle(WorkspaceButton(selected: showingRuns))
+            .keyboardShortcut("3", modifiers: .command)
+            .help("Provider Runs & Autopilot (⌘3)")
+            .accessibilityAddTraits(showingRuns ? .isSelected : [])
+            .accessibilityIdentifier("workspace.runs-tab")
+            .id("runs")
+
+            WorkspaceSeparator()
+                .padding(.vertical, 8)
+                .padding(.horizontal, 4)
+
+            // Quiet secondary Tools section
+            Button { showToolsNav.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: showToolsNav ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                        .frame(width: 12)
+                    Text("Tools")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                    Spacer()
                 }
-                .buttonStyle(WorkspaceButton(selected: selected))
-                .keyboardShortcut(route.key, modifiers: .command)
-                .help("\(mode.title) (\(route.hint))")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("workspace.\(mode.rawValue)-tab")
-                .id("process-" + mode.rawValue)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-            Button {
-                selectDestination(.operations)
-            } label: {
-                navLabel("Workspace", symbol: "arrow.triangle.branch", shortcut: "⌘6", selected: showingOperations)
-            }
-            .buttonStyle(WorkspaceButton(selected: showingOperations))
-            .keyboardShortcut("6", modifiers: .command)
-            .accessibilityAddTraits(showingOperations ? .isSelected : [])
-            .accessibilityIdentifier("workspace.operations-tab")
-            .id("workspace")
+            .buttonStyle(.plain)
 
-            Button {
-                selectDestination(.spending)
-            } label: {
-                navLabel(
-                    "Spending",
-                    symbol: showingSpending ? "chart.pie.fill" : "chart.pie",
-                    shortcut: "⌘7",
-                    selected: showingSpending
-                )
-            }
-            .buttonStyle(WorkspaceButton(selected: showingSpending))
-            .keyboardShortcut("7", modifiers: .command)
-            .accessibilityAddTraits(showingSpending ? .isSelected : [])
-            .accessibilityIdentifier("workspace.spending-tab")
-            .id("spending")
+            if showToolsNav {
+                Button {
+                    selectDestination(.geminiBridge)
+                } label: {
+                    navLabel(
+                        "Cloud & Bridge",
+                        symbol: "cloud",
+                        shortcut: "⌘4",
+                        selected: showingGeminiBridge,
+                        iconTint: GeminiBridgePresentation.color(for: geminiBridgeModel.snapshot.state)
+                    )
+                }
+                .buttonStyle(WorkspaceButton(selected: showingGeminiBridge))
+                .keyboardShortcut("4", modifiers: .command)
+                .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
+                .accessibilityIdentifier("workspace.gemini-bridge-tab")
+                .id("remote-access")
+                .accessibilityValue("Mac access: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
+                .help("Cloud Agents & Bridge (⌘4)")
 
-            Button {
-                selectDestination(.geminiBridge)
-            } label: {
-                navLabel(
-                    "Remote Access",
-                    symbol: "link",
-                    shortcut: "⌘8",
-                    selected: showingGeminiBridge,
-                    iconTint: GeminiBridgePresentation.color(for: geminiBridgeModel.snapshot.state)
-                )
+                ForEach([ProcessViewMode.dev, .all, .activity, .agents]) { mode in
+                    let selected = destination == WorkspaceDestination(processMode: mode)
+                    let route = navigationRoute(for: mode)
+                    Button {
+                        selectDestination(WorkspaceDestination(processMode: mode))
+                    } label: {
+                        navLabel(mode.title, symbol: route.symbol, shortcut: route.hint, selected: selected)
+                    }
+                    .buttonStyle(WorkspaceButton(selected: selected))
+                    .keyboardShortcut(route.key, modifiers: .command)
+                    .help("\(mode.title) (\(route.hint))")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("workspace.\(mode.rawValue)-tab")
+                    .id("process-" + mode.rawValue)
+                }
+
+                Button {
+                    selectDestination(.operations)
+                } label: {
+                    navLabel("Workspace", symbol: "arrow.triangle.branch", selected: showingOperations)
+                }
+                .buttonStyle(WorkspaceButton(selected: showingOperations))
+                .accessibilityAddTraits(showingOperations ? .isSelected : [])
+                .accessibilityIdentifier("workspace.operations-tab")
+                .id("workspace")
+
+                Button {
+                    selectDestination(.spending)
+                } label: {
+                    navLabel(
+                        "Spending",
+                        symbol: showingSpending ? "chart.pie.fill" : "chart.pie",
+                        shortcut: "⌘8",
+                        selected: showingSpending
+                    )
+                }
+                .buttonStyle(WorkspaceButton(selected: showingSpending))
+                .keyboardShortcut("8", modifiers: .command)
+                .accessibilityAddTraits(showingSpending ? .isSelected : [])
+                .accessibilityIdentifier("workspace.spending-tab")
+                .id("spending")
             }
-            .buttonStyle(WorkspaceButton(selected: showingGeminiBridge))
-            .keyboardShortcut("8", modifiers: .command)
-            .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
-            .accessibilityIdentifier("workspace.gemini-bridge-tab")
-            .id("remote-access")
-            .accessibilityValue("Mac access: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
-            .help("Remote Access (⌘8)")
 
             Spacer(minLength: 12)
 
@@ -478,10 +606,10 @@ struct MenuContentView: View {
 
     private func navigationRoute(for mode: ProcessViewMode) -> (symbol: String, key: KeyEquivalent, hint: String) {
         switch mode {
-        case .dev: ("chevron.left.forwardslash.chevron.right", "2", "⌘2")
-        case .agents: ("terminal", "3", "⌘3")
-        case .all: ("network", "4", "⌘4")
-        case .activity: ("waveform.path", "5", "⌘5")
+        case .dev: ("chevron.left.forwardslash.chevron.right", "5", "⌘5")
+        case .all: ("network", "6", "⌘6")
+        case .activity: ("waveform.path", "7", "⌘7")
+        case .agents: ("terminal", "9", "⌘9")
         }
     }
 
@@ -965,24 +1093,7 @@ struct MenuContentView: View {
     }
 
     private func agentScanState(_ title: String, detail: String, symbol: String) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            WorkspaceIconSlot(symbol: symbol, size: 34, iconSize: 14)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.ink)
-                Text(verbatim: detail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-        .padding(16)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-        )
+        DSEmptyState(title, detail: detail, symbol: symbol, layout: .inline)
     }
 
     private func toggleAgentSort(_ key: AgentSortKey) {
@@ -1704,22 +1815,7 @@ private struct EmptyStateView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(spacing: 10) {
-            WorkspaceIconSlot(symbol: emptySymbol, size: 40, iconSize: 17, cornerRadius: 10)
-            Text(emptyTitle)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.ink)
-            Text(emptyDetail)
-                .font(.system(size: 12.5))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .padding(.horizontal, 20)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-        )
+        DSEmptyState(emptyTitle, detail: emptyDetail, symbol: emptySymbol, layout: .centered)
     }
 
     private var emptySymbol: String {
@@ -2843,12 +2939,7 @@ private struct FieldBlock<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-            content
-        }
+        DSFieldGroup(title: title) { content }
     }
 }
 
@@ -2902,13 +2993,7 @@ private struct SettingsBlock<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) { content }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .background(
-                WorkspaceStyle.surfaceL2,
-                in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-            )
+        DSSurfaceCard(padding: DSTokens.Space.xl, spacing: DSTokens.Space.lg + 2) { content }
     }
 }
 

@@ -20,6 +20,9 @@ enum SelfTests {
         testLiveScanProducesConsistentGraph()
         testConnectorConfigurationAndURLGuard()
         testNativeAutomationWireGuard()
+        testDesignSystemIntrinsicLayoutAndTokens()
+        testAutoWakeQueueAndGuards()
+        testMetaHarnessWorktreeAndProviderRuntime()
 
         if failures.isEmpty {
             print("[PASS] PortsKiller self-tests: all checks passed")
@@ -302,4 +305,117 @@ enum SelfTests {
         expect(snapshot.totalTrackedProcesses > 0, "Live graph must track at least one process")
         expect(!snapshot.roots.isEmpty, "Live graph must produce root nodes")
     }
+
+    private static func testDesignSystemIntrinsicLayoutAndTokens() {
+        expect(DSIntrinsicMath.autoFitColumns(availableWidth: 680, minItemWidth: 200, spacing: 10, itemCount: 5, maxColumns: 4) == 3,
+               "autoFitColumns must fit 3 columns at 680pt")
+        expect(DSIntrinsicMath.autoFitColumns(availableWidth: 180, minItemWidth: 200, spacing: 10, itemCount: 5, maxColumns: 4) == 1,
+               "autoFitColumns must clamp to 1 column at narrow width")
+        expect(DSIntrinsicMath.autoFitColumns(availableWidth: 0, minItemWidth: 200, spacing: 10, itemCount: 5, maxColumns: 4) == 1,
+               "autoFitColumns must guard zero width")
+        expect(DSIntrinsicMath.splitFitsHorizontally(availableWidth: 640, primaryMinWidth: 300, secondaryMinWidth: 300, spacing: 12) == true,
+               "splitFitsHorizontally must allow horizontal split when widths fit")
+        expect(DSIntrinsicMath.splitFitsHorizontally(availableWidth: 500, primaryMinWidth: 300, secondaryMinWidth: 300, spacing: 12) == false,
+               "splitFitsHorizontally must stack vertically when widths overflow")
+        expect(DSIntrinsicMath.clampedRatio(-0.5) == 0 && DSIntrinsicMath.clampedRatio(1.5) == 1 && DSIntrinsicMath.clampedRatio(.nan) == 0,
+               "clampedRatio must clamp negative, overflow, and NaN")
+        expect(DSTokens.Space.xxs < DSTokens.Space.xs && DSTokens.Space.xs < DSTokens.Space.sm
+               && DSTokens.Space.sm < DSTokens.Space.md && DSTokens.Space.md < DSTokens.Space.lg
+               && DSTokens.Space.lg < DSTokens.Space.xl && DSTokens.Space.xl < DSTokens.Space.xxl,
+               "DSTokens.Space scale must be strictly monotonic")
+        expect(DSTokens.Radius.xs < DSTokens.Radius.sm && DSTokens.Radius.sm < DSTokens.Radius.md
+               && DSTokens.Radius.md < DSTokens.Radius.well && DSTokens.Radius.well < DSTokens.Radius.lg
+               && DSTokens.Radius.lg < DSTokens.Radius.group,
+               "DSTokens.Radius scale must be strictly monotonic")
+    }
+
+    private static func testAutoWakeQueueAndGuards() {
+        let actor = String(repeating: "a", count: 24), other = String(repeating: "b", count: 24)
+        func task(_ id: String, _ status: String, _ assigned: String?, _ handoff: String? = nil) -> OWNTaskBoardDocument.TaskRecord? {
+            let value: [String: Any] = ["id": String(repeating: id, count: 32), "revision": 1, "title": "Fixture", "detail": "", "status": status,
+                "created_at": 100, "updated_at": 100, "created_by": "owner", "assigned_to": assigned as Any? ?? NSNull(),
+                "claimed_by": NSNull(), "lease_until": NSNull(), "handoff_note": handoff as Any? ?? NSNull(),
+                "completed_by": NSNull(), "completed_at": NSNull(), "comments": []]
+            guard let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+            return try? JSONDecoder().decode(OWNTaskBoardDocument.TaskRecord.self, from: data)
+        }
+        let records = [task("1", "todo", other), task("2", "blocked", nil), task("3", "todo", nil, "Review needed"), task("4", "todo", nil), task("5", "todo", actor)].compactMap { $0 }
+        expect(records.count == 5, "Auto-wake fixture decoded")
+        expect(records[2].awaitsReview && !records[3].awaitsReview, "Handoff appears in review rather than available")
+        expect(OWNWakeSupervisor.fastPolicy(for: .gemini).maxAttemptsPerHour == 12 && OWNWakeSupervisor.fastPolicy(for: .dot).maxAttemptsPerHour == 2, "Fast wake respects Dot event limit")
+        expect(OWNWakeSupervisor.nextTask(tasks: records, actor: actor)?.id == String(repeating: "5", count: 32), "Auto-wake prioritizes existing assignment")
+        expect(OWNWakeSupervisor.nextTask(tasks: Array(records.dropLast()), actor: actor)?.id == String(repeating: "4", count: 32), "Auto-wake skips other agents, blocks and handoffs")
+        let observation = OWNAgentTaskObservation(taskID: String(repeating: "4", count: 32), revision: 1, assignedActorID: actor, claimedActorID: nil, state: .queued, observedAt: 1000, lastProgressAt: 1000, verifiedObservation: true)
+        let target = OWNAgentWakeTarget(actorID: actor, targetID: "fixture", provider: .geminiAgent, capability: .geminiEmailNewTask(samePersonalGmailVerified: true))
+        var record: OWNAgentWatchdogRecord?
+        let disabled = OWNAgentWakeGates(ownerOptIn: false, verifiedTarget: true, sessionLocked: false, userActive: false, quota: .unknown, policyAllows: true, permitsUnknownEmailQuota: true, wakeQueuedImmediately: true)
+        expect(OWNAgentWatchdog.evaluate(observation: observation, target: target, gates: disabled, now: 1000, record: &record) == .hold(.ownerOptInRequired), "Wake does not bypass owner consent")
+        let enabled = OWNAgentWakeGates(ownerOptIn: true, verifiedTarget: true, sessionLocked: false, userActive: false, quota: .unknown, policyAllows: true, permitsUnknownEmailQuota: true, wakeQueuedImmediately: true)
+        if case .dispatch(let intent) = OWNAgentWatchdog.evaluate(observation: observation, target: target, gates: enabled, now: 1000, record: &record) {
+            expect(OWNAgentWatchdog.beginDispatch(intentID: intent.id, observation: observation, target: target, gates: enabled, now: 1000, record: &record), "Auto-wake prepares one dispatch")
+            expect(OWNAgentWatchdog.recordOutcome(intentID: intent.id, outcome: .submitted, now: 1001, record: &record), "Wake send receipt recorded without claiming execution")
+            expect(OWNAgentWatchdog.evaluate(observation: observation, target: target, gates: enabled, now: 1001, record: &record) == .hold(.awaitingAcknowledgement), "No duplicate wake while awaiting claim")
+        } else { expect(false, "Eligible queued task should wake") }
+    }
+
+    private static func testMetaHarnessWorktreeAndProviderRuntime() {
+        // 1. Provider JSONL stream parsing (Codex & Antigravity)
+        let codexLine = #"{"type":"thread.started","thread_id":"thr_998877"}"#
+        let codexParsed = OWNProviderRuntime.parseStreamLine(codexLine, provider: .codex)
+        expect(codexParsed?.externalSessionID == "thr_998877", "Codex thread_id parsed from JSONL")
+
+        let codexMsg = #"{"type":"item.completed","item":{"type":"agent_message","text":"Built Kanban drag and drop"}}"#
+        let codexMsgParsed = OWNProviderRuntime.parseStreamLine(codexMsg, provider: .codex)
+        expect(codexMsgParsed?.latestStep == "Built Kanban drag and drop" && codexMsgParsed?.isFinal == true, "Codex agent message parsed")
+
+        let agyLine = #"{"type":"result","conversation_id":"conv_1234","result":"Verified tests"}"#
+        let agyParsed = OWNProviderRuntime.parseStreamLine(agyLine, provider: .antigravity)
+        expect(agyParsed?.externalSessionID == "conv_1234" && agyParsed?.latestStep == "Verified tests", "Antigravity stream-json parsed")
+
+        // 2. Goal decomposition JSON parsing & cycle-safe dependency indices
+        let splitJSON = #"[{"title":"Spec","detail":"Audit","priority":"high","provider":"antigravity","depends_on":[]},{"title":"Build","detail":"Code","priority":"urgent","provider":"codex","depends_on":[0,99]}]"#
+        let proposed = OWNProviderRuntime.parseDecomposedJSON(splitJSON)
+        expect(proposed?.count == 2 && proposed?[1].dependsOnIndices == [0], "Decomposed goal keeps valid dependencies and strips invalid indices")
+
+        // 3. Summary redaction strips secrets & private paths
+        let dirty = "Checked /Users/alice/secret/file.txt with Bearer gma_secret1234567890"
+        let clean = OWNProviderRuntime.sanitizeSummary(dirty)
+        expect(!clean.contains("/Users/") && !clean.contains("gma_secret"), "Provider summary redacts private paths and bearer tokens")
+
+        // 4. Zero-bloat APFS CoW shadow workspace test in a disposable temp Git repo
+        let fm = FileManager.default
+        let tempBase = fm.temporaryDirectory.appendingPathComponent("own-wt-selftest-\(UUID().uuidString)", isDirectory: true)
+        let repoURL = tempBase.appendingPathComponent("repo", isDirectory: true)
+        let shadowURL = tempBase.appendingPathComponent("shadow", isDirectory: true)
+        defer { try? fm.removeItem(at: tempBase) }
+        do {
+            try fm.createDirectory(at: repoURL, withIntermediateDirectories: true)
+            let nodeModules = repoURL.appendingPathComponent("node_modules", isDirectory: true)
+            try fm.createDirectory(at: nodeModules, withIntermediateDirectories: true)
+            try "dep".write(to: nodeModules.appendingPathComponent("pkg.txt"), atomically: true, encoding: .utf8)
+            try "hello\n".write(to: repoURL.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+            _ = Shell.run("/usr/bin/git", ["-C", repoURL.path, "init"])
+            _ = Shell.run("/usr/bin/git", ["-C", repoURL.path, "config", "user.email", "fixture@example.test"])
+            _ = Shell.run("/usr/bin/git", ["-C", repoURL.path, "config", "user.name", "Fixture"])
+            _ = Shell.run("/usr/bin/git", ["-C", repoURL.path, "add", "main.txt"])
+            _ = Shell.run("/usr/bin/git", ["-C", repoURL.path, "commit", "-m", "init"])
+
+            try OWNWorktreeManager.materializeAPFSShadow(from: repoURL.path, to: shadowURL.path)
+            let nmDest = shadowURL.appendingPathComponent("node_modules").path
+            let isSymlink = (try? fm.attributesOfItem(atPath: nmDest)[.type] as? FileAttributeType) == .typeSymbolicLink
+            expect(isSymlink, "Smart shadow worktree symlinks heavy node_modules instead of duplicating disk bytes")
+
+            // Mutate file in shadow workspace, verify diff, and apply cleanly back to primary repo
+            try "hello\nnew-year-own\n".write(to: shadowURL.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+            let diff = OWNWorktreeManager.readDiffSummary(at: shadowURL.path)
+            expect(diff.changedFiles == ["main.txt"], "Shadow workspace detects exact modified files")
+
+            _ = try OWNWorktreeManager.applyDiff(fromShadow: shadowURL.path, intoPrimary: repoURL.path)
+            let primaryContent = try String(contentsOf: repoURL.appendingPathComponent("main.txt"), encoding: .utf8)
+            expect(primaryContent.contains("new-year-own"), "Shadow patch applies cleanly to primary repo")
+        } catch {
+            expect(false, "APFS CoW shadow workspace self-test failed: \(error.localizedDescription)")
+        }
+    }
+
 }
