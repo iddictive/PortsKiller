@@ -12,17 +12,16 @@ BUILD_NUMBER="${PORTSKILLER_BUILD:-$VERSION}"
 DMG_PATH="$ROOT_DIR/.build/PortsKiller-$VERSION.dmg"
 
 cd "$ROOT_DIR"
+export PATH="$HOME/.nvm/versions/node/v26.12.1/bin:$HOME/.cargo/bin:$PATH"
+cargo build --release --manifest-path "$ROOT_DIR/rust/own-daemon/Cargo.toml"
 swift build -c release
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ROOT_DIR/.build/release/PortsKiller" "$MACOS_DIR/PortsKiller"
+cp "$ROOT_DIR/rust/own-daemon/target/release/own-daemon" "$MACOS_DIR/own-daemon"
+chmod 755 "$MACOS_DIR/own-daemon"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
-# Only the reviewed connector source manifest is packaged. No local settings/state.
-mkdir -p "$RESOURCES_DIR/GeminiBridge"
-for file in server.py oauth_proxy.py browser_helper.py scoped_edit_helper.py bridge_paths.py bridge_activity.py own_board.py own_client_policy.py own_project_registry.py own_checkout_evidence.py test_server.py test_bridge_activity.py test_own_board.py test_own_client_policy.py test_policy_integration.py test_own_project_registry.py test_oauth_device.py setup.sh start.sh install-launchagent.sh requirements.txt .env.example README.md; do
-    cp "$ROOT_DIR/Resources/GeminiBridge/$file" "$RESOURCES_DIR/GeminiBridge/$file"
-done
 
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,8 +67,10 @@ fi
 if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
     [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo "Invalid local signing identity" >&2; exit 1; }
     security find-identity -v -p codesigning | grep -qi "$SIGN_IDENTITY" || { echo "Configured local signing identity unavailable" >&2; exit 1; }
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$MACOS_DIR/own-daemon"
     codesign --force --deep --sign "$SIGN_IDENTITY" --timestamp=none "$APP_DIR"
 else
+    codesign --force --sign - "$MACOS_DIR/own-daemon"
     codesign --force --deep --sign - "$APP_DIR"
 fi
 codesign --verify --deep --strict "$APP_DIR"

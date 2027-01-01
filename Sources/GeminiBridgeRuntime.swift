@@ -288,7 +288,8 @@ struct GeminiBridgeRuntime: Sendable {
         "system_status", "take_screenshot", "gui_click", "gui_type", "open_app",
         "batch_commands", "edit_file", "search_files", "move_to_trash",
         "board_list", "board_manage", "board_configure", "board_create", "board_update", "board_assign",
-        "board_claim", "board_release", "board_complete", "board_handoff", "board_block", "board_reopen"
+        "board_claim", "board_release", "board_complete", "board_handoff", "board_block", "board_reopen",
+        "own_context", "own_catalog", "own_skill_read"
     ]
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var domain: String { "gui/\(getuid())" }
@@ -537,18 +538,22 @@ struct GeminiBridgeRuntime: Sendable {
               let args = p["ProgramArguments"] as? [String], args.count == 2 else { return nil }
         let directory = URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
         let realHome = home.standardizedFileURL.resolvingSymlinksInPath().path
-        let python = directory.appendingPathComponent(".venv/bin/python")
-        let server = directory.appendingPathComponent("server.py")
-        guard directory.path.hasPrefix(realHome + "/"),
-              directory.lastPathComponent == "gemini-mac-mcp",
-              FileManager.default.isExecutableFile(atPath: python.path),
-              FileManager.default.fileExists(atPath: server.path) else { return nil }
+        let envFile = directory.appendingPathComponent(".env")
         let canonical = directory.path == PortsKillerStorage.bridgeDirectory.standardizedFileURL.path
         let worker = args[1] == "--run-mcp-worker"
+        guard directory.path.hasPrefix(realHome + "/"),
+              directory.lastPathComponent == "gemini-mac-mcp",
+              FileManager.default.fileExists(atPath: envFile.path) else { return nil }
         if worker {
-            guard canonical, Self.verifiedWorkerExecutable(args[0]) else { return nil }
+            let daemon = URL(fileURLWithPath: args[0]).deletingLastPathComponent().appendingPathComponent("own-daemon")
+            guard canonical, Self.verifiedWorkerExecutable(args[0]),
+                  FileManager.default.isExecutableFile(atPath: daemon.path) else { return nil }
         } else {
-            guard args == [python.path, server.path] else { return nil }
+            let python = directory.appendingPathComponent(".venv/bin/python")
+            let server = directory.appendingPathComponent("server.py")
+            guard FileManager.default.isExecutableFile(atPath: python.path),
+                  FileManager.default.fileExists(atPath: server.path),
+                  args == [python.path, server.path] else { return nil }
         }
         let state = canonical ? PortsKillerStorage.macMCPStateDirectory : PortsKillerStorage.legacyMacMCPStateDirectory
         return .init(program: args[0], arguments: args, worker: worker, directory: directory, stateFolder: state, isCanonical: canonical)
@@ -665,6 +670,19 @@ struct GeminiBridgeRuntime: Sendable {
         return observation
     }
 
+    private func verifiedNativeDaemonProcess(_ pid: Int32, installation: Installation,
+                                             parent: Int32?) -> ProcessObservation? {
+        guard let observation = Self.processObservation(pid),
+              parent.map({ observation.parentPID == $0 }) ?? true else { return nil }
+        let daemon = URL(fileURLWithPath: installation.program)
+            .deletingLastPathComponent()
+            .appendingPathComponent("own-daemon")
+            .resolvingSymlinksInPath()
+        guard observation.executable == daemon.path,
+              Self.processObservation(pid) == observation else { return nil }
+        return observation
+    }
+
     private func verifiedServer(_ installation: Installation, loaded: Loaded) -> Server? {
         guard loaded.verified, let launchPID = loaded.pid,
               let launch = Self.processObservation(launchPID) else { return nil }
@@ -681,7 +699,10 @@ struct GeminiBridgeRuntime: Sendable {
         guard direct.status == 0, let output = String(data: direct.output, encoding: .utf8) else { return nil }
         let pids = output.split(whereSeparator: { $0.isWhitespace }).compactMap { Int32($0) }
         guard !pids.isEmpty, pids.count <= 32 else { return nil }
-        let candidates = Set(pids).compactMap { verifiedPythonProcess($0, installation: installation, parent: launchPID) }
+        let candidates = Set(pids).compactMap {
+            verifiedNativeDaemonProcess($0, installation: installation, parent: launchPID)
+                ?? verifiedPythonProcess($0, installation: installation, parent: launchPID)
+        }
         guard candidates.count == 1, let server = candidates.first else { return nil }
         let listener = hasExactLoopbackListener(pid: server.pid)
         guard Self.processObservation(server.pid) == server, Self.processObservation(launchPID) == launch else { return nil }

@@ -9,3 +9,6 @@ Package.resolved
 # Bundled Python source fixtures
 __pycache__/
 *.pyc
+
+# Native Rust daemon build output
+rust/own-daemon/target/

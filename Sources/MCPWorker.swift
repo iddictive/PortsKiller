@@ -1,36 +1,41 @@
 import Darwin
 import Foundation
 
-/// Headless, app-owned supervisor for the private Mac MCP installation.
+/// Headless, app-owned supervisor for the native Rust `own-daemon` MCP & Board host.
 /// Only launchd runs this mode; it never opens a menu item or a window.
 enum MCPWorker {
+    static func bundledDaemonURL() -> URL? {
+        guard let exec = Bundle.main.executableURL else { return nil }
+        let candidate = exec.deletingLastPathComponent().appendingPathComponent("own-daemon")
+        return FileManager.default.isExecutableFile(atPath: candidate.path) ? candidate : nil
+    }
+
     static func runAndExit() -> Never {
         let runtime = PortsKillerStorage.bridgeDirectory
         let state = PortsKillerStorage.macMCPStateDirectory
-        let python = runtime.appendingPathComponent(".venv/bin/python")
-        let server = runtime.appendingPathComponent("server.py")
         let env = runtime.appendingPathComponent(".env")
         let fm = FileManager.default
 
         guard Bundle.main.bundleIdentifier == "com.md.PortsKiller",
               PortsKillerStorage.isPrivateDirectory(runtime),
               PortsKillerStorage.isPrivateDirectory(state),
-              fm.isExecutableFile(atPath: python.path),
-              fm.fileExists(atPath: server.path),
-              fm.fileExists(atPath: env.path) else {
-            fputs("Mac MCP worker: private installation unavailable.\n", stderr)
+              fm.fileExists(atPath: env.path),
+              let daemon = bundledDaemonURL() else {
+            fputs("OWN worker: native own-daemon or private state unavailable.\n", stderr)
             exit(2)
         }
 
         let process = Process()
-        process.executableURL = python
-        process.arguments = [server.path]
+        process.executableURL = daemon
+        process.arguments = []
         process.currentDirectoryURL = runtime
         let home = fm.homeDirectoryForCurrentUser.path
         process.environment = [
             "HOME": home,
-            "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "en_US.UTF-8",
+            "OWN_RUNTIME_DIR": runtime.path,
+            "OWN_STATE_DIR": state.path,
             "GEMINI_STATE_DIR": state.path
         ]
         process.standardInput = FileHandle.nullDevice
@@ -46,12 +51,12 @@ enum MCPWorker {
         do {
             try process.run()
         } catch {
-            fputs("Mac MCP worker: could not start the interpreter.\n", stderr)
+            fputs("OWN worker: could not start native own-daemon.\n", stderr)
             exit(1)
         }
         terminate.resume()
         interrupt.resume()
-        // Keep the signed app process alive as the real parent. The bridge
+        // Keep the signed app process alive as the real parent. The Rust daemon
         // stays alive when the separate GUI instance closes. launchd restarts
         // this single supervisor if its child exits unexpectedly.
         process.waitUntilExit()
