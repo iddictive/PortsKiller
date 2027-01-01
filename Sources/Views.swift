@@ -18,8 +18,10 @@ struct MenuContentView: View {
     @EnvironmentObject private var model: AppModel
     @ViewState private var destination: WorkspaceDestination
     private var showingBoard: Bool { destination == .board }
+    private var showingChat: Bool { destination == .chat }
     private var showingProjects: Bool { destination == .projects }
     private var showingRuns: Bool { destination == .runs }
+    private var showingFederation: Bool { destination == .federation }
     private var showingSettings: Bool { destination == .settings }
     private var showingOperations: Bool { destination == .operations }
     private var showingSpending: Bool { destination == .spending }
@@ -30,10 +32,13 @@ struct MenuContentView: View {
     @ObservedObject private var orchestrator = OWNOrchestrator.shared
     @ObservedObject private var projectDiscovery = OWNProjectDiscoveryModel.shared
     @ObservedObject private var worktrees = OWNWorktreeManager.shared
+    @ObservedObject private var directChat = OWNUniversalChatEngine.shared
+    @ObservedObject private var federationModel = OWNFederationModel.shared
+    @ObservedObject private var localizer = OWNLocalizer.shared
     @StateObject private var runtimeRegistry = OWNRuntimeRegistryModel()
     @ViewState private var boardProjectFilter: OWNProjectFilter = .all
     @ViewState private var selectedBoardTaskID: String?
-    @ViewState private var showToolsNav = true
+    @ViewState private var showToolsNav = false
     @ViewState private var connectorSelection: ConnectorSelection = .managedGemini
     @ViewState private var operationsSection: OperationsView.Section
     @StateObject private var operationsModel: OperationsModel
@@ -77,7 +82,7 @@ struct MenuContentView: View {
         HStack(spacing: 0) {
             navigation
             VStack(alignment: .leading, spacing: 0) {
-                if !showingBoard && !showingProjects && !showingRuns { headerBar }
+                if !showingBoard && !showingChat && !showingProjects && !showingRuns && !showingFederation { headerBar }
                 if showingBoard {
                     OWNTaskBoardView(
                         serviceRunning: bridgeServiceRunning,
@@ -90,6 +95,35 @@ struct MenuContentView: View {
                         onOpenProjects: { selectDestination(.projects) },
                         onOpenCloudHub: { selectDestination(.geminiBridge) }
                     )
+                    .task { await geminiBridgeModel.refresh() }
+                } else if showingChat {
+                    OWNDirectChatView(
+                        chat: directChat,
+                        orchestrator: orchestrator,
+                        boardModel: boardModel,
+                        discovery: projectDiscovery,
+                        onOpenTask: { taskID in
+                            selectedBoardTaskID = taskID
+                            selectDestination(.board)
+                        }
+                    )
+                    .task {
+                        await orchestrator.refreshAvailability()
+                        await boardModel.refresh(serviceRunning: bridgeServiceRunning)
+                    }
+                } else if showingFederation {
+                    ScrollView {
+                        OWNFederationHubView(
+                            federation: federationModel,
+                            bridgeModel: geminiBridgeModel,
+                            boardModel: boardModel,
+                            onOpenCloudSettings: { selectDestination(.geminiBridge) }
+                        )
+                        .padding(.horizontal, WorkspaceStyle.gutter)
+                        .padding(.top, 20)
+                        .padding(.bottom, 22)
+                    }
+                    .workspaceScrollEdges()
                     .task { await geminiBridgeModel.refresh() }
                 } else if showingProjects {
                     ScrollView {
@@ -229,12 +263,12 @@ struct MenuContentView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .foregroundStyle(WorkspaceStyle.ink)
-        .alert("Interrupt this command?", isPresented: $confirmingInterrupt, presenting: interruptTarget) { item in
-            Button("Cancel", role: .cancel) {}
-            Button("Interrupt", role: .destructive) { model.stopAgent(item) }
+        .alert(L("Interrupt this command?"), isPresented: $confirmingInterrupt, presenting: interruptTarget) { item in
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Interrupt"), role: .destructive) { model.stopAgent(item) }
         } message: { item in
             if let pid = item.pid {
-                Text("Requests a stop for \(item.title) (PID \(pid)) and its verified child processes. Unsaved output may be lost.")
+                Text(LF("Requests a stop for %@ (PID %lld) and its verified child processes. Unsaved output may be lost.", item.title, Int64(pid)))
             }
         }
         .sheet(item: $model.activeCascadePlan) { plan in
@@ -244,6 +278,7 @@ struct MenuContentView: View {
                 onCancel: { model.activeCascadePlan = nil }
             )
         }
+        .modifier(OWNTranslationDownloadHost(localizer: localizer))
         .screenBoundedPanel(.processes)
         .onAppear { applyRequestedDestination(model.requestedDestination) }
         .onChange(of: model.requestedDestination) { destination in
@@ -267,7 +302,7 @@ struct MenuContentView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(showingSettings ? "Settings" : showingGeminiBridge ? "Cloud & Bridge" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle)
+                Text(L(showingSettings ? "Settings" : showingGeminiBridge ? "Cloud & Bridge" : showingSpending ? "Spending" : showingOperations ? "Workspace" : workspaceTitle))
                     .font(.system(size: 18, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(WorkspaceStyle.ink)
@@ -297,18 +332,18 @@ struct MenuContentView: View {
                 if operationsModel.busy {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("Reading…")
+                        Text(L("Reading…"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                     }
-                    .accessibilityLabel("Reading")
+                    .accessibilityLabel(L("Reading…"))
                 }
             } else if !showingSettings {
                 if !showingOperations && model.processViewMode == .activity {
                     WorkspaceSegmentedControl(
                         options: ActivityDisplayStyle.allCases,
                         selection: $activityDisplayStyle,
-                        title: \.rawValue,
+                        title: { L($0.rawValue) },
                         horizontalPadding: 9,
                         height: 24,
                         trackColor: WorkspaceStyle.surfaceRail,
@@ -353,18 +388,19 @@ struct MenuContentView: View {
             Spacer(minLength: 8)
             if model.processViewMode == .agents,
                model.agentActivities.contains(where: { $0.kind == .unavailable }) {
-                Text("Scan unavailable")
+                Text(L("Scan unavailable"))
                     .foregroundStyle(WorkspaceStyle.subtleInk)
             } else if let completed = model.activeScanCompletedAt {
                 TimelineView(.periodic(from: completed, by: 1)) { context in
                     let seconds = Int(max(0, context.date.timeIntervalSince(completed)))
-                    Text(seconds < 60 ? "Scanned \(seconds)s ago" : "Scanned \(seconds / 60)m ago")
+                    let duration = seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m"
+                    Text(LF("Scanned %@ ago", duration))
                 }
                 .foregroundStyle(WorkspaceStyle.subtleInk)
-                .help("Time since the last scan for this view")
+                .help(L("Time since the last scan for this view"))
                 .accessibilityIdentifier("workspace.scan-age")
             } else {
-                Text("Not yet scanned")
+                Text(L("Not yet scanned"))
                     .foregroundStyle(WorkspaceStyle.subtleInk)
             }
             Button { model.toggleWorkspaceScanPause() } label: {
@@ -375,9 +411,9 @@ struct MenuContentView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(WorkspaceButton(selected: model.isWorkspaceScanPaused, restingFill: true, cornerRadius: 7))
-            .accessibilityLabel(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan")
+            .accessibilityLabel(L(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan"))
             .accessibilityIdentifier("workspace.scan-toggle")
-            .help(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan")
+            .help(L(model.isWorkspaceScanPaused ? "Resume auto-scan" : "Pause auto-scan"))
         }
         .font(.system(size: 11.5).monospacedDigit())
         .lineLimit(1)
@@ -388,8 +424,10 @@ struct MenuContentView: View {
 
     private var navigationAnchor: String {
         if showingBoard { return "board" }
+        if showingChat { return "chat" }
         if showingProjects { return "projects" }
         if showingRuns { return "runs" }
+        if showingFederation { return "federation" }
         if showingSettings { return "settings" }
         if showingGeminiBridge { return "remote-access" }
         if showingSpending { return "spending" }
@@ -418,38 +456,74 @@ struct MenuContentView: View {
             .padding(.top, topInset)
             .padding(.bottom, bottomInset)
         }
-        .frame(width: 184)
+        .frame(width: 204)
         .frame(maxHeight: .infinity)
         .modifier(WorkspaceRail())
     }
 
     private func navigationItems(contentWidth: CGFloat) -> some View {
         let activeRunCount = orchestrator.activeRuns.count
+        let needsYouCount = boardModel.board?.tasks.filter {
+            let st = $0.resolvedStage()
+            return st == .review || st == .blocked
+        }.count ?? 0
+        let trackedProjects = projectDiscovery.trackedProjects
+
         return VStack(alignment: .leading, spacing: 3) {
-            // Primary OWN Meta-Harness surfaces
-            Button { selectDestination(.board) } label: {
-                navLabel("Board", symbol: "rectangle.3.group", shortcut: "⌘1", selected: showingBoard)
+            // OWN Brand Header
+            HStack(spacing: 8) {
+                Text("OWN")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .tracking(1.1)
+                    .foregroundStyle(WorkspaceStyle.ink)
+                Circle()
+                    .fill(boardModel.isOnline ? WorkspaceStyle.positive : WorkspaceStyle.caution)
+                    .frame(width: 6, height: 6)
+                    .help(L(boardModel.isOnline ? "Local Meta-Harness Online" : "Offline"))
+                Spacer()
+                if activeRunCount > 0 {
+                    Text("\(activeRunCount) \(L("Live").lowercased())")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(WorkspaceStyle.accentBlue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(WorkspaceStyle.accentBlue.opacity(0.14), in: Capsule())
+                }
             }
-            .buttonStyle(WorkspaceButton(selected: showingBoard))
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+
+            // Primary OWN Meta-Harness Core
+            Button {
+                boardProjectFilter = .all
+                selectDestination(.board)
+            } label: {
+                navLabel(
+                    needsYouCount > 0 ? "\(L("Board")) (\(needsYouCount))" : L("Board"),
+                    symbol: "rectangle.3.group",
+                    shortcut: "⌘1",
+                    selected: showingBoard && boardProjectFilter == .all,
+                    iconTint: needsYouCount > 0 ? WorkspaceStyle.caution : nil
+                )
+            }
+            .buttonStyle(WorkspaceButton(selected: showingBoard && boardProjectFilter == .all))
             .keyboardShortcut("1", modifiers: .command)
-            .help("Board (⌘1)")
-            .accessibilityAddTraits(showingBoard ? .isSelected : [])
+            .help(L("Kanban Board (⌘1)"))
             .accessibilityIdentifier("workspace.board-tab")
             .id("board")
 
-            Button { selectDestination(.projects) } label: {
-                navLabel("Projects", symbol: "folder.badge.gearshape", shortcut: "⌘2", selected: showingProjects)
+            Button { selectDestination(.chat) } label: {
+                navLabel(L("Giga-Chat"), symbol: "bubble.left.and.text.bubble.right", shortcut: "⌘2", selected: showingChat)
             }
-            .buttonStyle(WorkspaceButton(selected: showingProjects))
+            .buttonStyle(WorkspaceButton(selected: showingChat))
             .keyboardShortcut("2", modifiers: .command)
-            .help("Projects & Suggested Repos (⌘2)")
-            .accessibilityAddTraits(showingProjects ? .isSelected : [])
-            .accessibilityIdentifier("workspace.projects-tab")
-            .id("projects")
+            .help(L("Direct Multi-Provider Chat (⌘2)"))
+            .accessibilityIdentifier("workspace.chat-tab")
+            .id("chat")
 
             Button { selectDestination(.runs) } label: {
                 navLabel(
-                    activeRunCount > 0 ? "Runs (\(activeRunCount))" : "Runs",
+                    activeRunCount > 0 ? "\(L("Sessions")) (\(activeRunCount))" : L("Sessions"),
                     symbol: "bolt.circle",
                     shortcut: "⌘3",
                     selected: showingRuns,
@@ -458,23 +532,98 @@ struct MenuContentView: View {
             }
             .buttonStyle(WorkspaceButton(selected: showingRuns))
             .keyboardShortcut("3", modifiers: .command)
-            .help("Provider Runs & Autopilot (⌘3)")
-            .accessibilityAddTraits(showingRuns ? .isSelected : [])
+            .help(L("Live Runs & Discovered Chats (⌘3)"))
             .accessibilityIdentifier("workspace.runs-tab")
             .id("runs")
+
+            Button { selectDestination(.federation) } label: {
+                navLabel(L("Federation"), symbol: "point.3.connected.trianglepath.dotted", shortcut: "⌘4", selected: showingFederation)
+            }
+            .buttonStyle(WorkspaceButton(selected: showingFederation))
+            .keyboardShortcut("4", modifiers: .command)
+            .help(L("MCP & Skills Auto-Bridge (⌘4)"))
+            .accessibilityIdentifier("workspace.federation-tab")
+            .id("federation")
+
+            Button { selectDestination(.projects) } label: {
+                navLabel(L("Projects"), symbol: "folder.badge.gearshape", shortcut: "⌘5", selected: showingProjects)
+            }
+            .buttonStyle(WorkspaceButton(selected: showingProjects))
+            .keyboardShortcut("5", modifiers: .command)
+            .help(L("Projects & APFS Smart Worktrees (⌘5)"))
+            .accessibilityIdentifier("workspace.projects-tab")
+            .id("projects")
+
+            // Quick-Switch Tracked Projects directly in Rail
+            if !trackedProjects.isEmpty {
+                WorkspaceSeparator()
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 4)
+
+                HStack {
+                    Text(L("Projects"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                    Spacer()
+                    Button { selectDestination(.projects) } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Discover more repositories"))
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+
+                ForEach(trackedProjects.prefix(6)) { proj in
+                    let isSelectedProject: Bool = {
+                        guard showingBoard, let pid = proj.trackedProjectID else { return false }
+                        return boardProjectFilter == .project(pid)
+                    }()
+                    Button {
+                        if let pid = proj.trackedProjectID {
+                            boardProjectFilter = .project(pid)
+                            selectDestination(.board)
+                        } else {
+                            selectDestination(.projects)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11))
+                                .foregroundStyle(isSelectedProject ? WorkspaceStyle.accentBlue : WorkspaceStyle.subtleInk)
+                                .frame(width: 15)
+                            Text(verbatim: proj.name)
+                                .font(.system(size: 12, weight: isSelectedProject ? .semibold : .regular))
+                                .foregroundStyle(isSelectedProject ? WorkspaceStyle.ink : WorkspaceStyle.inkPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            if proj.dirtyFileCount > 0 {
+                                Circle()
+                                    .fill(WorkspaceStyle.caution)
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                    }
+                    .buttonStyle(WorkspaceButton(selected: isSelectedProject))
+                }
+            }
 
             WorkspaceSeparator()
                 .padding(.vertical, 8)
                 .padding(.horizontal, 4)
 
-            // Quiet secondary Tools section
+            // Quiet Collapsed-by-Default System & Cloud Tools
             Button { showToolsNav.toggle() } label: {
                 HStack(spacing: 5) {
                     Image(systemName: showToolsNav ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.subtleInk)
                         .frame(width: 12)
-                    Text("Tools")
+                    Text(L("System & Cloud"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.subtleInk)
                     Spacer()
@@ -490,20 +639,17 @@ struct MenuContentView: View {
                     selectDestination(.geminiBridge)
                 } label: {
                     navLabel(
-                        "Cloud & Bridge",
+                        L("Cloud & Bridge"),
                         symbol: "cloud",
-                        shortcut: "⌘4",
+                        shortcut: "⌘6",
                         selected: showingGeminiBridge,
                         iconTint: GeminiBridgePresentation.color(for: geminiBridgeModel.snapshot.state)
                     )
                 }
                 .buttonStyle(WorkspaceButton(selected: showingGeminiBridge))
-                .keyboardShortcut("4", modifiers: .command)
-                .accessibilityAddTraits(showingGeminiBridge ? .isSelected : [])
+                .keyboardShortcut("6", modifiers: .command)
                 .accessibilityIdentifier("workspace.gemini-bridge-tab")
                 .id("remote-access")
-                .accessibilityValue("Mac access: \(GeminiBridgePresentation.title(for: geminiBridgeModel.snapshot.state))")
-                .help("Cloud Agents & Bridge (⌘4)")
 
                 ForEach([ProcessViewMode.dev, .all, .activity, .agents]) { mode in
                     let selected = destination == WorkspaceDestination(processMode: mode)
@@ -511,46 +657,30 @@ struct MenuContentView: View {
                     Button {
                         selectDestination(WorkspaceDestination(processMode: mode))
                     } label: {
-                        navLabel(mode.title, symbol: route.symbol, shortcut: route.hint, selected: selected)
+                        navLabel(L(mode.title), symbol: route.symbol, selected: selected)
                     }
                     .buttonStyle(WorkspaceButton(selected: selected))
-                    .keyboardShortcut(route.key, modifiers: .command)
-                    .help("\(mode.title) (\(route.hint))")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("workspace.\(mode.rawValue)-tab")
                     .id("process-" + mode.rawValue)
                 }
 
-                Button {
-                    selectDestination(.operations)
-                } label: {
-                    navLabel("Workspace", symbol: "arrow.triangle.branch", selected: showingOperations)
+                Button { selectDestination(.operations) } label: {
+                    navLabel(L("Git & CI"), symbol: "arrow.triangle.branch", selected: showingOperations)
                 }
                 .buttonStyle(WorkspaceButton(selected: showingOperations))
-                .accessibilityAddTraits(showingOperations ? .isSelected : [])
-                .accessibilityIdentifier("workspace.operations-tab")
                 .id("workspace")
 
-                Button {
-                    selectDestination(.spending)
-                } label: {
-                    navLabel(
-                        "Spending",
-                        symbol: showingSpending ? "chart.pie.fill" : "chart.pie",
-                        shortcut: "⌘8",
-                        selected: showingSpending
-                    )
+                Button { selectDestination(.spending) } label: {
+                    navLabel(L("Spending"), symbol: showingSpending ? "chart.pie.fill" : "chart.pie", selected: showingSpending)
                 }
                 .buttonStyle(WorkspaceButton(selected: showingSpending))
-                .keyboardShortcut("8", modifiers: .command)
-                .accessibilityAddTraits(showingSpending ? .isSelected : [])
-                .accessibilityIdentifier("workspace.spending-tab")
                 .id("spending")
             }
 
             Spacer(minLength: 12)
 
             SidebarResourceCard(resources: model.systemResources) {
+                showToolsNav = true
                 selectDestination(.activity)
             }
             .padding(.bottom, 6)
@@ -559,21 +689,18 @@ struct MenuContentView: View {
                 selectDestination(showingSettings ? .board : .settings)
             } label: {
                 navLabel(
-                    "Settings",
+                    L("Settings"),
                     symbol: showingSettings ? "gearshape.fill" : "gearshape",
                     shortcut: "⌘,",
                     selected: showingSettings
                 )
             }
             .buttonStyle(WorkspaceButton(selected: showingSettings))
-            .help("Settings (⌘,)")
-            .accessibilityAddTraits(showingSettings ? .isSelected : [])
+            .help(L("Settings (⌘,)"))
             .accessibilityIdentifier("workspace.settings")
             .id("settings")
             .keyboardShortcut(",", modifiers: .command)
         }
-        // Bound the content before padding; a long selected label must never
-        // widen the whole rail and clip its trailing inset.
         .frame(width: contentWidth, alignment: .leading)
         .padding(.horizontal, 10)
     }
@@ -639,11 +766,11 @@ struct MenuContentView: View {
     private var filterScope: (prompt: String, label: String, help: String) {
         switch model.processViewMode {
         case .agents:
-            ("Project or PID", "Filter agents", "Filter by project, command, provider, or PID (⌘F)")
+            (L("Project or PID"), L("Filter agents"), L("Filter by project, command, provider, or PID (⌘F)"))
         case .dev, .all:
-            ("Port, host, or PID", "Filter listening processes", "Filter by project, framework, host, URL, port, or PID (⌘F)")
+            (L("Port, host, or PID"), L("Filter listening processes"), L("Filter by project, framework, host, URL, port, or PID (⌘F)"))
         case .activity:
-            ("App or PID", "Filter resource activity", "Filter by app, process type, or any PID (⌘F)")
+            (L("App or PID"), L("Filter resource activity"), L("Filter by app, process type, or any PID (⌘F)"))
         }
     }
 
@@ -2369,6 +2496,7 @@ private struct IconActionButton: View {
 
 struct AddProjectView: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject private var localizer = OWNLocalizer.shared
     let onClose: () -> Void
 
     private let inspector = PackageScriptInspector()
@@ -2402,19 +2530,19 @@ struct AddProjectView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Add project")
+                Text(L("Add project"))
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.ink)
                 Spacer()
-                Button("Cancel") { onClose() }
+                Button(L("Cancel")) { onClose() }
             }
 
             FittingScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     SettingsBlock {
-                        FieldBlock(title: "Project folder") {
+                        FieldBlock(title: L("Project folder")) {
                             HStack(spacing: 8) {
-                                TextField("Path to a folder", text: folderChoice)
+                                TextField(L("Path to a folder"), text: folderChoice)
                                     .textFieldStyle(.plain)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
@@ -2422,13 +2550,13 @@ struct AddProjectView: View {
                                         WorkspaceStyle.surfaceWell,
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
-                                    .accessibilityLabel("Project folder")
+                                    .accessibilityLabel(L("Project folder"))
                                     .onSubmit { loadFolder() }
 
                                 Button {
                                     chooseFolder()
                                 } label: {
-                                    Label("Choose…", systemImage: "folder")
+                                    Label(L("Choose…"), systemImage: "folder")
                                         .font(.system(size: 12, weight: .medium))
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
@@ -2437,7 +2565,7 @@ struct AddProjectView: View {
                             }
                         }
 
-                        Text(folderState)
+                        Text(L(folderState))
                             .font(.caption)
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                             .fixedSize(horizontal: false, vertical: true)
@@ -2445,8 +2573,8 @@ struct AddProjectView: View {
 
                     SettingsBlock {
                         HStack(spacing: 10) {
-                            FieldBlock(title: "Name") {
-                                TextField("Project name", text: $name)
+                            FieldBlock(title: L("Name")) {
+                                TextField(L("Project name"), text: $name)
                                     .textFieldStyle(.plain)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
@@ -2456,7 +2584,7 @@ struct AddProjectView: View {
                                     )
                             }
 
-                            FieldBlock(title: "Port") {
+                            FieldBlock(title: L("Port")) {
                                 TextField("3000", text: $port)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: 13, design: .monospaced))
@@ -2466,14 +2594,14 @@ struct AddProjectView: View {
                                         WorkspaceStyle.surfaceWell,
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
-                                    .accessibilityLabel("Port")
+                                    .accessibilityLabel(L("Port"))
                             }
                             .frame(width: 92)
                         }
 
                         if !scripts.isEmpty {
-                            FieldBlock(title: "Package manager") {
-                                Picker("Package manager", selection: managerChoice) {
+                            FieldBlock(title: L("Package manager")) {
+                                Picker(L("Package manager"), selection: managerChoice) {
                                     Text("npm").tag("npm")
                                     Text("pnpm").tag("pnpm")
                                     Text("yarn").tag("yarn")
@@ -2486,8 +2614,8 @@ struct AddProjectView: View {
                             ScriptPreviewList(scripts: scripts, selectedScript: scriptChoice)
                         }
 
-                        FieldBlock(title: "Launch command") {
-                            TextField("Enter a command", text: $command)
+                        FieldBlock(title: L("Launch command")) {
+                            TextField(L("Enter a command"), text: $command)
                                 .font(.system(size: 12.5, design: .monospaced))
                                 .textFieldStyle(.plain)
                                 .padding(.horizontal, 10)
@@ -2496,7 +2624,7 @@ struct AddProjectView: View {
                                     WorkspaceStyle.surfaceWell,
                                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 )
-                                .accessibilityLabel("Launch command")
+                                .accessibilityLabel(L("Launch command"))
                         }
                     }
                 }
@@ -2504,7 +2632,7 @@ struct AddProjectView: View {
             }
 
             if let validationMessage, !folderPath.isEmpty, validationMessage != folderState {
-                Text(validationMessage)
+                Text(L(validationMessage))
                     .font(.caption)
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2514,7 +2642,7 @@ struct AddProjectView: View {
                 Button {
                     loadFolder()
                 } label: {
-                    Label("Load Scripts", systemImage: "arrow.clockwise")
+                    Label(L("Load Scripts"), systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
@@ -2522,12 +2650,12 @@ struct AddProjectView: View {
 
                 Spacer()
 
-                Button("Save") {
+                Button(L("Save")) {
                     saveProject(start: false)
                 }
                 .disabled(validationMessage != nil)
 
-                Button("Save & Start") {
+                Button(L("Save & Start")) {
                     saveProject(start: true)
                 }
                 .keyboardShortcut(.defaultAction)
@@ -2664,18 +2792,23 @@ struct AddProjectView: View {
 struct PreferencesView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var updater = GitHubUpdater.shared
+    @ObservedObject private var localizer = OWNLocalizer.shared
     var addProjectAction: (() -> Void)? = nil
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 SettingsBlock {
+                    OWNLanguageSettingsSection()
+                }
+
+                SettingsBlock {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Launch at login")
+                            Text(L("Launch at login"))
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(WorkspaceStyle.ink)
-                            Text("Start OWN in the menu bar after macOS login.")
+                            Text(L("Start OWN in the menu bar after macOS login."))
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
@@ -2692,15 +2825,15 @@ struct PreferencesView: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .accessibilityLabel("Launch at login")
+                        .accessibilityLabel(L("Launch at login"))
                     }
 
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Menu bar metric")
+                            Text(L("Menu bar metric"))
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(WorkspaceStyle.ink)
-                            Text("Live system readout beside the status icon.")
+                            Text(L("Live system readout beside the status icon."))
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
@@ -2710,7 +2843,7 @@ struct PreferencesView: View {
                         WorkspaceSegmentedControl(
                             options: MenuBarMetric.allCases,
                             selection: $model.menuBarMetric,
-                            title: \.title,
+                            title: { L($0.title) },
                             horizontalPadding: 12,
                             height: 26,
                             trackColor: WorkspaceStyle.surfaceWell,
@@ -2723,10 +2856,10 @@ struct PreferencesView: View {
                 SettingsBlock {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Application data")
+                            Text(L("Application data"))
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(WorkspaceStyle.ink)
-                            Text("Saved projects, connector settings and private runtime storage")
+                            Text(L("Saved projects, connector settings and private runtime storage"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                         }
@@ -2741,8 +2874,8 @@ struct PreferencesView: View {
                                 .frame(width: 32, height: 30)
                         }
                         .buttonStyle(WorkspaceButton(restingFill: true))
-                        .help("Reveal OWN application data")
-                        .accessibilityLabel("Reveal application data")
+                        .help(L("Reveal OWN application data"))
+                        .accessibilityLabel(L("Reveal application data"))
                     }
                 }
 
@@ -2751,10 +2884,10 @@ struct PreferencesView: View {
                         if FeatureFlags.sessionRecovery {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("Codex session recovery")
+                                    Text(L("Codex session recovery"))
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundStyle(WorkspaceStyle.ink)
-                                    Text("Disable to stop reading ~/.codex sessions and skip resume attempts when apps crash.")
+                                    Text(L("Disable to stop reading ~/.codex sessions and skip resume attempts when apps crash."))
                                         .font(.system(size: 12))
                                         .foregroundStyle(WorkspaceStyle.mutedInk)
                                 }
@@ -2771,17 +2904,17 @@ struct PreferencesView: View {
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
-                                .accessibilityLabel("Codex session recovery")
+                                .accessibilityLabel(L("Codex session recovery"))
                             }
                         }
 
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Software updates")
+                                Text(L("Software updates"))
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(WorkspaceStyle.ink)
                                     .accessibilityAddTraits(.isHeader)
-                                Text(updater.isAvailable ? "Installed version \(updater.currentVersion)" : "Version \(updater.currentVersion)")
+                                Text(updater.isAvailable ? LF("Installed version %@", updater.currentVersion) : LF("Version %@", updater.currentVersion))
                                     .font(.system(size: 12).monospacedDigit())
                                     .foregroundStyle(WorkspaceStyle.mutedInk)
                             }
@@ -2790,7 +2923,7 @@ struct PreferencesView: View {
                                 Button {
                                     updater.checkForUpdates(manual: true)
                                 } label: {
-                                    Label(updater.isChecking ? "Checking…" : "Check for updates", systemImage: "arrow.clockwise")
+                                    Label(L(updater.isChecking ? "Checking…" : "Check for updates"), systemImage: "arrow.clockwise")
                                         .font(.system(size: 12, weight: .medium))
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
@@ -2805,7 +2938,7 @@ struct PreferencesView: View {
                             updateFeedback
 
                             HStack {
-                                Text("Automatically check for updates")
+                                Text(L("Automatically check for updates"))
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                                 Spacer()
@@ -2816,7 +2949,7 @@ struct PreferencesView: View {
                             }
 
                             HStack {
-                                Text("Automatically download updates")
+                                Text(L("Automatically download updates"))
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(updater.automaticallyChecksForUpdates ? WorkspaceStyle.inkPrimary : WorkspaceStyle.subtleInk)
                                 Spacer()
@@ -2825,10 +2958,10 @@ struct PreferencesView: View {
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
                                     .disabled(!updater.automaticallyChecksForUpdates)
-                                    .help(updater.automaticallyChecksForUpdates ? "Downloads updates before asking to install." : "Turn on automatic checks first.")
+                                    .help(L(updater.automaticallyChecksForUpdates ? "Downloads updates before asking to install." : "Turn on automatic checks first."))
                             }
                         } else {
-                            Text("To update automatically, open the copy of OWN installed in Applications.")
+                            Text(L("To update automatically, open the copy of OWN installed in Applications."))
                                 .font(.system(size: 12))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2838,7 +2971,7 @@ struct PreferencesView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        Text("Saved projects")
+                        Text(L("Saved projects"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                         if !model.projects.isEmpty {
@@ -2849,7 +2982,7 @@ struct PreferencesView: View {
                         Spacer()
                         if let addProjectAction {
                             Button(action: addProjectAction) {
-                                Label("Add project", systemImage: "plus")
+                                Label(L("Add project"), systemImage: "plus")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                                     .padding(.horizontal, 9)
@@ -2863,7 +2996,7 @@ struct PreferencesView: View {
 
                     if model.projects.isEmpty {
                         SettingsBlock {
-                            Text("No saved projects yet. Add one to launch and restart dev servers with one click.")
+                            Text(L("No saved projects yet. Add one to launch and restart dev servers with one click."))
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(WorkspaceStyle.mutedInk)
                         }

@@ -9,6 +9,7 @@ struct OWNProjectsHubView: View {
     @ObservedObject var boardModel: OWNTaskBoardModel
     @ObservedObject var discovery: OWNProjectDiscoveryModel
     @ObservedObject var worktrees: OWNWorktreeManager
+    @ObservedObject private var localizer = OWNLocalizer.shared
     let manualProjects: [ManualProject]
     let activeAgents: [AgentActivity]
     let onOpenProjectOnBoard: (String) -> Void
@@ -37,7 +38,7 @@ struct OWNProjectsHubView: View {
             smartWorktreePoolBar
 
             if !trackedSuggestions.isEmpty {
-                sectionHeader("Tracked in OWN", count: trackedSuggestions.count)
+                sectionHeader(L("Tracked in OWN"), count: trackedSuggestions.count)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 10)], spacing: 10) {
                     ForEach(trackedSuggestions) { item in
                         trackedCard(item)
@@ -45,19 +46,19 @@ struct OWNProjectsHubView: View {
                 }
             }
 
-            sectionHeader("Suggested projects", count: untrackedSuggestions.count)
+            sectionHeader(L("Suggested projects"), count: untrackedSuggestions.count)
             if discovery.isScanning && discovery.suggestions.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Scanning local Git repositories…")
+                    Text(L("Scanning local Git repositories…"))
                         .font(.system(size: 12))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                 }
                 .padding(.vertical, 12)
             } else if untrackedSuggestions.isEmpty {
                 DSEmptyState(
-                    "No new suggested repositories",
-                    detail: "Add a parent folder (e.g. your repos directory) to discover Git projects automatically.",
+                    L("No new suggested repositories"),
+                    detail: L("Add a parent folder (e.g. your repos directory) to discover Git projects automatically."),
                     symbol: "folder.badge.plus",
                     layout: .inline
                 )
@@ -80,20 +81,20 @@ struct OWNProjectsHubView: View {
     private var topToolbar: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Projects")
+                Text(L("Projects"))
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.ink)
-                Text("Track repositories in one click and run agents without disk bloat.")
+                Text(L("Track repositories in one click and run agents without disk bloat."))
                     .font(.system(size: 11.5))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             }
             Spacer(minLength: 8)
-            WorkspaceTextField(placeholder: "Filter projects…", text: $searchText, symbol: "magnifyingglass")
+            WorkspaceTextField(placeholder: L("Filter projects…"), text: $searchText, symbol: "magnifyingglass")
                 .frame(width: 180)
             Button {
                 addScanFolder()
             } label: {
-                Label("Add folder", systemImage: "folder.badge.plus")
+                Label(L("Add folder"), systemImage: "folder.badge.plus")
                     .font(.system(size: 11.5, weight: .medium))
                     .padding(.horizontal, 10)
                     .frame(height: 30)
@@ -111,13 +112,14 @@ struct OWNProjectsHubView: View {
             }
             .buttonStyle(WorkspaceButton(restingFill: true))
             .disabled(discovery.isScanning)
-            .help("Rescan projects")
+            .help(L("Rescan projects"))
         }
     }
 
     private var smartWorktreePoolBar: some View {
         let summary = worktrees.poolSummary
         let deltaLabel = ByteCountFormatter.string(fromByteCount: Int64(summary.totalDeltaBytes), countStyle: .file)
+        let savedLabel = ByteCountFormatter.string(fromByteCount: Int64(summary.totalSavedBytes), countStyle: .file)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: "externaldrive.badge.checkmark")
@@ -134,6 +136,9 @@ struct OWNProjectsHubView: View {
                 Spacer(minLength: 8)
                 DSStatPill(label: "Slots", value: "\(summary.activeSlotCount)/\(summary.maxSlots)")
                 DSStatPill(label: "Delta", value: deltaLabel, tint: summary.totalDeltaBytes == 0 ? WorkspaceStyle.positive : WorkspaceStyle.caution)
+                if summary.totalSavedBytes > 0 {
+                    DSStatPill(label: "Saved", value: savedLabel, tint: WorkspaceStyle.positive)
+                }
                 Button {
                     Task { await worktrees.sweepCleanSlots(includeOrphans: true) }
                 } label: {
@@ -280,13 +285,13 @@ struct OWNProjectsHubView: View {
                 HStack(spacing: 5) {
                     if isBusy { ProgressView().controlSize(.mini) }
                     Text(isBusy ? "Tracking…" : "Track in OWN")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .medium))
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 27)
             }
-            .buttonStyle(WorkspacePrimaryButton())
-            .disabled(isBusy || !boardModel.canMutate)
+            .buttonStyle(WorkspaceButton(restingFill: true))
+            .disabled(isBusy)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

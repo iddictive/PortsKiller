@@ -37,10 +37,12 @@ struct OWNProjectFilterBar: View {
                 }
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.inkPrimary)
-                .padding(.horizontal, 7).frame(height: 26)
+                .padding(.horizontal, 8).frame(height: 26)
+                .background(WorkspaceStyle.surfaceWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
+            .fixedSize()
             .accessibilityLabel("Filter tasks by project")
             .accessibilityIdentifier("own-board.project-filter")
             Button { managing = true } label: {

@@ -39,10 +39,46 @@ struct OWNProviderAvailability: Equatable, Sendable {
     var isAvailable: Bool { executablePath != nil }
 }
 
+struct OWNStreamEvent: Identifiable, Equatable, Sendable {
+    enum Kind: String, Sendable {
+        case status, thinking, command, fileEdit, message, verify, error
+    }
+    let id: UUID
+    let timestamp: Date
+    let provider: OWNLocalProvider
+    let kind: Kind
+    let title: String
+    let detail: String?
+
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        provider: OWNLocalProvider,
+        kind: Kind,
+        title: String,
+        detail: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.provider = provider
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+    }
+}
+
 struct OWNProviderStreamUpdate: Sendable {
     let externalSessionID: String?
     let latestStep: String
     let isFinal: Bool
+    let event: OWNStreamEvent?
+
+    init(externalSessionID: String?, latestStep: String, isFinal: Bool, event: OWNStreamEvent? = nil) {
+        self.externalSessionID = externalSessionID
+        self.latestStep = latestStep
+        self.isFinal = isFinal
+        self.event = event
+    }
 }
 
 struct OWNProviderExecutionResult: Sendable {
@@ -178,45 +214,69 @@ enum OWNProviderRuntime {
         switch provider {
         case .codex:
             if eventType == "thread.started", let tid = extID {
-                return OWNProviderStreamUpdate(externalSessionID: tid, latestStep: "Codex thread started", isFinal: false)
+                let ev = OWNStreamEvent(provider: .codex, kind: .status, title: "Session started", detail: String(tid.prefix(16)))
+                return OWNProviderStreamUpdate(externalSessionID: tid, latestStep: "Codex thread started", isFinal: false, event: ev)
             }
             if let item = obj["item"] as? [String: Any] {
                 let itemType = (item["type"] as? String) ?? ""
                 if itemType == "agent_message", let text = item["text"] as? String, !text.isEmpty {
-                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: sanitizeSummary(text), isFinal: eventType == "item.completed")
+                    let clean = sanitizeSummary(text)
+                    let ev = OWNStreamEvent(provider: .codex, kind: .message, title: "Codex", detail: clean)
+                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: clean, isFinal: eventType == "item.completed", event: ev)
+                }
+                if itemType == "reasoning", let text = item["text"] as? String, !text.isEmpty {
+                    let clean = sanitizeSummary(text, limit: 240)
+                    let ev = OWNStreamEvent(provider: .codex, kind: .thinking, title: "Thinking", detail: clean)
+                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: clean, isFinal: false, event: ev)
                 }
                 if itemType == "command_execution", let cmd = item["command"] as? String {
-                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Ran: \(sanitizeSummary(cmd, limit: 120))", isFinal: false)
+                    let cleanCmd = sanitizeSummary(cmd, limit: 160)
+                    let out = (item["aggregated_output"] as? String).map { sanitizeSummary($0, limit: 220) }
+                    let ev = OWNStreamEvent(provider: .codex, kind: .command, title: cleanCmd, detail: out)
+                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Ran: \(cleanCmd)", isFinal: false, event: ev)
                 }
                 if itemType == "file_change" {
-                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Updated workspace files", isFinal: false)
+                    let changes = (item["changes"] as? [[String: Any]])?.compactMap { $0["path"] as? String }.prefix(4).joined(separator: ", ")
+                    let ev = OWNStreamEvent(provider: .codex, kind: .fileEdit, title: "Edited files", detail: changes.map { sanitizeSummary($0, limit: 200) })
+                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: changes.map { "Edited \($0)" } ?? "Updated workspace files", isFinal: false, event: ev)
                 }
             }
             if eventType == "turn.completed" {
-                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Turn completed", isFinal: true)
+                let ev = OWNStreamEvent(provider: .codex, kind: .status, title: "Turn completed")
+                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Turn completed", isFinal: true, event: ev)
             }
             if eventType == "error" || eventType == "turn.failed", let msg = obj["message"] as? String {
-                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: sanitizeSummary(msg), isFinal: true)
+                let clean = sanitizeSummary(msg)
+                let ev = OWNStreamEvent(provider: .codex, kind: .error, title: "Error", detail: clean)
+                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: clean, isFinal: true, event: ev)
             }
         case .antigravity:
             if let result = obj["result"] as? String, !result.isEmpty {
-                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: sanitizeSummary(result), isFinal: true)
+                let clean = sanitizeSummary(result)
+                let ev = OWNStreamEvent(provider: .antigravity, kind: .message, title: "Antigravity", detail: clean)
+                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: clean, isFinal: true, event: ev)
             }
             if let text = obj["text"] as? String, !text.isEmpty {
-                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: sanitizeSummary(text), isFinal: eventType == "result")
+                let clean = sanitizeSummary(text)
+                let ev = OWNStreamEvent(provider: .antigravity, kind: .message, title: "Antigravity", detail: clean)
+                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: clean, isFinal: eventType == "result", event: ev)
             }
             if let msg = obj["message"] as? [String: Any],
                let content = msg["content"] as? [[String: Any]] {
                 let texts = content.compactMap { $0["text"] as? String }
                 if !texts.isEmpty {
-                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: sanitizeSummary(texts.joined(separator: " ")), isFinal: false)
+                    let clean = sanitizeSummary(texts.joined(separator: " "))
+                    let ev = OWNStreamEvent(provider: .antigravity, kind: .message, title: "Antigravity", detail: clean)
+                    return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: clean, isFinal: false, event: ev)
                 }
             }
             if eventType == "tool_use", let name = obj["name"] as? String {
-                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Tool: \(name)", isFinal: false)
+                let ev = OWNStreamEvent(provider: .antigravity, kind: .command, title: "Tool: \(name)")
+                return OWNProviderStreamUpdate(externalSessionID: extID, latestStep: "Tool: \(name)", isFinal: false, event: ev)
             }
             if let tid = extID {
-                return OWNProviderStreamUpdate(externalSessionID: tid, latestStep: "Antigravity session active", isFinal: false)
+                let ev = OWNStreamEvent(provider: .antigravity, kind: .status, title: "Session active", detail: String(tid.prefix(16)))
+                return OWNProviderStreamUpdate(externalSessionID: tid, latestStep: "Antigravity session active", isFinal: false, event: ev)
             }
         }
         return nil
@@ -248,6 +308,9 @@ enum OWNProviderRuntime {
 
             // Ensure PATH includes common Node/Homebrew/local bin directories so child tools resolve.
             var env = ProcessInfo.processInfo.environment
+            if let localToken = OWNLocalBridgeAuth.loadStaticToken() {
+                env["OWN_MCP_TOKEN"] = localToken
+            }
             let home = FileManager.default.homeDirectoryForCurrentUser.path
             let extraPaths = [
                 "\(home)/.local/bin",

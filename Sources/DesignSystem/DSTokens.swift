@@ -142,44 +142,45 @@ enum DSTokens {
 
     // MARK: - Color Tokens
     enum Color {
-        // Translucent native macOS vibrancy surfaces (opaque fallbacks strictly for Reduce Transparency).
-        static let surfaceL0 = adaptiveGray(dark: 0.067, light: 0.961)
-        static let surfaceRail = adaptiveRGBA(dark: (0.0, 0.0, 0.0, 0.26), light: (0.0, 0.0, 0.0, 0.045))
-        static let surfaceL2 = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.045), light: (0.0, 0.0, 0.0, 0.035))
-        static let surfaceWell = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.055), light: (0.0, 0.0, 0.0, 0.045))
-        static let surfaceInput = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.055))
-        static let surfacePopover = adaptiveRGBA(dark: (0.055, 0.055, 0.062, 0.42), light: (0.98, 0.98, 0.99, 0.56))
+        // Rich obsidian-graphite native macOS surfaces with subtle ~10% frosted depth
+        // (eliminates muddy wallpaper bleed while preserving native vibrancy).
+        static let surfaceL0 = adaptive(dark: (0.075, 0.078, 0.092), light: (0.960, 0.965, 0.975))
+        static let surfaceRail = adaptiveRGBA(dark: (0.052, 0.055, 0.068, 0.84), light: (0.925, 0.932, 0.948, 0.88))
+        static let surfaceL2 = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.048), light: (0.0, 0.0, 0.0, 0.038))
+        static let surfaceWell = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.078), light: (0.0, 0.0, 0.0, 0.052))
+        static let surfaceInput = adaptiveRGBA(dark: (0.035, 0.038, 0.048, 0.78), light: (1.0, 1.0, 1.0, 0.82))
+        static let surfacePopover = adaptiveRGBA(dark: (0.075, 0.078, 0.092, 0.90), light: (0.97, 0.975, 0.985, 0.92))
 
-        // Ink hierarchy
-        static let inkPeak = adaptiveGray(dark: 0.960, light: 0.078)
-        static let inkPrimary = adaptiveGray(dark: 0.865, light: 0.149)
-        static let inkSecondary = adaptiveGray(dark: 0.595, light: 0.380)
-        static let inkTertiary = adaptiveGray(dark: 0.435, light: 0.540)
-        static let inkDisabled = adaptiveGray(dark: 0.295, light: 0.720)
+        // Ink hierarchy (crisp 4-step dark luminance scale)
+        static let inkPeak = adaptiveGray(dark: 0.975, light: 0.070)
+        static let inkPrimary = adaptiveGray(dark: 0.895, light: 0.145)
+        static let inkSecondary = adaptiveGray(dark: 0.635, light: 0.380)
+        static let inkTertiary = adaptiveGray(dark: 0.465, light: 0.540)
+        static let inkDisabled = adaptiveGray(dark: 0.320, light: 0.720)
 
         // Semantic status colors
-        static let positive = adaptive(dark: (0.204, 0.827, 0.600), light: (0.082, 0.502, 0.239))
+        static let positive = adaptive(dark: (0.204, 0.845, 0.615), light: (0.082, 0.502, 0.239))
         static let portAccent = adaptive(dark: (0.290, 0.865, 0.710), light: (0.060, 0.510, 0.380))
-        static let caution = adaptive(dark: (0.935, 0.675, 0.275), light: (0.725, 0.340, 0.035))
-        static let negative = adaptive(dark: (0.955, 0.405, 0.355), light: (0.785, 0.155, 0.155))
-        static let accentBlue = adaptive(dark: (0.390, 0.695, 0.985), light: (0.110, 0.420, 0.820))
-        static let accentViolet = adaptive(dark: (0.695, 0.545, 0.980), light: (0.430, 0.260, 0.780))
+        static let caution = adaptive(dark: (0.955, 0.695, 0.265), light: (0.725, 0.340, 0.035))
+        static let negative = adaptive(dark: (0.965, 0.415, 0.375), light: (0.785, 0.155, 0.155))
+        static let accentBlue = adaptive(dark: (0.410, 0.715, 0.995), light: (0.110, 0.420, 0.820))
+        static let accentViolet = adaptive(dark: (0.715, 0.565, 0.990), light: (0.430, 0.260, 0.780))
 
         // Interactive & chrome
-        static let hairline = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.070))
-        static let control = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.060))
-        static let controlHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.125), light: (0.0, 0.0, 0.0, 0.095))
-        static let hovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.045))
-        static let rowHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.045))
-        static let selected = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.120), light: (0.0, 0.0, 0.0, 0.095))
-        static let selectedHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.160), light: (0.0, 0.0, 0.0, 0.125))
-        static let pressed = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.175), light: (0.0, 0.0, 0.0, 0.140))
-        static let selectionEdge = SwiftUI.Color.primary.opacity(0.16)
-        static let track = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.080))
-        static let barFill = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.340), light: (0.0, 0.0, 0.0, 0.350))
+        static let hairline = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.095), light: (0.0, 0.0, 0.0, 0.085))
+        static let control = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.090), light: (0.0, 0.0, 0.0, 0.065))
+        static let controlHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.145), light: (0.0, 0.0, 0.0, 0.105))
+        static let hovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.050))
+        static let rowHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.050))
+        static let selected = adaptiveRGBA(dark: (0.410, 0.715, 0.995, 0.16), light: (0.110, 0.420, 0.820, 0.12))
+        static let selectedHovered = adaptiveRGBA(dark: (0.410, 0.715, 0.995, 0.22), light: (0.110, 0.420, 0.820, 0.16))
+        static let pressed = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.190), light: (0.0, 0.0, 0.0, 0.140))
+        static let selectionEdge = SwiftUI.Color.primary.opacity(0.18)
+        static let track = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.085), light: (0.0, 0.0, 0.0, 0.080))
+        static let barFill = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.360), light: (0.0, 0.0, 0.0, 0.350))
 
         static func canvas(solid: Bool) -> SwiftUI.Color {
-            solid ? surfaceL0 : adaptiveRGBA(dark: (0.035, 0.035, 0.042, 0.54), light: (0.97, 0.97, 0.98, 0.70))
+            solid ? surfaceL0 : adaptiveRGBA(dark: (0.075, 0.078, 0.092, 0.89), light: (0.960, 0.965, 0.975, 0.94))
         }
 
         static func memoryHeat(megabytes: Double) -> SwiftUI.Color {

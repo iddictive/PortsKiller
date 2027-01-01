@@ -319,8 +319,9 @@ final class OWNWakeSupervisor: ObservableObject {
               identity.deviceID == route.deviceID, identity.boardID == route.boardID else { setStatus(route.provider, reason: .boardUnavailable, "Board unavailable"); return }
         let actor = route.participantAlias
         guard actor == "owner" && route.provider == .dot || current.clientAliases.contains(actor) && board.clients.contains(where: { $0.alias == actor }) else { setStatus(route.provider, reason: .clientDisconnected, "Client disconnected"); return }
+        guard let activity = board.activity else { setStatus(route.provider, reason: .eligibilityHold, "Agent activity unavailable · no wake"); return }
         guard !current.tasks.contains(where: { $0.claimedBy == actor && $0.status == .claimed && ($0.leaseUntil ?? 0) > Date().timeIntervalSince1970 }),
-              board.activity?.active.contains(where: { $0.clientID == actor }) != true else { setStatus(route.provider, reason: .actorBusy, "Agent working · no wake"); return }
+              !activity.active.contains(where: { $0.clientID == actor }) else { setStatus(route.provider, reason: .actorBusy, "Agent working · no wake"); return }
         guard let profile = profiles.profiles.first(where: { $0.id == route.profileID && $0.provider == route.provider }),
               let sender = profile.sender, let recipient = profile.recipient,
               let accountID = route.gmailAccountID,
@@ -413,9 +414,11 @@ final class OWNWakeSupervisor: ObservableObject {
     }
 
     static func eligibleTasks(tasks: [OWNTaskBoardDocument.TaskRecord], actor: String) -> [OWNTaskBoardDocument.TaskRecord] {
-        tasks.filter { $0.status == .todo && $0.claimedBy == nil && $0.handoffNote == nil && ($0.assignedTo == actor || $0.assignedTo == nil) }
+        let completedIDs = Set(tasks.lazy.filter { $0.status == .done }.map(\.id))
+        return tasks.filter { $0.isWakeEligible(actor: actor, completedIDs: completedIDs) }
             .sorted { left, right in
                 if (left.assignedTo == actor) != (right.assignedTo == actor) { return left.assignedTo == actor }
+                if left.priority.sortRank != right.priority.sortRank { return left.priority.sortRank < right.priority.sortRank }
                 return left.createdAt == right.createdAt ? left.id < right.id : left.createdAt < right.createdAt
             }
     }
@@ -449,15 +452,18 @@ final class OWNWakeSupervisor: ObservableObject {
         await board.refresh(serviceRunning: true)
         guard board.isOnline, let b = board.board, b.enabled, let identity = board.identity,
               identity.deviceID == route.deviceID, identity.boardID == route.boardID,
-              let task = b.tasks.first(where: { $0.id == taskID && $0.assignedTo == route.participantAlias && $0.status == .todo && $0.claimedBy == nil && $0.handoffNote == nil }),
-              let bound = registry.routes.first(where: { $0.id == route.id }), bound.policy == route.policy,
+              let task = Self.eligibleTasks(tasks: b.tasks, actor: route.participantAlias).first(where: { $0.id == taskID && $0.assignedTo == route.participantAlias }),
+              let bound = registry.routes.first(where: { $0.id == route.id }), bound == route,
               let profile = profiles.profiles.first(where: { $0.id == route.profileID && $0.sender == sender && $0.recipient == recipient }),
               profile.provider == route.provider, let accountID = route.gmailAccountID,
               gmail.accounts.contains(where: { $0.id == accountID && $0.email.caseInsensitiveCompare(sender) == .orderedSame }),
               !b.tasks.contains(where: { $0.claimedBy == route.participantAlias && $0.status == .claimed && ($0.leaseUntil ?? 0) > Date().timeIntervalSince1970 }),
-              board.activity?.active.contains(where: { $0.clientID == route.participantAlias }) != true else { throw SupervisorError.invalid }
+              let activity = board.activity,
+              !activity.active.contains(where: { $0.clientID == route.participantAlias }) else { throw SupervisorError.invalid }
         let members = Set(b.clientAliases + ["owner"])
-        guard members.contains(route.participantAlias) else { throw SupervisorError.invalid }
+        guard members.contains(route.participantAlias),
+              (route.participantAlias == "owner" && route.provider == .dot)
+                || board.clients.contains(where: { $0.alias == route.participantAlias }) else { throw SupervisorError.invalid }
         let now = Date().timeIntervalSince1970
         let context = OWNWakeRouteContext(verifiedDeviceID: identity.deviceID, verifiedBoardID: identity.boardID,
             boardParticipantAliases: members, participantAlias: route.participantAlias, verifiedProfileID: profile.id,

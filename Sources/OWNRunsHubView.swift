@@ -1,33 +1,55 @@
+import AppKit
 import SwiftUI
 
 private typealias RunsHubState<Value> = SwiftUI.State<Value>
 
-/// Primary Runs & Agents Mission Control (`⌘3`):
-/// Local provider health (Codex + Antigravity), Autopilot settings, live streaming runs,
-/// recent execution history, and observed local agent runtimes.
+/// Primary Sessions & Live Runs Mission Control (`⌘2`):
+/// Live multi-provider execution + discovered Codex (`~/.codex/sessions`) & Antigravity (`agy conversations`)
+/// sessions with 1-click `Promote → Task` and `Open Cockpit`.
 struct OWNRunsHubView: View {
     @ObservedObject var boardModel: OWNTaskBoardModel
     @ObservedObject var orchestrator: OWNOrchestrator
     @ObservedObject var runtimeRegistry: OWNRuntimeRegistryModel
+    @ObservedObject var sessionDiscovery: OWNSessionDiscoveryModel = .shared
+    @ObservedObject private var localizer = OWNLocalizer.shared
     let serviceRunning: Bool
     let onSelectTask: (String) -> Void
+    var onOpenFederation: (() -> Void)? = nil
 
     @RunsHubState private var showObservedRuntimes = false
+    @RunsHubState private var promotingSessionID: String?
+    @RunsHubState private var providerFilter: SessionFilter = .all
+
+    private enum SessionFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case codex = "Codex"
+        case antigravity = "Antigravity"
+        var id: Self { self }
+    }
+
+    private var filteredExternalSessions: [OWNExternalSession] {
+        switch providerFilter {
+        case .all: sessionDiscovery.sessions
+        case .codex: sessionDiscovery.sessions.filter { $0.provider == .codex }
+        case .antigravity: sessionDiscovery.sessions.filter { $0.provider == .antigravity }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             header
             providersStrip
             activeRunsSection
+            externalSessionsSection
             recentRunsSection
 
-            DisclosureGroup("Observed local runtimes & execution graph", isExpanded: $showObservedRuntimes) {
+            DisclosureGroup(L("Observed local processes & execution graph"), isExpanded: $showObservedRuntimes) {
                 OWNRuntimeRegistryView(model: runtimeRegistry) { ref in
                     onSelectTask(ref.taskID)
                 }
                 .padding(.top, 8)
             }
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(WorkspaceStyle.inkPrimary)
             .padding(12)
             .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
@@ -35,6 +57,7 @@ struct OWNRunsHubView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .task {
             await orchestrator.refreshAvailability()
+            await sessionDiscovery.scan()
         }
         .accessibilityIdentifier("own-runs-hub")
     }
@@ -42,21 +65,26 @@ struct OWNRunsHubView: View {
     private var header: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Runs & Providers")
+                Text(L("Sessions & Runs"))
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.ink)
-                Text("Multi-provider orchestration across Codex, Antigravity, and connected runtimes.")
+                Text(L("Live Codex and Antigravity execution, external chats, and Autopilot controls."))
                     .font(.system(size: 11.5))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
             }
             Spacer()
-            HStack(spacing: 8) {
-                Stepper("Slots: \(orchestrator.maxConcurrency)", value: $orchestrator.maxConcurrency, in: 1...4)
+            HStack(spacing: 10) {
+                Toggle(L("Auto-Verify"), isOn: $orchestrator.autoVerifyEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 11.5, weight: .medium))
+                Stepper("\(L("Slots")): \(orchestrator.maxConcurrency)", value: $orchestrator.maxConcurrency, in: 1...4)
                     .font(.system(size: 11.5).monospacedDigit())
                     .fixedSize()
-                Toggle("Autopilot", isOn: $orchestrator.autopilotEnabled)
+                Toggle(L("Autopilot"), isOn: $orchestrator.autopilotEnabled)
                     .toggleStyle(.switch)
-                    .font(.system(size: 12, weight: .medium))
+                    .controlSize(.small)
+                    .font(.system(size: 11.5, weight: .semibold))
             }
         }
     }
@@ -78,11 +106,11 @@ struct OWNRunsHubView: View {
                             Text(provider.title)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(WorkspaceStyle.ink)
-                            Text(info?.isAvailable == true ? (activeCount > 0 ? "\(activeCount) running" : "Ready") : "Not installed")
-                                .font(.system(size: 10.5, weight: .medium))
+                            Text(info?.isAvailable == true ? (activeCount > 0 ? LF("%lld running", Int64(activeCount)) : L("Ready")) : L("Not installed"))
+                                .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(info?.isAvailable == true ? (activeCount > 0 ? WorkspaceStyle.accentBlue : WorkspaceStyle.positive) : WorkspaceStyle.subtleInk)
                         }
-                        Text(verbatim: info?.version ?? "Install CLI to enable local dispatch")
+                        Text(verbatim: info?.version ?? L("Install CLI to enable local dispatch"))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(WorkspaceStyle.mutedInk)
                             .lineLimit(1)
@@ -92,6 +120,10 @@ struct OWNRunsHubView: View {
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+                        .strokeBorder(WorkspaceStyle.hairline, lineWidth: 0.5)
+                )
             }
         }
     }
@@ -100,7 +132,7 @@ struct OWNRunsHubView: View {
         let runs = orchestrator.activeRuns.values.sorted { $0.startedAt > $1.startedAt }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Active runs")
+                Text("Active Runs")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                 Text("\(runs.count)")
@@ -110,7 +142,7 @@ struct OWNRunsHubView: View {
             if runs.isEmpty {
                 DSEmptyState(
                     "No active local runs",
-                    detail: "Click Play on any Kanban card or turn on Autopilot to dispatch ready tasks automatically.",
+                    detail: "Press Play on any Kanban card, steer a task from its Cockpit, or enable Autopilot.",
                     symbol: "bolt.circle",
                     layout: .inline
                 )
@@ -119,21 +151,16 @@ struct OWNRunsHubView: View {
                     HStack(alignment: .top, spacing: 10) {
                         ProgressView().controlSize(.small).padding(.top, 2)
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 8) {
                                 Text(verbatim: run.taskTitle)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(WorkspaceStyle.ink)
-                                Text(run.provider.title)
+                                Text("\(run.provider.title) (\(run.phaseLabel))")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(WorkspaceStyle.accentBlue)
                                 Text(run.isolationMode.label)
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(WorkspaceStyle.mutedInk)
-                                if let branch = run.branch {
-                                    Text(branch)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(WorkspaceStyle.subtleInk)
-                                }
                             }
                             Text(verbatim: run.latestStep)
                                 .font(.system(size: 11.5))
@@ -144,13 +171,120 @@ struct OWNRunsHubView: View {
                         Text(run.startedAt, style: .relative)
                             .font(.system(size: 10.5).monospacedDigit())
                             .foregroundStyle(WorkspaceStyle.subtleInk)
-                        Button("Open") { onSelectTask(run.taskID) }
+                        Button("Cockpit") { onSelectTask(run.taskID) }
                             .buttonStyle(WorkspaceButton(restingFill: true))
                         Button("Stop") { orchestrator.cancelRun(taskID: run.taskID) }
                             .buttonStyle(WorkspaceButton(restingFill: true, destructive: true))
                     }
                     .padding(11)
-                    .background(WorkspaceStyle.accentBlue.opacity(0.08), in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+                    .background(WorkspaceStyle.accentBlue.opacity(0.10), in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private var externalSessionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Discovered Chats on this Mac")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                Text("\(filteredExternalSessions.count)")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(WorkspaceStyle.subtleInk)
+                Spacer()
+                WorkspaceSegmentedControl(
+                    options: SessionFilter.allCases,
+                    selection: $providerFilter,
+                    title: \.rawValue,
+                    horizontalPadding: 9,
+                    height: 24,
+                    trackColor: WorkspaceStyle.surfaceRail,
+                    activeColor: WorkspaceStyle.selected
+                )
+                .fixedSize()
+                Button {
+                    Task { await sessionDiscovery.scan() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(WorkspaceButton(restingFill: true))
+                .disabled(sessionDiscovery.isScanning)
+            }
+
+            if sessionDiscovery.isScanning && sessionDiscovery.sessions.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Scanning Codex & Antigravity sessions…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WorkspaceStyle.mutedInk)
+                }
+            } else if filteredExternalSessions.isEmpty {
+                Text("No local Codex or Antigravity conversations detected yet.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(filteredExternalSessions.prefix(16)) { session in
+                        let linkedID = sessionDiscovery.linkedTaskID(for: session, in: boardModel.board)
+                        let busy = promotingSessionID == session.id
+                        HStack(spacing: 10) {
+                            Text(session.provider.shortBadge)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(session.provider == .codex ? WorkspaceStyle.accentBlue : WorkspaceStyle.accentViolet)
+                                .frame(width: 34, height: 24)
+                                .background(WorkspaceStyle.surfaceWell, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: session.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(WorkspaceStyle.ink)
+                                    .lineLimit(1)
+                                HStack(spacing: 8) {
+                                    if let proj = session.projectName {
+                                        Label(proj, systemImage: "folder")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                                    }
+                                    Text(session.updatedAt, style: .relative)
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(WorkspaceStyle.subtleInk)
+                                    if let sz = session.sizeLabel {
+                                        Text(sz)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(WorkspaceStyle.subtleInk)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if let linkedID {
+                                Button("Open Task") { onSelectTask(linkedID) }
+                                    .buttonStyle(WorkspaceButton(restingFill: true))
+                            } else {
+                                Button {
+                                    promotingSessionID = session.id
+                                    Task {
+                                        if let newTaskID = await sessionDiscovery.promoteToTask(session, boardModel: boardModel) {
+                                            onSelectTask(newTaskID)
+                                        }
+                                        promotingSessionID = nil
+                                    }
+                                } label: {
+                                    Text(busy ? "Promoting…" : "Promote → Task")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 9)
+                                        .frame(height: 26)
+                                }
+                                .buttonStyle(WorkspaceButton(restingFill: true))
+                                .disabled(busy || !boardModel.canMutate)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+                    }
                 }
             }
         }
@@ -158,14 +292,10 @@ struct OWNRunsHubView: View {
 
     private var recentRunsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Recent runs")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-            if orchestrator.recentRuns.isEmpty {
-                Text("Completed Codex and Antigravity sessions appear here with diff stats and jump links.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-            } else {
+            if !orchestrator.recentRuns.isEmpty {
+                Text("Recent Runs")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(WorkspaceStyle.inkPrimary)
                 ForEach(orchestrator.recentRuns) { entry in
                     HStack(alignment: .center, spacing: 10) {
                         Image(systemName: entry.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -191,9 +321,6 @@ struct OWNRunsHubView: View {
                                 .lineLimit(2)
                         }
                         Spacer(minLength: 6)
-                        Text(entry.finishedAt, style: .relative)
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.subtleInk)
                         Button("Inspect") { onSelectTask(entry.taskID) }
                             .buttonStyle(WorkspaceButton(restingFill: true))
                     }

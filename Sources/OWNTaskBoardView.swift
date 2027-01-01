@@ -2,16 +2,17 @@ import SwiftUI
 
 private typealias BoardState<Value> = SwiftUI.State<Value>
 
-/// Primary OWN Meta-Harness Kanban Board (`Task ≠ Chat`).
-/// Combines a 5-stage Drag-and-Drop Kanban, Human Control (`Needs You`) bar,
-/// Autopilot multi-provider dispatch (Codex + Antigravity + Cloud), Goal Splitting,
-/// and an integrated docked right-side Task Inspector.
+/// Primary OWN 2080 Task-First Kanban Workspace (`Task != Chat`).
+/// Features an inline Command/Goal Bar, Human Decision ribbon (`Needs You`),
+/// 5-column Drag-and-Drop Kanban, and an expandable 3-tab interactive Task Cockpit.
 struct OWNTaskBoardView: View {
     let serviceRunning: Bool
     var registeredProjects: [ManualProject] = []
     @ObservedObject var model: OWNTaskBoardModel = .shared
     @ObservedObject var orchestrator: OWNOrchestrator = .shared
     @ObservedObject var worktrees: OWNWorktreeManager = .shared
+    @ObservedObject var discovery: OWNProjectDiscoveryModel = .shared
+    @ObservedObject private var localizer = OWNLocalizer.shared
     @Binding var projectFilter: OWNProjectFilter
     @Binding var selectedTaskID: String?
     var onOpenProjects: (() -> Void)? = nil
@@ -19,11 +20,15 @@ struct OWNTaskBoardView: View {
 
     @BoardState private var projection: Projection = .kanban
     @BoardState private var providerFilter: ProviderFilter = .all
+    @BoardState private var quickGoalText = ""
+    @BoardState private var quickAdding = false
     @BoardState private var showComposer = false
+    @BoardState private var composerInitialGoal = ""
     @BoardState private var showBoardSettings = false
     @BoardState private var projectDraft = ""
     @BoardState private var shareDraft = false
-    @BoardState private var containerWidth: CGFloat = 1000
+    @BoardState private var cockpitExpandedFocus = false
+    @BoardState private var containerWidth: CGFloat = 1100
 
     private typealias Record = OWNTaskBoardDocument.TaskRecord
     private typealias Stage = OWNTaskBoardDocument.TaskRecord.Stage
@@ -46,12 +51,12 @@ struct OWNTaskBoardView: View {
             case .all: return true
             case .codex: return task.targetProvider == "codex" || task.sessions.contains(where: { $0.provider == "codex" })
             case .antigravity: return task.targetProvider == "antigravity" || task.sessions.contains(where: { $0.provider == "antigravity" })
-            case .cloud: return task.targetProvider.hasPrefix("cloud:") || task.assignedTo != nil && task.assignedTo != "owner"
+            case .cloud: return task.targetProvider.hasPrefix("cloud:") || (task.assignedTo != nil && task.assignedTo != "owner")
             }
         }
     }
 
-    private var dockInspectorInline: Bool { containerWidth >= 860 }
+    private var dockCockpitInline: Bool { containerWidth >= 860 }
 
     private var selectedCheckoutIDForFilter: String? {
         guard case .project(let pid) = projectFilter, let board = model.board else { return nil }
@@ -60,70 +65,79 @@ struct OWNTaskBoardView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left: Main Kanban / List workspace (single vertical scroll owner)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    boardHeader
-                    if showBoardSettings, let board = model.board {
-                        compactSettings(board)
-                    }
-                    if let notice = orchestrator.lastOrchestratorNotice {
-                        DSBanner(message: notice, tone: .accent, symbol: "sparkles")
-                    }
-                    if let error = model.error {
-                        DSBanner(message: error, tone: .caution, symbol: "exclamationmark.triangle", identifier: "own-board.error")
-                    }
-
-                    if model.isLoading {
-                        ProgressView().controlSize(.small)
-                            .frame(maxWidth: .infinity, minHeight: 80)
-                    } else if let board = model.board {
-                        needsYouStrip(board)
-                        filterBar(board)
-
-                        let tasks = visibleTasks(board)
-                        if projection == .kanban {
-                            kanbanBoard(board, tasks: tasks)
-                        } else {
-                            listProjection(board, tasks: tasks)
+            if !(cockpitExpandedFocus && selectedTaskID != nil && dockCockpitInline) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        boardHeader
+                        inlineGoalCommandBar
+                        if showBoardSettings, let board = model.board {
+                            compactSettings(board)
                         }
-                    } else {
-                        DSEmptyState(
-                            "Board unavailable",
-                            detail: serviceRunning
-                                ? "The local bridge did not return a valid board."
-                                : "Start the local bridge in Tools → Cloud & Bridge to access your task board.",
-                            symbol: "rectangle.3.group",
-                            layout: .inline
-                        )
-                    }
-                }
-                .padding(.horizontal, WorkspaceStyle.gutter)
-                .padding(.top, 20)
-                .padding(.bottom, 22)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .workspaceScrollEdges()
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        if let notice = orchestrator.lastOrchestratorNotice {
+                            DSBanner(message: LD(notice), tone: .accent, symbol: "sparkles")
+                        }
+                        if let error = model.error {
+                            DSBanner(message: LD(error), tone: .caution, symbol: "exclamationmark.triangle", identifier: "own-board.error")
+                        }
 
-            // Right: Docked Split Inspector on wide windows (never blocks the Kanban!)
-            if dockInspectorInline,
+                        if model.isLoading {
+                            ProgressView().controlSize(.small)
+                                .frame(maxWidth: .infinity, minHeight: 80)
+                        } else if let board = model.board {
+                            needsYouStrip(board)
+                            filterBar(board)
+
+                            let tasks = visibleTasks(board)
+                            if projection == .kanban {
+                                kanbanBoard(board, tasks: tasks)
+                            } else {
+                                listProjection(board, tasks: tasks)
+                            }
+                        } else {
+                            DSEmptyState(
+                                L("Board unavailable"),
+                                detail: L("Start the local bridge in Tools → Cloud & Bridge to connect your task graph."),
+                                symbol: "rectangle.3.group",
+                                layout: .inline
+                            )
+                        }
+                    }
+                    .padding(.horizontal, WorkspaceStyle.gutter)
+                    .padding(.top, 18)
+                    .padding(.bottom, 22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .workspaceScrollEdges()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+
+            // Right: Docked 3-Tab Interactive Task Cockpit (expandable to full canvas!)
+            if dockCockpitInline,
                let board = model.board,
                let selectedID = selectedTaskID,
                let task = board.tasks.first(where: { $0.id == selectedID }) {
-                WorkspaceSeparator()
-                    .frame(width: 1)
-                    .frame(maxHeight: .infinity)
+                if !cockpitExpandedFocus {
+                    WorkspaceSeparator()
+                        .frame(width: 1)
+                        .frame(maxHeight: .infinity)
+                }
                 OWNTaskInspectorView(
                     task: task,
                     board: board,
                     model: model,
                     orchestrator: orchestrator,
                     worktrees: worktrees,
-                    onClose: { selectedTaskID = nil }
+                    isExpandedFocus: cockpitExpandedFocus,
+                    onToggleExpandFocus: { cockpitExpandedFocus.toggle() },
+                    onClose: {
+                        cockpitExpandedFocus = false
+                        selectedTaskID = nil
+                    }
                 )
-                .frame(width: min(370, max(310, containerWidth * 0.34)))
-                .transition(.move(edge: .trailing))
+                .frame(
+                    maxWidth: cockpitExpandedFocus ? .infinity : min(500, max(400, containerWidth * 0.42)),
+                    maxHeight: .infinity
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -139,6 +153,7 @@ struct OWNTaskBoardView: View {
             OWNCommentDraftStore.shared.reconcile(board)
             if let id = selectedTaskID, board?.tasks.contains(where: { $0.id == id }) == false {
                 selectedTaskID = nil
+                cockpitExpandedFocus = false
             }
         }
         .sheet(isPresented: $showComposer) {
@@ -149,7 +164,7 @@ struct OWNTaskBoardView: View {
             )
         }
         .sheet(isPresented: Binding(
-            get: { !dockInspectorInline && selectedTaskID != nil },
+            get: { !dockCockpitInline && selectedTaskID != nil },
             set: { if !$0 { selectedTaskID = nil } }
         )) {
             if let board = model.board,
@@ -163,19 +178,19 @@ struct OWNTaskBoardView: View {
                     worktrees: worktrees,
                     onClose: { selectedTaskID = nil }
                 )
-                .frame(minWidth: 420, idealWidth: 480, minHeight: 380, idealHeight: 500)
+                .frame(minWidth: 460, idealWidth: 540, minHeight: 440, idealHeight: 580)
             }
         }
         .accessibilityIdentifier("own-board")
     }
 
-    // MARK: - Top Header
+    // MARK: - Header
 
     private var boardHeader: some View {
         HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text(model.board?.projectName ?? "OWN Task Board")
+                    Text(boardHeadingTitle)
                         .font(.system(size: 18, weight: .semibold))
                         .tracking(-0.25)
                         .foregroundStyle(WorkspaceStyle.ink)
@@ -190,21 +205,31 @@ struct OWNTaskBoardView: View {
 
             Spacer(minLength: 8)
 
-            // Autopilot Toggle
-            HStack(spacing: 6) {
-                Toggle("Autopilot", isOn: $orchestrator.autopilotEnabled)
+            HStack(spacing: 8) {
+                Toggle(L("Auto-Verify"), isOn: $orchestrator.autoVerifyEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(orchestrator.autopilotEnabled ? WorkspaceStyle.accentBlue : WorkspaceStyle.mutedInk)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(WorkspaceStyle.mutedInk)
+                    .help(L("Automatically run repo build/test checks and self-heal once on failure"))
+
+                Toggle(L("Autopilot"), isOn: $orchestrator.autopilotEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(orchestrator.autopilotEnabled ? WorkspaceStyle.accentBlue : WorkspaceStyle.inkPrimary)
                     .disabled(orchestrator.availableProviders.isEmpty || !model.canMutate)
-                    .help("Automatically dispatch dependency-ready Backlog tasks to available Codex / Antigravity workers")
+                    .help(L("Automatically dispatch dependency-ready Backlog tasks to available Codex / Antigravity workers"))
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .frame(height: 30)
             .background(
-                orchestrator.autopilotEnabled ? WorkspaceStyle.accentBlue.opacity(0.12) : WorkspaceStyle.surfaceWell,
+                orchestrator.autopilotEnabled ? WorkspaceStyle.accentBlue.opacity(0.14) : WorkspaceStyle.surfaceWell,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(orchestrator.autopilotEnabled ? WorkspaceStyle.accentBlue.opacity(0.35) : WorkspaceStyle.hairline, lineWidth: 0.5)
             )
 
             Button {
@@ -222,20 +247,81 @@ struct OWNTaskBoardView: View {
             }
             .buttonStyle(WorkspaceButton(selected: showBoardSettings, restingFill: true))
             .disabled(model.board == nil)
-            .help("Board settings")
+            .help(L("Board settings"))
+        }
+    }
+
+    private var boardHeadingTitle: String {
+        if case .project(let pid) = projectFilter,
+           let name = model.board?.registry.projects[pid]?.name {
+            return name
+        }
+        return L("OWN Board")
+    }
+
+    // MARK: - Inline 2080 Command / Goal Bar
+
+    private var inlineGoalCommandBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(WorkspaceStyle.accentBlue)
+                .padding(.leading, 4)
+
+            TextField(L("Drop a task or describe a goal to split across Codex & Antigravity…"), text: $quickGoalText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .foregroundStyle(WorkspaceStyle.ink)
+                .onSubmit { createQuickTask() }
 
             Button {
+                createQuickTask()
+            } label: {
+                Text(L(quickAdding ? "Adding…" : "Add Task"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+            }
+            .buttonStyle(WorkspaceButton(restingFill: true))
+            .disabled(quickAdding || !model.canMutate || quickGoalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button {
+                composerInitialGoal = quickGoalText
                 showComposer = true
             } label: {
-                Label("New / Split", systemImage: "plus")
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 11)
-                    .frame(height: 30)
+                Label(L("Split Goal"), systemImage: "wand.and.stars")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
             }
             .buttonStyle(WorkspacePrimaryButton())
             .keyboardShortcut("n", modifiers: .command)
-            .disabled(!model.canMutate || model.board?.projectName == nil)
+            .disabled(!model.canMutate)
             .accessibilityIdentifier("own-board.new-task")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(WorkspaceStyle.surfaceInput, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(WorkspaceStyle.hairline, lineWidth: 0.75)
+        )
+    }
+
+    private func createQuickTask() {
+        let title = quickGoalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, model.canMutate else { return }
+        quickAdding = true
+        quickGoalText = ""
+        Task {
+            _ = await model.create(
+                title: String(title.prefix(155)),
+                detail: "",
+                priority: .normal,
+                targetProvider: "auto",
+                checkoutID: selectedCheckoutIDForFilter
+            )
+            quickAdding = false
         }
     }
 
@@ -261,20 +347,20 @@ struct OWNTaskBoardView: View {
     }
 
     private var headerSubtitle: String {
-        if model.isLoading { return "Connecting to local board…" }
-        guard model.isOnline else { return "Offline read-only snapshot" }
+        if model.isLoading { return L("Connecting to local board…") }
+        guard model.isOnline else { return L("Offline read-only snapshot") }
         let activeCount = orchestrator.activeRuns.count
         let slotCount = worktrees.slots.count
         var parts: [String] = []
-        if activeCount > 0 { parts.append("\(activeCount) local \(activeCount == 1 ? "run" : "runs") active") }
-        if slotCount > 0 { parts.append("\(slotCount) APFS CoW \(slotCount == 1 ? "shadow" : "shadows")") }
+        if activeCount > 0 { parts.append(LF("%lld local runs active", Int64(activeCount))) }
+        if slotCount > 0 { parts.append(LF("%lld APFS CoW shadows", Int64(slotCount))) }
         if let board = model.board, board.enabled, !board.clientAliases.isEmpty {
-            parts.append("\(board.clientAliases.count) cloud \(board.clientAliases.count == 1 ? "agent" : "agents") connected")
+            parts.append(LF("%lld cloud agents", Int64(board.clientAliases.count)))
         }
-        return parts.isEmpty ? "Task-first multi-provider control plane" : parts.joined(separator: "  —  ")
+        return parts.isEmpty ? L("Task-first multi-provider control plane") : parts.joined(separator: ", ")
     }
 
-    // MARK: - Human Control Strip (`Needs You`)
+    // MARK: - Human Decision Ribbon (`Needs You`)
 
     @ViewBuilder
     private func needsYouStrip(_ board: OWNTaskBoardDocument) -> some View {
@@ -288,7 +374,7 @@ struct OWNTaskBoardView: View {
                     Image(systemName: "person.crop.circle.badge.exclamationmark")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.caution)
-                    Text("Needs your decision")
+                    Text(L("Needs your decision"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.ink)
                     Text("\(attention.count)")
@@ -298,29 +384,29 @@ struct OWNTaskBoardView: View {
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(attention.prefix(6)) { task in
+                        ForEach(attention.prefix(8)) { task in
                             let st = task.resolvedStage()
                             HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: task.title)
+                                    Text(verbatim: LD(task.title))
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(WorkspaceStyle.ink)
                                         .lineLimit(1)
-                                    Text(st == .blocked ? "Blocked" : (worktrees.slot(forTask: task.id) != nil ? "Patch ready + review" : "Ready for approval"))
+                                    Text(L(st == .blocked ? "Blocked" : (worktrees.slot(forTask: task.id) != nil ? "Patch ready for review" : "Ready for approval")))
                                         .font(.system(size: 10))
                                         .foregroundStyle(st == .blocked ? WorkspaceStyle.negative : WorkspaceStyle.caution)
                                 }
                                 .frame(maxWidth: 190, alignment: .leading)
 
                                 if st == .review {
-                                    Button("Approve") {
+                                    Button(L("Approve")) {
                                         Task { _ = await orchestrator.approveTask(task, boardModel: model) }
                                     }
                                     .buttonStyle(WorkspacePrimaryButton())
                                     .controlSize(.small)
                                     .disabled(!model.canMutate)
                                 }
-                                Button("Inspect") {
+                                Button(L("Cockpit")) {
                                     selectedTaskID = task.id
                                 }
                                 .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 6))
@@ -335,6 +421,10 @@ struct OWNTaskBoardView: View {
             }
             .padding(11)
             .background(WorkspaceStyle.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
+                    .strokeBorder(WorkspaceStyle.caution.opacity(0.22), lineWidth: 0.5)
+            )
         }
     }
 
@@ -344,8 +434,8 @@ struct OWNTaskBoardView: View {
         HStack(spacing: 8) {
             OWNProjectFilterBar(model: model, selection: $projectFilter, registeredProjects: registeredProjects)
 
-            if let onOpenProjects, board.registry.projects.isEmpty {
-                Button("Discover projects") { onOpenProjects() }
+            if let onOpenProjects, board.registry.projects.isEmpty && discovery.trackedProjects.isEmpty {
+                Button(L("Discover repos")) { onOpenProjects() }
                     .buttonStyle(WorkspaceButton(restingFill: true))
                     .font(.system(size: 11.5, weight: .medium))
             }
@@ -355,14 +445,14 @@ struct OWNTaskBoardView: View {
                     Button {
                         providerFilter = item
                     } label: {
-                        if providerFilter == item { Label(item.rawValue, systemImage: "checkmark") }
-                        else { Text(item.rawValue) }
+                        if providerFilter == item { Label(L(item.rawValue), systemImage: "checkmark") }
+                        else { Text(L(item.rawValue)) }
                     }
                 }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
-                    Text(providerFilter.rawValue)
+                    Text(L(providerFilter.rawValue))
                 }
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(WorkspaceStyle.inkPrimary)
@@ -371,13 +461,14 @@ struct OWNTaskBoardView: View {
                 .background(WorkspaceStyle.surfaceWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .menuStyle(.borderlessButton)
+            .fixedSize()
 
             Spacer(minLength: 4)
 
             WorkspaceSegmentedControl(
                 options: Projection.allCases,
                 selection: $projection,
-                title: \.rawValue,
+                title: { L($0.rawValue) },
                 horizontalPadding: 10,
                 height: 24,
                 trackColor: WorkspaceStyle.surfaceRail,
@@ -408,7 +499,7 @@ struct OWNTaskBoardView: View {
             return OWNKanbanLane(
                 id: stage.rawValue,
                 stage: stage,
-                title: stage.title,
+                title: L(stage.title),
                 symbol: stage.symbol,
                 tint: stageTint(stage),
                 cards: laneTasks.map { buildCard($0, board: board) }
@@ -426,6 +517,7 @@ struct OWNTaskBoardView: View {
             },
             onQuickRun: { cardID in
                 guard let task = board.tasks.first(where: { $0.id == cardID }) else { return }
+                selectedTaskID = cardID
                 Task { await orchestrator.startTaskRun(task: task, boardModel: model) }
             },
             onQuickStop: { cardID in
@@ -441,7 +533,7 @@ struct OWNTaskBoardView: View {
     private func listProjection(_ board: OWNTaskBoardDocument, tasks: [Record]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             if tasks.isEmpty {
-                DSEmptyState("No tasks match", detail: "Create a task or split a goal with ⌘N.", symbol: "tray", layout: .inline)
+                DSEmptyState(L("No tasks match"), detail: L("Type a task in the command bar above or split a goal with ⌘N."), symbol: "tray", layout: .inline)
             } else {
                 ForEach(Stage.allCases) { stage in
                     let group = tasks.filter { effectiveStage($0) == stage }.sorted { $0.priority.sortRank < $1.priority.sortRank }
@@ -451,7 +543,7 @@ struct OWNTaskBoardView: View {
                                 Image(systemName: stage.symbol)
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(stageTint(stage))
-                                Text(stage.title)
+                                Text(L(stage.title))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(WorkspaceStyle.inkPrimary)
                                 Text("\(group.count)")
@@ -544,8 +636,7 @@ struct OWNTaskBoardView: View {
     private func buildCard(_ task: Record, board: OWNTaskBoardDocument) -> OWNKanbanLane.Card {
         let run = orchestrator.activeRun(for: task.id)
         let stage = effectiveStage(task)
-        let checkout = board.registry.links[task.id].flatMap { board.registry.checkouts[$0] }
-        let projectName = checkout.flatMap { board.registry.projects[$0.projectID]?.name }
+        let projectName = orchestrator.resolveRepoRoot(for: task, in: board)?.name
         let pendingDeps = orchestrator.pendingDependencyCount(task, in: board)
 
         let badge: String?
@@ -565,24 +656,24 @@ struct OWNTaskBoardView: View {
 
         let meta: String
         if let run {
-            meta = "\(run.provider.title) · \(run.isolationMode.label)"
+            meta = "\(run.provider.title) (\(L(run.phaseLabel)))"
         } else if stage == .done {
-            meta = task.completedBy.map { "Done by \(model.actorName($0))" } ?? "Done"
+            meta = task.completedBy.map { LF("Done by %@", model.actorName($0)) } ?? L("Done")
         } else if stage == .review {
-            meta = task.artifacts?.diffStat ?? "Awaiting your review"
+            meta = task.artifacts?.diffStat ?? L("Awaiting your review")
         } else if stage == .blocked {
-            meta = task.handoffNote ?? "Blocked"
+            meta = task.handoffNote.map { LD($0) } ?? L("Blocked")
         } else if pendingDeps > 0 {
-            meta = "Waiting on \(pendingDeps) \(pendingDeps == 1 ? "task" : "tasks")"
+            meta = LF("Waiting on %lld tasks", Int64(pendingDeps))
         } else if let last = task.sessions.last, let sum = last.summary, !sum.isEmpty {
-            meta = sum
+            meta = LD(sum)
         } else {
-            meta = task.targetProvider == "auto" ? "Ready for auto-dispatch" : "Target: \(task.targetProvider)"
+            meta = task.targetProvider == "auto" ? L("Ready for auto-dispatch") : "\(L("Target")): \(task.targetProvider)"
         }
 
         return OWNKanbanLane.Card(
             id: task.id,
-            title: task.title,
+            title: LD(task.title),
             meta: meta,
             stage: stage,
             priority: task.priority,

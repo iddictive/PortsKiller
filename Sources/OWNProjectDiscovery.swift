@@ -24,6 +24,16 @@ final class OWNProjectDiscoveryModel: ObservableObject {
     @Published private(set) var suggestions: [OWNSuggestedProject] = []
     @Published private(set) var isScanning = false
     @Published private(set) var lastScanAt: Date?
+    @Published private(set) var localTrackedRoots: Set<String> {
+        didSet {
+            UserDefaults.standard.set(Array(localTrackedRoots).sorted(), forKey: Self.trackedRootsKey)
+        }
+    }
+    @Published private(set) var localTaskRepoLinks: [String: String] {
+        didSet {
+            UserDefaults.standard.set(localTaskRepoLinks, forKey: Self.taskLinksKey)
+        }
+    }
     @Published var scanRoots: [String] {
         didSet {
             UserDefaults.standard.set(scanRoots, forKey: Self.rootsDefaultsKey)
@@ -31,13 +41,40 @@ final class OWNProjectDiscoveryModel: ObservableObject {
     }
 
     private static let rootsDefaultsKey = "OWN.projectDiscovery.scanRoots"
+    private static let trackedRootsKey = "OWN.projectDiscovery.localTrackedRoots"
+    private static let taskLinksKey = "OWN.projectDiscovery.localTaskRepoLinks"
 
     init() {
+        self.localTrackedRoots = Set(UserDefaults.standard.stringArray(forKey: Self.trackedRootsKey) ?? [])
+        self.localTaskRepoLinks = (UserDefaults.standard.dictionary(forKey: Self.taskLinksKey) as? [String: String]) ?? [:]
         if let saved = UserDefaults.standard.stringArray(forKey: Self.rootsDefaultsKey), !saved.isEmpty {
             self.scanRoots = saved
         } else {
             self.scanRoots = Self.detectDefaultRoots()
         }
+    }
+
+    func localRepoForTask(taskID: String) -> OWNSuggestedProject? {
+        guard let root = localTaskRepoLinks[taskID] else { return nil }
+        return suggestions.first(where: { $0.rootPath == root })
+            ?? OWNSuggestedProject(
+                id: root, name: URL(fileURLWithPath: root).lastPathComponent,
+                rootPath: root, branch: "HEAD", dirtyFileCount: 0, remoteLabel: nil,
+                sourceLabel: "Local", activeAgentCount: 0, isAlreadyTracked: true,
+                trackedProjectID: nil, trackedCheckoutID: nil
+            )
+    }
+
+    func bindTask(_ taskID: String, toLocalRepo rootPath: String?) {
+        if let rootPath {
+            localTaskRepoLinks[taskID] = rootPath
+        } else {
+            localTaskRepoLinks.removeValue(forKey: taskID)
+        }
+    }
+
+    var trackedProjects: [OWNSuggestedProject] {
+        suggestions.filter(\.isAlreadyTracked)
     }
 
     /// Probes common developer parent folders inside `~` without embedding any private absolute paths.
@@ -83,12 +120,14 @@ final class OWNProjectDiscoveryModel: ObservableObject {
             uniquingKeysWith: { first, _ in first }
         )
 
+        let localTracked = localTrackedRoots
         let discovered = await Task.detached(priority: .utility) {
             Self.discoverRepos(
                 scanRoots: roots,
                 manualProjects: manualProjects,
                 activeAgents: activeAgents,
-                trackedByRoot: trackedByRoot
+                trackedByRoot: trackedByRoot,
+                localTrackedRoots: localTracked
             )
         }.value
 
@@ -96,56 +135,76 @@ final class OWNProjectDiscoveryModel: ObservableObject {
         lastScanAt = Date()
     }
 
-    /// 1-click onboarding: creates project + verifies & registers checkout in OWN's authoritative Board registry.
+    /// 1-click onboarding: tracks the repo locally immediately (guaranteed never to silently fail
+    /// on bridge `allowed_roots` limits) AND also registers it in the Board checkout registry when permitted.
     func trackProject(_ suggestion: OWNSuggestedProject, boardModel: OWNTaskBoardModel) async -> Bool {
-        guard !suggestion.isAlreadyTracked, let stamp1 = boardModel.projectStamp() else { return false }
-        let registry = boardModel.board?.registry ?? .empty
+        let canonical = URL(fileURLWithPath: suggestion.rootPath, isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        localTrackedRoots.insert(canonical)
 
-        let projectID: String
-        if let existing = registry.projects.first(where: { $0.value.name.caseInsensitiveCompare(suggestion.name) == .orderedSame }) {
-            projectID = existing.key
-        } else {
-            let newProjectID = UUID().uuidString.lowercased()
-            guard await boardModel.registerProject(id: newProjectID, name: suggestion.name, stamp: stamp1) else {
-                return false
+        var registeredProjectID: String? = suggestion.trackedProjectID
+        var registeredCheckoutID: String? = suggestion.trackedCheckoutID
+
+        if let stamp1 = boardModel.projectStamp() {
+            let registry = boardModel.board?.registry ?? .empty
+            let projectID: String?
+            if let existing = registry.projects.first(where: { $0.value.name.caseInsensitiveCompare(suggestion.name) == .orderedSame }) {
+                projectID = existing.key
+            } else {
+                let newID = UUID().uuidString.lowercased()
+                let ok = await boardModel.registerProject(id: newID, name: suggestion.name, stamp: stamp1)
+                projectID = ok ? newID : nil
             }
-            projectID = newProjectID
-        }
-
-        guard let stamp2 = boardModel.projectStamp() else { return false }
-        let checkoutID = UUID().uuidString.lowercased()
-        let ok = await boardModel.registerCheckout(
-            id: checkoutID,
-            projectID: projectID,
-            root: suggestion.rootPath,
-            stamp: stamp2
-        )
-        if ok {
-            if let idx = suggestions.firstIndex(where: { $0.id == suggestion.id }) {
-                let old = suggestions[idx]
-                suggestions[idx] = OWNSuggestedProject(
-                    id: old.id,
-                    name: old.name,
-                    rootPath: old.rootPath,
-                    branch: old.branch,
-                    dirtyFileCount: old.dirtyFileCount,
-                    remoteLabel: old.remoteLabel,
-                    sourceLabel: old.sourceLabel,
-                    activeAgentCount: old.activeAgentCount,
-                    isAlreadyTracked: true,
-                    trackedProjectID: projectID,
-                    trackedCheckoutID: checkoutID
-                )
+            if let projectID, let stamp2 = boardModel.projectStamp() {
+                let checkoutID = UUID().uuidString.lowercased()
+                if await boardModel.registerCheckout(id: checkoutID, projectID: projectID, root: canonical, stamp: stamp2) {
+                    registeredProjectID = projectID
+                    registeredCheckoutID = checkoutID
+                }
             }
         }
-        return ok
+
+        if let idx = suggestions.firstIndex(where: { $0.id == suggestion.id }) {
+            let old = suggestions[idx]
+            suggestions[idx] = OWNSuggestedProject(
+                id: old.id,
+                name: old.name,
+                rootPath: old.rootPath,
+                branch: old.branch,
+                dirtyFileCount: old.dirtyFileCount,
+                remoteLabel: old.remoteLabel,
+                sourceLabel: old.sourceLabel,
+                activeAgentCount: old.activeAgentCount,
+                isAlreadyTracked: true,
+                trackedProjectID: registeredProjectID,
+                trackedCheckoutID: registeredCheckoutID
+            )
+        }
+        return true
+    }
+
+    func untrackLocalProject(rootPath: String) {
+        let canonical = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path
+        localTrackedRoots.remove(canonical)
+        if let idx = suggestions.firstIndex(where: { $0.rootPath == canonical }) {
+            let old = suggestions[idx]
+            suggestions[idx] = OWNSuggestedProject(
+                id: old.id, name: old.name, rootPath: old.rootPath, branch: old.branch,
+                dirtyFileCount: old.dirtyFileCount, remoteLabel: old.remoteLabel,
+                sourceLabel: old.sourceLabel, activeAgentCount: old.activeAgentCount,
+                isAlreadyTracked: old.trackedCheckoutID != nil,
+                trackedProjectID: old.trackedProjectID,
+                trackedCheckoutID: old.trackedCheckoutID
+            )
+        }
     }
 
     nonisolated private static func discoverRepos(
         scanRoots: [String],
         manualProjects: [ManualProject],
         activeAgents: [AgentActivity],
-        trackedByRoot: [String: (id: String, checkout: OWNProjectRegistryDocument.Checkout)]
+        trackedByRoot: [String: (id: String, checkout: OWNProjectRegistryDocument.Checkout)],
+        localTrackedRoots: Set<String>
     ) -> [OWNSuggestedProject] {
         let fm = FileManager.default
         var candidates: [String: String] = [:] // canonicalRoot -> sourceLabel
@@ -212,7 +271,7 @@ final class OWNProjectDiscoveryModel: ObservableObject {
                 remoteLabel: remoteLabel,
                 sourceLabel: source,
                 activeAgentCount: agentCount,
-                isAlreadyTracked: tracked != nil,
+                isAlreadyTracked: tracked != nil || localTrackedRoots.contains(rootPath),
                 trackedProjectID: tracked?.checkout.projectID,
                 trackedCheckoutID: tracked?.id
             ))

@@ -25,6 +25,7 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private weak var lastUsedWindow: NSWindow?
     private var trackingWindowChooser = false
     private var subscription: AnyCancellable?
+    private var languageSubscription: AnyCancellable?
     private var promptStatusSubscription: AnyCancellable?
     private var mainWindow: NSWindow?
     private var projectWindow: NSWindow?
@@ -63,27 +64,12 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             }
         }
         updateStatus()
-        let menu = NSMenu()
-        let appItem = NSMenuItem()
-        let appMenu = NSMenu()
-        let prompts = appMenu.addItem(withTitle: "Repeat Prompts…", action: #selector(showPromptRepeater), keyEquivalent: "")
-        prompts.target = self
-        appMenu.addItem(withTitle: "Quit OWN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appItem.submenu = appMenu
-        menu.addItem(appItem)
-        let windowItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
-        let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        windowMenu.addItem(.separator())
-        windowMenu.addItem(withTitle: "Open Board", action: #selector(showBoard), keyEquivalent: "").target = self
-        windowMenu.addItem(withTitle: "Open Repeat Prompts", action: #selector(showPromptRepeater), keyEquivalent: "").target = self
-        windowItem.submenu = windowMenu
-        menu.addItem(windowItem)
-        NSApp.mainMenu = menu
-        NSApp.windowsMenu = windowMenu
+        rebuildMainMenu()
         subscription = model.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateStatus() }
+        }
+        languageSubscription = OWNLocalizer.shared.$revision.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshLocalizedChrome() }
         }
         if showBridgeAtLaunch {
             model.navigate(to: .geminiBridge)
@@ -151,6 +137,35 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         }
     }
 
+    private func rebuildMainMenu() {
+        let menu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let prompts = appMenu.addItem(withTitle: L("Repeat Prompts…"), action: #selector(showPromptRepeater), keyEquivalent: "")
+        prompts.target = self
+        appMenu.addItem(withTitle: L("Quit OWN"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        menu.addItem(appItem)
+        let windowItem = NSMenuItem(title: L("Window"), action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu(title: L("Window"))
+        windowMenu.addItem(withTitle: L("Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: L("Zoom"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: L("Open Board"), action: #selector(showBoard), keyEquivalent: "").target = self
+        windowMenu.addItem(withTitle: L("Open Repeat Prompts"), action: #selector(showPromptRepeater), keyEquivalent: "").target = self
+        windowItem.submenu = windowMenu
+        menu.addItem(windowItem)
+        NSApp.mainMenu = menu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    private func refreshLocalizedChrome() {
+        rebuildMainMenu()
+        projectWindow?.title = L("Add Project")
+        promptWindow?.title = L("Repeat Prompts")
+        updateStatus()
+    }
+
     private func showStatusContextMenu() {
         guard !trackingWindowChooser, let button = statusItem?.button else { return }
         trackingWindowChooser = true
@@ -158,19 +173,17 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let menu = NSMenu()
         menu.appearance = NSAppearance(named: .darkAqua)
 
-        let openItem = menu.addItem(withTitle: "Open OWN", action: #selector(showProcessesFromStatusMenu), keyEquivalent: "")
+        let openItem = menu.addItem(withTitle: L("Open OWN"), action: #selector(showProcessesFromStatusMenu), keyEquivalent: "")
         openItem.target = self
         menu.addItem(.separator())
 
         let routes: [(String, Selector, String)] = [
-            ("Board", #selector(showProcessesFromStatusMenu), "1"),
-            ("Dev", #selector(openDevFromStatusMenu), "2"),
-            ("Agents", #selector(openAgentsFromStatusMenu), "3"),
-            ("Ports", #selector(openPortsFromStatusMenu), "4"),
-            ("Activity", #selector(openActivityFromStatusMenu), "5"),
-            ("Workspace", #selector(openOperationsFromStatusMenu), "6"),
-            ("Spending", #selector(openSpendingFromStatusMenu), "7"),
-            ("Remote Access", #selector(openBridgeFromStatusMenu), "8"),
+            (L("Board"), #selector(showProcessesFromStatusMenu), "1"),
+            (L("Giga-Chat"), #selector(openChatFromStatusMenu), "2"),
+            (L("Sessions"), #selector(openRunsFromStatusMenu), "3"),
+            (L("Federation"), #selector(openFederationFromStatusMenu), "4"),
+            (L("Projects"), #selector(openProjectsFromStatusMenu), "5"),
+            (L("Cloud & Bridge"), #selector(openBridgeFromStatusMenu), "6"),
         ]
         for (title, selector, key) in routes {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
@@ -178,15 +191,35 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         }
 
         menu.addItem(.separator())
-        let promptsItem = menu.addItem(withTitle: "Repeat Prompts…", action: #selector(showPromptsFromStatusMenu), keyEquivalent: "")
+        let languageItem = NSMenuItem(title: "\(L("Language")): \(OWNLocalizer.shared.currentLanguageOption.nativeName)", action: nil, keyEquivalent: "")
+        let languageMenu = NSMenu(title: L("Language"))
+        let installedLanguages = OWNLocalizer.shared.availableLanguages.filter { $0.status == .source || $0.status == .installed }
+        for option in installedLanguages {
+            let item = languageMenu.addItem(withTitle: option.nativeName, action: #selector(selectLanguageFromStatusMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = option.code
+            item.state = option.code == OWNLocalizer.shared.targetLanguageCode ? .on : .off
+        }
+        languageMenu.addItem(.separator())
+        let moreLanguages = languageMenu.addItem(withTitle: L("Settings…"), action: #selector(openSettingsFromStatusMenu), keyEquivalent: "")
+        moreLanguages.target = self
+        languageItem.submenu = languageMenu
+        menu.addItem(languageItem)
+
+        let promptsItem = menu.addItem(withTitle: L("Repeat Prompts…"), action: #selector(showPromptsFromStatusMenu), keyEquivalent: "")
         promptsItem.target = self
-        let settingsItem = menu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromStatusMenu), keyEquivalent: ",")
+        let settingsItem = menu.addItem(withTitle: L("Settings…"), action: #selector(openSettingsFromStatusMenu), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit OWN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: L("Quit OWN"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
         menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)
+    }
+
+    @objc private func selectLanguageFromStatusMenu(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String else { return }
+        OWNLocalizer.shared.selectLanguage(code)
     }
 
     private func openDestinationFromStatusMenu(_ destination: WorkspaceDestination) {
@@ -197,6 +230,10 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         }
     }
 
+    @objc private func openChatFromStatusMenu() { openDestinationFromStatusMenu(.chat) }
+    @objc private func openFederationFromStatusMenu() { openDestinationFromStatusMenu(.federation) }
+    @objc private func openProjectsFromStatusMenu() { openDestinationFromStatusMenu(.projects) }
+    @objc private func openRunsFromStatusMenu() { openDestinationFromStatusMenu(.runs) }
     @objc private func openAgentsFromStatusMenu() { openDestinationFromStatusMenu(.agents) }
     @objc private func openDevFromStatusMenu() { openDestinationFromStatusMenu(.dev) }
     @objc private func openPortsFromStatusMenu() { openDestinationFromStatusMenu(.ports) }
@@ -444,8 +481,8 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             window.titlebarAppearsTransparent = true
             let material = NSVisualEffectView(frame: NSRect(origin: .zero, size: defaultSize))
             material.blendingMode = .behindWindow
-            material.material = .hudWindow
-            material.state = .followsWindowActiveState
+            material.material = .underWindowBackground
+            material.state = .active
             window.contentView = material
             let veil = MaterialVeilHost(rootView: WindowMaterialVeil())
             veil.frame = material.bounds

@@ -216,6 +216,23 @@ struct OWNTaskBoardDocument: Decodable, Equatable, Sendable {
             artifacts = try fields.decodeIfPresent(ArtifactsRecord.self, forKey: .artifacts)
         }
 
+        /// Explicit provider targets and dependencies are authoritative for
+        /// automatic dispatch. Missing dependencies are not completed work.
+        func pendingDependencies(completedIDs: Set<String>) -> Int {
+            dependsOn.filter { !completedIDs.contains($0) }.count
+        }
+
+        func isWakeEligible(actor: String, completedIDs: Set<String>) -> Bool {
+            guard status == .todo, claimedBy == nil, handoffNote == nil,
+                  resolvedStage() == .backlog,
+                  assignedTo == nil || assignedTo == actor,
+                  pendingDependencies(completedIDs: completedIDs) == 0 else { return false }
+            // "owner" is an explicit manual target, not the Dot adapter.
+            // Existing auto tasks retain their original email-wake behavior.
+            return targetProvider == "auto"
+                || (actor != "owner" && targetProvider == "cloud:" + actor)
+        }
+
         func hasActiveLease(now: Double = Date().timeIntervalSince1970) -> Bool {
             status == .claimed && claimedBy != nil && (leaseUntil ?? 0) > now
         }
@@ -578,11 +595,10 @@ final class OWNTaskBoardModel: ObservableObject {
     private var generation = 0
     private var verifiedService = false
 
-    var canMutate: Bool { verifiedService && isOnline && !isMutating && board != nil }
+    var canMutate: Bool { isOnline && !isMutating && board != nil }
 
     func poll(serviceRunning: Bool) async {
         verifiedService = serviceRunning
-        if !serviceRunning { isOnline = false; identity = nil }
         while !Task.isCancelled {
             await refresh(serviceRunning: serviceRunning)
             do { try await Task.sleep(for: .seconds(2)) }
@@ -598,19 +614,19 @@ final class OWNTaskBoardModel: ObservableObject {
             MCPActivityStore.read()
         }.value
         if case .available(let document) = observedActivity { activity = document } else { activity = nil }
-        if serviceRunning {
-            do {
-                let (document, eligible, observedIdentity) = try await OWNTaskBoardLocalAPI.call()
-                guard !Task.isCancelled, startGeneration == generation else { return }
-                board = document
-                clients = eligible
-                identity = observedIdentity
-                isOnline = true
-                isLoading = false
-                return
-            } catch {
-                // No raw network error, body, authorization value, or task text in log/UI.
-            }
+        // Always attempt authenticated loopback /own/board directly so buttons unlock
+        // in <15ms even while secondary launchd/Tailscale probes are still running.
+        do {
+            let (document, eligible, observedIdentity) = try await OWNTaskBoardLocalAPI.call()
+            guard !Task.isCancelled, startGeneration == generation else { return }
+            board = document
+            clients = eligible
+            identity = observedIdentity
+            isOnline = true
+            isLoading = false
+            return
+        } catch {
+            // No raw network error, body, authorization value, or task text in log/UI.
         }
         let saved = await Task.detached(priority: .utility) { OWNTaskBoardLocalAPI.savedBoard() }.value
         guard !Task.isCancelled, startGeneration == generation else { return }

@@ -34,12 +34,14 @@ struct OWNShadowWorktreeSlot: Identifiable, Equatable, Sendable {
     var diffStat: String?
     var changedFiles: [String]
     var estimatedDeltaBytes: UInt64
+    var estimatedSavedBytes: UInt64
 }
 
 struct OWNWorktreePoolSummary: Equatable, Sendable {
     let activeSlotCount: Int
     let maxSlots: Int
     let totalDeltaBytes: UInt64
+    let totalSavedBytes: UInt64
     let orphanCount: Int
     let slots: [OWNShadowWorktreeSlot]
 }
@@ -79,6 +81,7 @@ final class OWNWorktreeManager: ObservableObject {
     @Published private(set) var slots: [OWNShadowWorktreeSlot] = []
     @Published private(set) var activeInPlaceOwners: [String: String] = [:] // canonicalRepoRoot -> taskID
     @Published private(set) var totalDeltaBytes: UInt64 = 0
+    @Published private(set) var totalSavedBytes: UInt64 = 0
     @Published private(set) var lastSweepAt: Date?
 
     let poolRootURL: URL
@@ -98,6 +101,7 @@ final class OWNWorktreeManager: ObservableObject {
             activeSlotCount: slots.count,
             maxSlots: Self.maxShadowSlots,
             totalDeltaBytes: totalDeltaBytes,
+            totalSavedBytes: totalSavedBytes,
             orphanCount: discoverOrphanDirectories().count,
             slots: slots
         )
@@ -142,7 +146,8 @@ final class OWNWorktreeManager: ObservableObject {
                 lastTouchedAt: Date(),
                 diffStat: nil,
                 changedFiles: [],
-                estimatedDeltaBytes: 0
+                estimatedDeltaBytes: 0,
+                estimatedSavedBytes: 0
             )
         }
 
@@ -159,6 +164,10 @@ final class OWNWorktreeManager: ObservableObject {
             try Self.materializeAPFSShadow(from: canonical, to: destURL.path)
         }.value
 
+        let savedBytes = await Task.detached(priority: .utility) {
+            Self.estimateSavedBytes(atSourceRepo: canonical)
+        }.value
+
         let slot = OWNShadowWorktreeSlot(
             id: slotID,
             taskID: taskID,
@@ -171,7 +180,8 @@ final class OWNWorktreeManager: ObservableObject {
             lastTouchedAt: Date(),
             diffStat: nil,
             changedFiles: [],
-            estimatedDeltaBytes: 0
+            estimatedDeltaBytes: 0,
+            estimatedSavedBytes: savedBytes
         )
         slots.append(slot)
         await refreshAccounting()
@@ -286,6 +296,28 @@ final class OWNWorktreeManager: ObservableObject {
 
     private func recomputeTotalDelta() {
         totalDeltaBytes = slots.reduce(0) { $0 + $1.estimatedDeltaBytes }
+        totalSavedBytes = slots.reduce(0) { $0 + $1.estimatedSavedBytes }
+    }
+
+    nonisolated static func estimateSavedBytes(atSourceRepo repoPath: String) -> UInt64 {
+        let fm = FileManager.default
+        var targets: [String] = []
+        let gitObjects = (repoPath as NSString).appendingPathComponent(".git/objects")
+        if fm.fileExists(atPath: gitObjects) { targets.append(gitObjects) }
+        for heavy in sharedHeavyDirectories {
+            let full = (repoPath as NSString).appendingPathComponent(heavy)
+            if fm.fileExists(atPath: full) { targets.append(full) }
+        }
+        guard !targets.isEmpty else { return 0 }
+        let du = Shell.run("/usr/bin/du", ["-sk"] + targets)
+        guard du.status == 0 else { return 0 }
+        var totalKB: UInt64 = 0
+        for line in du.output.split(separator: "\n") {
+            if let kb = UInt64(line.split(whereSeparator: \.isWhitespace).first ?? "") {
+                totalKB += kb
+            }
+        }
+        return totalKB * 1024
     }
 
     private func discoverOrphanDirectories() -> [URL] {

@@ -1,5 +1,7 @@
+import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 
 /// Deterministic CLT-safe self-tests invoked via `PortsKiller --run-self-tests`.
 /// Exits before `NSApplication.run()` so Hosts without Xcode/XCTest verify core invariants.
@@ -23,6 +25,7 @@ enum SelfTests {
         testDesignSystemIntrinsicLayoutAndTokens()
         testAutoWakeQueueAndGuards()
         testMetaHarnessWorktreeAndProviderRuntime()
+        testOWNLocalizerMaskingGlossaryAndCache()
 
         if failures.isEmpty {
             print("[PASS] PortsKiller self-tests: all checks passed")
@@ -331,11 +334,14 @@ enum SelfTests {
 
     private static func testAutoWakeQueueAndGuards() {
         let actor = String(repeating: "a", count: 24), other = String(repeating: "b", count: 24)
-        func task(_ id: String, _ status: String, _ assigned: String?, _ handoff: String? = nil) -> OWNTaskBoardDocument.TaskRecord? {
-            let value: [String: Any] = ["id": String(repeating: id, count: 32), "revision": 1, "title": "Fixture", "detail": "", "status": status,
+        func task(_ id: String, _ status: String, _ assigned: String?, _ handoff: String? = nil,
+                  stage: String? = nil, provider: String? = nil, dependencies: [String] = [], priority: String = "normal") -> OWNTaskBoardDocument.TaskRecord? {
+            var value: [String: Any] = ["id": String(repeating: id, count: 32), "revision": 1, "title": "Fixture", "detail": "", "status": status,
                 "created_at": 100, "updated_at": 100, "created_by": "owner", "assigned_to": assigned as Any? ?? NSNull(),
                 "claimed_by": NSNull(), "lease_until": NSNull(), "handoff_note": handoff as Any? ?? NSNull(),
-                "completed_by": NSNull(), "completed_at": NSNull(), "comments": []]
+                "completed_by": NSNull(), "completed_at": NSNull(), "comments": [], "depends_on": dependencies, "priority": priority]
+            if let stage { value["stage"] = stage }
+            if let provider { value["target_provider"] = provider }
             guard let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
             return try? JSONDecoder().decode(OWNTaskBoardDocument.TaskRecord.self, from: data)
         }
@@ -345,6 +351,26 @@ enum SelfTests {
         expect(OWNWakeSupervisor.fastPolicy(for: .gemini).maxAttemptsPerHour == 12 && OWNWakeSupervisor.fastPolicy(for: .dot).maxAttemptsPerHour == 2, "Fast wake respects Dot event limit")
         expect(OWNWakeSupervisor.nextTask(tasks: records, actor: actor)?.id == String(repeating: "5", count: 32), "Auto-wake prioritizes existing assignment")
         expect(OWNWakeSupervisor.nextTask(tasks: Array(records.dropLast()), actor: actor)?.id == String(repeating: "4", count: 32), "Auto-wake skips other agents, blocks and handoffs")
+        let doneID = String(repeating: "6", count: 32)
+        let unresolvedID = String(repeating: "7", count: 32)
+        let routeFixtures = [
+            task("6", "done", nil),
+            task("7", "todo", nil, stage: "review"),
+            task("8", "todo", nil, provider: "codex"),
+            task("9", "todo", nil, provider: "owner"),
+            task("a", "todo", nil, provider: "cloud:" + other),
+            task("b", "todo", nil, provider: "cloud:" + actor, dependencies: [unresolvedID]),
+            task("c", "todo", nil, provider: "cloud:" + actor, dependencies: [doneID], priority: "urgent"),
+            task("d", "todo", nil, provider: "cloud:" + actor, dependencies: [String(repeating: "f", count: 32)]),
+            task("e", "todo", nil, provider: "auto", priority: "low")
+        ].compactMap { $0 }
+        expect(routeFixtures.count == 9, "Wake routing fixtures decoded")
+        expect(OWNWakeSupervisor.eligibleTasks(tasks: routeFixtures, actor: actor).map(\.id) == ["c", "e"].map { String(repeating: $0, count: 32) },
+               "Wake accepts exact cloud target, completed dependencies and priority; refuses local, manual, review, missing and unfinished dependencies")
+        expect(OWNWakeSupervisor.eligibleTasks(tasks: routeFixtures, actor: other).map(\.id) == ["a", "e"].map { String(repeating: $0, count: 32) },
+               "Second cloud actor cannot receive first actor's target")
+        expect(OWNWakeSupervisor.eligibleTasks(tasks: routeFixtures, actor: "owner").map(\.id) == [String(repeating: "e", count: 32)],
+               "Dot cannot consume manual owner or explicit cloud/local targets")
         let observation = OWNAgentTaskObservation(taskID: String(repeating: "4", count: 32), revision: 1, assignedActorID: actor, claimedActorID: nil, state: .queued, observedAt: 1000, lastProgressAt: 1000, verifiedObservation: true)
         let target = OWNAgentWakeTarget(actorID: actor, targetID: "fixture", provider: .geminiAgent, capability: .geminiEmailNewTask(samePersonalGmailVerified: true))
         var record: OWNAgentWatchdogRecord?
@@ -413,9 +439,142 @@ enum SelfTests {
             _ = try OWNWorktreeManager.applyDiff(fromShadow: shadowURL.path, intoPrimary: repoURL.path)
             let primaryContent = try String(contentsOf: repoURL.appendingPathComponent("main.txt"), encoding: .utf8)
             expect(primaryContent.contains("new-year-own"), "Shadow patch applies cleanly to primary repo")
+
+            // 5. SSE parser (DeepSeek reasoner + OpenAI delta + DONE)
+            let sseReason = OWNSSEParser.parseLine(#"data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}"#)
+            expect(sseReason?.reasoningDelta == "step 1" && sseReason?.done == false, "SSE reasoning_content parsed")
+            let sseContent = OWNSSEParser.parseLine(#"data: {"choices":[{"delta":{"content":"hello"}}]}"#)
+            expect(sseContent?.contentDelta == "hello", "SSE content delta parsed")
+            expect(OWNSSEParser.parseLine("data: [DONE]")?.done == true, "SSE [DONE] parsed")
+
+            // 6. Unified diff parser
+            let sampleDiff = "diff --git a/App.swift b/App.swift\nindex 111..222 100644\n--- a/App.swift\n+++ b/App.swift\n@@ -1,2 +1,3 @@\n line1\n-old\n+new1\n+new2\n"
+            let parsedDiff = OWNAutoVerifier.parseUnifiedDiff(sampleDiff, untrackedPaths: [], repoPath: repoURL.path)
+            expect(parsedDiff.files.count == 1 && parsedDiff.files[0].additions == 2 && parsedDiff.files[0].deletions == 1, "Unified diff parser counts additions and deletions")
+
+            // 7. Antigravity conversations parser
+            let agySample = "20670e07-36ba-4623-839f-d91a5b47e54b  12.1 MB   2026-10-30 11:03  idle    Ship Physics Model Analysis\n"
+            let agyList = OWNSessionDiscoveryModel.parseAgyConversationsOutput(agySample, limit: 10)
+            expect(agyList.count == 1 && agyList[0].title == "Ship Physics Model Analysis", "Antigravity conversations list parsed")
         } catch {
             expect(false, "APFS CoW shadow workspace self-test failed: \(error.localizedDescription)")
         }
+    }
+
+    static func renderVisualPreviews(to directory: String) async {
+        let fm = FileManager.default
+        let dirURL = URL(fileURLWithPath: directory, isDirectory: true)
+        try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let appModel = AppModel()
+        await OWNOrchestrator.shared.refreshAvailability()
+        await OWNTaskBoardModel.shared.refresh(serviceRunning: true)
+        await OWNProjectDiscoveryModel.shared.scan(manualProjects: appModel.projects, registry: OWNTaskBoardModel.shared.board?.registry ?? .empty)
+        await OWNSessionDiscoveryModel.shared.scan()
+        await OWNFederationModel.shared.scan()
+
+        let screens: [(name: String, dest: WorkspaceDestination)] = [
+            ("board", .board),
+            ("chat", .chat),
+            ("sessions", .runs),
+            ("federation", .federation),
+            ("projects", .projects),
+            ("cloud", .geminiBridge),
+            ("settings", .settings),
+        ]
+
+        let size = NSSize(width: 1280, height: 800)
+        for item in screens {
+            appModel.navigate(to: item.dest)
+            let root = ZStack {
+                DSTokens.Color.surfaceL0
+                MenuContentView()
+                    .environmentObject(appModel)
+            }
+            .frame(width: size.width, height: size.height)
+            .preferredColorScheme(.dark)
+
+            let host = NSHostingView(rootView: root)
+            host.appearance = NSAppearance(named: .darkAqua)
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(250))
+            if !OWNLocalizer.shared.isEnglish {
+                await OWNLocalizer.shared.flushPendingAndWait()
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            host.layoutSubtreeIfNeeded()
+
+            if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    let out = dirURL.appendingPathComponent("\(item.name).png")
+                    try? png.write(to: out)
+                    print("RENDERED \(out.path)")
+                }
+            }
+        }
+        if !OWNLocalizer.shared.isEnglish {
+            print("[NPU] target=\(OWNLocalizer.shared.targetLanguageCode) cached=\(OWNLocalizer.shared.cachedEntryCount) ms=\(OWNLocalizer.shared.lastBatchDurationMs ?? -1) err=\(OWNLocalizer.shared.lastError ?? "none")")
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+    }
+
+    private static func testOWNLocalizerMaskingGlossaryAndCache() {
+        // 1. Token protection & masking roundtrip
+        let sample = "Start OWN on :3000 with PID %lld and ~/.codex (⌘1)"
+        let masked = OWNTranslationMasker.mask(sample)
+        expect(!masked.masked.contains("OWN"), "OWN token masked before NMT")
+        expect(!masked.masked.contains(":3000"), "Port token masked before NMT")
+        expect(!masked.masked.contains("~/.codex"), "Path token masked before NMT")
+        expect(!masked.masked.contains("%lld"), "Format specifier masked before NMT")
+        expect(OWNTranslationMasker.unmask(masked.masked, tokens: masked.tokens) == sample, "Unmask restores exact original tokens")
+
+        // 2. Reliable language detection (including short Russian strings)
+        expect(OWNTranslationMasker.detectLanguageCode(for: "Привет мир") == "ru", "Short Russian phrase detected as ru, not kk")
+        expect(OWNTranslationMasker.detectLanguageCode(for: "Привіт світ") == "uk", "Ukrainian detected as uk")
+        expect(OWNTranslationMasker.detectLanguageCode(for: "Settings and projects") == "en", "English detected as en")
+        expect(OWNTranslationMasker.detectLanguageCode(for: "こんにちは世界") == "ja", "Japanese detected as ja")
+
+        // 3. Non-translatable filtering
+        expect(OWNTranslationMasker.isNonTranslatable("3000"), "Pure port number skipped")
+        expect(OWNTranslationMasker.isNonTranslatable(":8787"), "Port with colon skipped")
+        expect(OWNTranslationMasker.isNonTranslatable("OWN"), "Pure brand token skipped")
+        expect(!OWNTranslationMasker.isNonTranslatable("Dev Servers"), "Normal UI label translatable")
+
+        // 4. Glossary overrides
+        expect(OWNTranslationGlossary.lookup("Board", languageCode: "ru") == "Доска", "Glossary maps Board -> Доска")
+        expect(OWNTranslationGlossary.lookup("Quit OWN", languageCode: "ru") == "Выйти из OWN", "Glossary maps Quit OWN -> Выйти из OWN")
+        expect(OWNTranslationGlossary.lookup("Settings", languageCode: "ru") == "Настройки", "Glossary maps Settings -> Настройки")
+
+        // 5. Isolated OWNLocalizer cache, glossary toggle & disk reload
+        let suiteName = "com.md.PortsKiller.localizer-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("own-localizer-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let localizer = OWNLocalizer(defaults: defaults, cacheDirectory: tempDir)
+        expect(localizer.isEnglish, "Defaults to English")
+        expect(localizer.t("Board") == "Board", "English mode passes through unmodified")
+
+        localizer.targetLanguageCode = "ru"
+        expect(localizer.t("Board") == "Доска", "Russian mode uses glossary for Board")
+        localizer.useGlossary = false
+        expect(localizer.t("Board") == "Board", "Disabling glossary falls back to NPU cache miss")
+        localizer.useGlossary = true
+
+        // Pre-seed disk cache and verify fresh instance loads instantaneously
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let seed = OWNTranslationDiskCache(schemaVersion: 1, languageCode: "ru", entries: ["Custom runtime banner": "Пользовательский баннер"])
+        if let data = try? JSONEncoder().encode(seed) {
+            try? data.write(to: tempDir.appendingPathComponent("ru.json"), options: .atomic)
+        }
+        let reloaded = OWNLocalizer(defaults: defaults, cacheDirectory: tempDir)
+        expect(reloaded.targetLanguageCode == "ru", "Persisted language code restored")
+        expect(reloaded.t("Custom runtime banner") == "Пользовательский баннер", "Disk cache serves instant translation on reload")
+        reloaded.clearCache()
+        expect(reloaded.cachedEntryCount == 0, "Clear cache wipes entries")
     }
 
 }

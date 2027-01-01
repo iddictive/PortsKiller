@@ -11,6 +11,7 @@ struct OWNCloudHubView: View {
     @ObservedObject var boardModel: OWNTaskBoardModel
     @ObservedObject private var wakeSupervisor = OWNWakeSupervisor.shared
     @ObservedObject private var wakeRoutes = OWNWakeRouteRegistry.shared
+    @ObservedObject private var localizer = OWNLocalizer.shared
 
     @CloudHubState private var showConnect = false
     @CloudHubState private var showWake = false
@@ -33,7 +34,7 @@ struct OWNCloudHubView: View {
             hostStatusCard
             cloudAgentsCard
 
-            DisclosureGroup("Pair or connect cloud agent", isExpanded: $showConnect) {
+            DisclosureGroup(L("Pair or connect cloud agent"), isExpanded: $showConnect) {
                 VStack(alignment: .leading, spacing: 12) {
                     OWNDevicePairingView(serviceRunning: serviceRunning) {
                         showAdvancedBridge = true
@@ -45,13 +46,13 @@ struct OWNCloudHubView: View {
             }
             .modifier(CloudDisclosureStyle())
 
-            DisclosureGroup("Auto-wake & Gmail routing", isExpanded: $showWake) {
+            DisclosureGroup(L("Auto-wake & Gmail routing"), isExpanded: $showWake) {
                 OWNWakeProfilesView(boardModel: boardModel)
                     .padding(.top, 10)
             }
             .modifier(CloudDisclosureStyle())
 
-            DisclosureGroup("Computer Use & OS permissions", isExpanded: $showComputerUse) {
+            DisclosureGroup(L("Computer Use & OS permissions"), isExpanded: $showComputerUse) {
                 VStack(alignment: .leading, spacing: 12) {
                     OWNComputerUsePermissionWizard()
                     WorkspaceSeparator()
@@ -61,7 +62,7 @@ struct OWNCloudHubView: View {
             }
             .modifier(CloudDisclosureStyle())
 
-            DisclosureGroup("Bridge settings & raw activity", isExpanded: $showAdvancedBridge) {
+            DisclosureGroup(L("Bridge settings & raw activity"), isExpanded: $showAdvancedBridge) {
                 VStack(alignment: .leading, spacing: 12) {
                     OWNClientPermissionsView(serviceRunning: serviceRunning) {
                         Task { await boardModel.refresh(serviceRunning: serviceRunning) }
@@ -97,10 +98,10 @@ struct OWNCloudHubView: View {
             WorkspaceIconSlot(symbol: "antenna.radiowaves.left.and.right", size: 34, iconSize: 15, tint: color)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text("Local MCP Host")
+                    Text(L("Local MCP Host"))
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(WorkspaceStyle.ink)
-                    Text(statusTitle)
+                    Text(L(statusTitle))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(color)
                 }
@@ -146,7 +147,9 @@ struct OWNCloudHubView: View {
     // MARK: - Unified Cloud Agents Table
 
     private var cloudAgentsCard: some View {
-        let clients = boardModel.clients
+        let clients = boardModel.clients.filter {
+            $0.name != "Local bridge smoke" && $0.name != "HTTPS bridge smoke"
+        }
         let invited = Set(board?.clientAliases ?? [])
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {

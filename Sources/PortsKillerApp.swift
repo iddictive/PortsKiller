@@ -65,6 +65,20 @@ enum PortsKillerMain {
             SelfTests.runAllAndExit()
         }
 
+        if let idx = CommandLine.arguments.firstIndex(of: "--render-preview"),
+           CommandLine.arguments.indices.contains(idx + 1) {
+            let outDir = CommandLine.arguments[idx + 1]
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            app.appearance = NSAppearance(named: .darkAqua)
+            Task { @MainActor in
+                await SelfTests.renderVisualPreviews(to: outDir)
+                exit(0)
+            }
+            RunLoop.main.run()
+            exit(1)
+        }
+
         if CommandLine.arguments.contains("--scan-graph") {
             let listeners = ProcessScanner().scan(manualProjects: ProjectStore().load(), mode: .all)
             let resources = SystemResourceMonitor().sample()
