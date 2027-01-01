@@ -2,12 +2,13 @@ import Combine
 import Foundation
 
 enum OWNWakeProvider: String, Codable, CaseIterable, Identifiable, Sendable {
-    case gemini, dot, managedCLI, scheduled
+    case gemini, geminiInboxMonitor, dot, managedCLI, scheduled
 
     var id: Self { self }
     var title: String {
         switch self {
-        case .gemini: "Gemini Agent"
+        case .gemini: "Gemini · new task email"
+        case .geminiInboxMonitor: "Gemini · Gmail monitor"
         case .dot: "Dot Agent"
         case .managedCLI: "Managed CLI"
         case .scheduled: "Schedule"
@@ -15,20 +16,22 @@ enum OWNWakeProvider: String, Codable, CaseIterable, Identifiable, Sendable {
     }
     var symbol: String {
         switch self {
-        case .gemini, .dot: "envelope"
+        case .gemini, .geminiInboxMonitor, .dot: "envelope"
         case .managedCLI: "terminal"
         case .scheduled: "clock"
         }
     }
-    var usesEmail: Bool { self == .gemini || self == .dot }
+    var isGemini: Bool { self == .gemini || self == .geminiInboxMonitor }
+    var usesEmail: Bool { isGemini || self == .dot }
     var setupStatus: String {
         switch self {
-        case .gemini, .dot: "Transport unverified"
+        case .gemini, .geminiInboxMonitor, .dot: "Transport unverified"
         case .managedCLI: "CLI integration not configured"
         case .scheduled: "Scheduler not configured"
         }
     }
     static let geminiRecipient = "gemini@google.com"
+    static let geminiMonitorSubject = "[OWN-AGENT-WAKE]"
 }
 
 /// Owner-entered routing metadata only. An address does not prove ownership.
@@ -116,6 +119,10 @@ final class OWNWakeProfilesModel: ObservableObject {
             guard let sender = validatedEmail(sender), sender.lowercased().hasSuffix("@gmail.com"),
                   recipient.isEmpty || recipient == OWNWakeProvider.geminiRecipient else { return nil }
             return .init(id: id, name: name, provider: provider, sender: sender, recipient: OWNWakeProvider.geminiRecipient)
+        case .geminiInboxMonitor:
+            guard let sender = validatedEmail(sender), sender.lowercased().hasSuffix("@gmail.com"),
+                  recipient.isEmpty || validatedEmail(recipient)?.caseInsensitiveCompare(sender) == .orderedSame else { return nil }
+            return .init(id: id, name: name, provider: provider, sender: sender, recipient: sender)
         case .dot:
             guard let sender = validatedEmail(sender), let recipient = validatedEmail(recipient),
                   sender.caseInsensitiveCompare(recipient) != .orderedSame else { return nil }
@@ -133,7 +140,7 @@ final class OWNWakeProfilesModel: ObservableObject {
         guard isWritable else { return false }
         guard let profile = Self.candidate(id: id ?? UUID(), name: name, provider: provider,
                                            sender: sender, recipient: recipient) else {
-            notice = provider == .gemini
+            notice = provider.isGemini
                 ? "Enter a profile name and your personal Gmail address."
                 : provider == .dot
                     ? "Enter a profile name and two distinct email addresses."
@@ -148,6 +155,10 @@ final class OWNWakeProfilesModel: ObservableObject {
         if let id {
             guard let index = profiles.firstIndex(where: { $0.id == id }) else {
                 notice = "The profile no longer exists."
+                return false
+            }
+            if next[index].provider != provider && next[index].provider.isGemini && provider.isGemini {
+                notice = "Create a separate Gemini profile for a different transport."
                 return false
             }
             next[index] = profile

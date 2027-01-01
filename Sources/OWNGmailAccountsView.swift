@@ -8,6 +8,8 @@ private typealias GmailState<Value> = SwiftUI.State<Value>
 struct OWNGmailAccountsView: View {
     @ObservedObject var model: OWNGmailAuthorizationModel
     @GmailState private var importing = false
+    @GmailState private var pasteImport = false
+    @GmailState private var pastedClient = ""
     @GmailState private var disconnecting: OWNGmailAccount?
     @GmailState private var notice: String?
 
@@ -26,6 +28,10 @@ struct OWNGmailAccountsView: View {
                 }
                 .buttonStyle(WorkspaceButton(restingFill: true))
                 .disabled(model.isBusy || !model.isWritable)
+                Button("Paste JSON…") { pasteImport = true }
+                    .buttonStyle(WorkspaceButton(restingFill: true))
+                    .disabled(model.isBusy || !model.isWritable)
+                    .accessibilityIdentifier("wake.gmail.paste-json")
                 if model.isBusy {
                     Button("Cancel") { model.cancel() }
                         .buttonStyle(.borderless)
@@ -78,6 +84,24 @@ struct OWNGmailAccountsView: View {
                     .foregroundStyle(WorkspaceStyle.caution)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .sheet(isPresented: $pasteImport, onDismiss: { pastedClient = "" }) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Desktop OAuth client").font(.system(size: 15, weight: .semibold))
+                Text("Paste the JSON exported from your Google Cloud Desktop OAuth client. OWN stores the client secret in Keychain, not the Board or project files.")
+                    .font(.system(size: 12)).foregroundStyle(WorkspaceStyle.mutedInk).fixedSize(horizontal: false, vertical: true)
+                WorkspaceSecureField(placeholder: "Desktop client JSON", text: $pastedClient, height: 34)
+                    .accessibilityIdentifier("wake.gmail.client-json")
+                HStack { Spacer(); Button("Cancel") { pastedClient = ""; pasteImport = false }.buttonStyle(WorkspaceButton()).keyboardShortcut(.cancelAction)
+                    Button("Import") {
+                        defer { pastedClient = "" }
+                        do { try model.importDesktopClient(Data(pastedClient.utf8)); notice = nil; pasteImport = false }
+                        catch let failure as OWNGmailAuthFailure { notice = failure.localizedDescription }
+                        catch { notice = "Could not import the Desktop client JSON." }
+                    }.buttonStyle(WorkspacePrimaryButton()).disabled(pastedClient.isEmpty || pastedClient.utf8.count > 65536)
+                }
+                if let notice { Text(notice).font(.system(size: 11)).foregroundStyle(WorkspaceStyle.caution) }
+            }.padding(18).frame(width: 440)
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
             do {

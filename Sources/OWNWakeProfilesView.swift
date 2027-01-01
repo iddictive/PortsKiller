@@ -9,6 +9,16 @@ struct OWNWakeProfilesView: View {
     @ObservedObject var boardModel: OWNTaskBoardModel
     @WakeState private var draft: Draft?
     @WakeState private var removeProfile: OWNWakeProfile?
+    @ObservedObject private var supervisor = OWNWakeSupervisor.shared
+    @ObservedObject private var gmail = OWNGmailAuthorizationModel.shared
+    @ObservedObject private var registry = OWNWakeRouteRegistry.shared
+    @WakeState private var advanced = false
+    @WakeState private var enabling = false
+    @WakeState private var selectedGemini: String?
+    @WakeState private var consent = false
+    @WakeState private var fastConsent = false
+    @WakeState private var monitorConsent = false
+    @WakeState private var enableError: String?
 
     init(boardModel: OWNTaskBoardModel, model: OWNWakeProfilesModel = .shared) {
         self.boardModel = boardModel
@@ -29,8 +39,82 @@ struct OWNWakeProfilesView: View {
         }
     }
 
+    private var geminiRoute: OWNWakeRoute? {
+        registry.routes.first(where: { $0.provider == .geminiInboxMonitor })
+            ?? registry.routes.first(where: { $0.provider == .gemini })
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Auto-wake").font(.system(size: 14, weight: .semibold)).foregroundStyle(WorkspaceStyle.inkPrimary)
+                    Text("Checks every 20s, wakes idle agents with ready tasks.").font(.system(size: 11.5)).foregroundStyle(WorkspaceStyle.mutedInk)
+                }
+                Spacer()
+                if enabling { ProgressView().controlSize(.small) }
+                Toggle("Auto-wake", isOn: Binding(get: { supervisor.enabled }, set: { value in
+                    if value { consent = true } else { supervisor.pause() }
+                })).labelsHidden().toggleStyle(.switch).disabled(enabling || (!supervisor.enabled && (gmail.accounts.isEmpty || !boardModel.isOnline)))
+                    .accessibilityIdentifier("wake.automatic.toggle")
+            }
+            ForEach([geminiRoute?.provider ?? .gemini, OWNWakeProvider.dot]) { provider in
+                HStack(spacing: 8) {
+                    WorkspaceIconSlot(symbol: provider.symbol, size: 26)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(provider.title).font(.system(size: 12.5, weight: .medium))
+                        let activeRoute = registry.routes.first(where: { $0.provider == provider })
+                        Text(supervisor.status[provider] ?? (activeRoute?.policy.automaticConsentDigest != nil ? "Waiting for first check" : "Paused · owner enable required"))
+                            .font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk).fixedSize(horizontal: false, vertical: true)
+                        if let route = registry.routes.first(where: { $0.provider == provider }) {
+                            Text(route.dispatchPolicy.cadenceLabel).font(.system(size: 10)).foregroundStyle(WorkspaceStyle.subtleInk).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }.padding(.vertical, 4)
+            }
+            if let lastCheck = supervisor.lastCheck {
+                Text("Last check \(lastCheck.formatted(date: .omitted, time: .standard))").font(.system(size: 10)).foregroundStyle(WorkspaceStyle.subtleInk)
+            }
+            if let route = geminiRoute, route.provider == .gemini {
+                Button("Use existing Gemini monitor…") { monitorConsent = true }
+                    .buttonStyle(WorkspaceButton(restingFill: true)).disabled(enabling || !boardModel.isOnline)
+                Text("New-task email starts a separate task. The Gmail monitor uses the existing Agent.")
+                    .font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if supervisor.enabled && geminiRoute?.policy.burst == nil {
+                Button("Faster burst wake…") { fastConsent = true }.buttonStyle(WorkspaceButton(restingFill: true)).disabled(enabling)
+            }
+            if supervisor.enabled && [geminiRoute, registry.routes.first(where: { $0.provider == .dot })]
+                .compactMap({ $0 }).contains(where: { $0.policy.automaticConsentDigest == nil }) {
+                Button("Resume paused wake route…") {
+                    selectedGemini = geminiRoute?.participantAlias
+                    consent = true
+                }.buttonStyle(WorkspaceButton(restingFill: true)).disabled(enabling || !boardModel.isOnline)
+            }
+            if supervisor.enabled && !gmail.accounts.isEmpty {
+                Button("Verify Gmail access…") {
+                    enabling = true; enableError = nil
+                    Task {
+                        let ok = await supervisor.verifyAccess()
+                        enabling = false
+                        if !ok { enableError = supervisor.verificationNotice ?? "Gmail verification failed." }
+                    }
+                }.buttonStyle(WorkspaceButton(restingFill: true)).disabled(enabling)
+                    .help("Verify the saved Google account. macOS may ask you to authorize OWN.")
+            }
+            if gmail.accounts.isEmpty { Text("Connect Google account below to enable wake messages.").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.caution) }
+            if let enableError { Text(enableError).font(.system(size: 11.5)).foregroundStyle(WorkspaceStyle.caution) }
+            if !supervisor.enabled && !gmail.accounts.isEmpty {
+                Picker("Gemini client", selection: $selectedGemini) {
+                    Text("Choose invited client").tag(Optional<String>.none)
+                    ForEach(boardModel.clients.filter { boardModel.board?.clientAliases.contains($0.alias) == true }) { item in
+                        Text("\(item.name) · …\(item.alias.suffix(6))").tag(Optional(item.alias))
+                    }
+                }.pickerStyle(.menu)
+            }
+            WorkspaceSeparator()
+            DisclosureGroup("Google account and advanced routing", isExpanded: $advanced) {
             OWNGmailAccountsView()
             WorkspaceSeparator()
             HStack {
@@ -71,7 +155,43 @@ struct OWNWakeProfilesView: View {
             }
             WorkspaceSeparator()
             OWNWakeRoutesView(boardModel: boardModel, profilesModel: model)
+            }.padding(.vertical, 3)
         }
+        .onAppear {
+            supervisor.refreshEnabled()
+            selectedGemini = geminiRoute?.participantAlias
+            if gmail.accounts.isEmpty { advanced = true }
+        }
+        .alert("Enable automatic wake?", isPresented: $consent) {
+            Button("Cancel", role: .cancel) {}
+            Button("Enable") {
+                guard let selectedGemini else { enableError = "Select the exact Gemini client first."; return }
+                enabling = true; enableError = nil
+                Task { let ok = await supervisor.enableDefaults(geminiAlias: selectedGemini, serviceRunning: boardModel.isOnline); enabling = false
+                    if !ok { enableError = "Could not verify client, Board or Gmail account." }
+                }
+            }
+        } message: { Text("OWN will assign available Board tasks, then send fixed task-ID wake messages through the configured Gemini and Dot email channels. Confirm both channels are enabled. If using an existing Gemini monitor, confirm its self-mail filter is still active. The saved cadence and exact destinations apply. Dot is capped at two events/hour. No provider approvals are bypassed.") }
+        .alert("Faster automatic wake?", isPresented: $fastConsent) {
+            Button("Cancel", role: .cancel) {}
+            Button("Enable") {
+                guard let route = geminiRoute, route.provider == .geminiInboxMonitor else { return }; let alias = route.participantAlias
+                enabling = true
+                Task { let ok = await supervisor.enableDefaults(geminiAlias: alias, serviceRunning: boardModel.isOnline, faster: true); enabling = false; if !ok { enableError = "Could not verify the current routes." } }
+            }
+        } message: { Text("Gemini: up to three distinct ready-task signals, 20–30s apart, then 2–3 minutes cooling, maximum 15/hour. Dot stays at two events/hour. Active claims, uncertain deliveries and provider refusals remain protected.") }
+        .alert("Use existing Gemini Agent monitor?", isPresented: $monitorConsent) {
+            Button("Cancel", role: .cancel) {}
+            Button("Switch to monitor") {
+                guard let route = geminiRoute, route.provider == .gemini else { return }
+                enabling = true; enableError = nil
+                Task {
+                    let ok = await supervisor.enableGeminiInboxMonitor(geminiAlias: route.participantAlias, serviceRunning: boardModel.isOnline, faster: true)
+                    enabling = false
+                    if !ok { enableError = "Could not verify or switch the selected route. Check saved bindings." }
+                }
+            }
+        } message: { Text("Confirm the existing Agent has an active Gmail monitor for from:me to:me subject:\"[OWN-AGENT-WAKE]\". OWN will send only fixed self-mail Board signals, disable the old new-task email, and use the 15/hour burst cadence. Delivery still requires a real Board claim and no approvals are bypassed.") }
         .confirmationDialog(
             "Remove wake profile?",
             isPresented: Binding(get: { removeProfile != nil }, set: { if !$0 { removeProfile = nil } }),
@@ -106,26 +226,10 @@ struct OWNWakeProfilesView: View {
                     address("From", sender)
                     address("To", recipient)
                 }
-                Text(profile.status)
-                    .font(.system(size: 11))
-                    .foregroundStyle(WorkspaceStyle.caution)
+                Text("Routing profile").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
             }
             Spacer(minLength: 4)
             HStack(spacing: 3) {
-                Toggle("Enable", isOn: .constant(profile.isEnabled))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .disabled(true)
-                    .help("Enable requires an independently verified transport.")
-                Button {} label: {
-                    Image(systemName: "paperplane")
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(WorkspaceButton())
-                .disabled(!profile.canTest)
-                .help("Test delivery requires verified transport.")
-                .accessibilityLabel("Test delivery")
                 Button { draft = Draft(profile) } label: {
                     Image(systemName: "pencil")
                         .frame(width: 26, height: 26)
@@ -185,10 +289,14 @@ struct OWNWakeProfilesView: View {
             .pickerStyle(.menu)
             WorkspaceTextField(placeholder: "Profile name", text: binding(\.name, default: ""), identifier: "wake.profile.name")
             if let provider = draft?.provider, provider.usesEmail {
-                WorkspaceTextField(placeholder: provider == .gemini ? "Your personal Gmail address" : "Your sender email",
+                WorkspaceTextField(placeholder: provider.isGemini ? "Your personal Gmail address" : "Your sender email",
                                    text: binding(\.sender, default: ""), symbol: "envelope", identifier: "wake.profile.sender")
                 if provider == .gemini {
                     address("To", OWNWakeProvider.geminiRecipient)
+                } else if provider == .geminiInboxMonitor {
+                    address("To", draft?.sender ?? "")
+                    Text("Self-mail subject: \(OWNWakeProvider.geminiMonitorSubject)")
+                        .font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
                 } else {
                     WorkspaceTextField(placeholder: "Your Dotmail recipient", text: binding(\.recipient, default: ""),
                                        symbol: "envelope", identifier: "wake.profile.recipient")

@@ -29,6 +29,9 @@ enum OWNAgentWakeCapability: Codable, Equatable, Sendable {
     /// Official Email with Gemini: create a new task only. This is NOT CLI
     /// or a method for continuing an existing Gemini desktop/cloud chat.
     case geminiEmailNewTask(samePersonalGmailVerified: Bool)
+    /// Owner-selected Gmail monitor in the existing Agent. A self-addressed
+    /// mailbox signal is a Board poll, not evidence of chat resumption.
+    case geminiInboxMonitor(ownerSenderVerified: Bool, inboxMonitorConfigured: Bool)
     /// An owner-authenticated Dotmail event can signal a board poll, not
     /// resume a paused session or bypass a pending human approval.
     case dotMailSignal(ownerSenderVerified: Bool, inboxActive: Bool)
@@ -58,10 +61,14 @@ struct OWNAgentWakeGates: Codable, Equatable, Sendable {
     let userActive: Bool
     let quota: OWNAgentQuotaState
     let policyAllows: Bool
+    // Explicit automatic email authorization permits a bounded wake signal
+    // when model quota is unknown, not when a provider has refused/exhausted it.
+    var permitsUnknownEmailQuota: Bool = false
+    var wakeQueuedImmediately: Bool = false
 }
 
 enum OWNAgentWakeRoute: String, Codable, Equatable, Sendable {
-    case geminiEmailNewTask, dotMailSignal, managedCLIResume
+    case geminiEmailNewTask, geminiInboxMonitor, dotMailSignal, managedCLIResume
 }
 
 struct OWNAgentWakeIntent: Codable, Equatable, Sendable {
@@ -221,7 +228,8 @@ enum OWNAgentWatchdog {
         guard gates.verifiedTarget else { return .hold(.targetUnverified) }
         guard !gates.sessionLocked else { return .hold(.locked) }
         guard !gates.userActive else { return .hold(.userActive) }
-        guard gates.quota == .available else { return .hold(.quotaUnavailable) }
+        let emailTarget = target.provider == .geminiAgent || target.provider == .dotAgent
+        guard gates.quota == .available || (gates.quota == .unknown && emailTarget && gates.permitsUnknownEmailQuota) else { return .hold(.quotaUnavailable) }
         guard gates.policyAllows else { return .hold(.policyRefused) }
 
         let route: OWNAgentWakeRoute
@@ -232,6 +240,12 @@ enum OWNAgentWatchdog {
                 return .hold(.incompatibleRoute)
             }
             route = .geminiEmailNewTask
+        case .geminiInboxMonitor(let ownerSenderVerified, let inboxMonitorConfigured):
+            guard target.provider == .geminiAgent, ownerSenderVerified, inboxMonitorConfigured,
+                  observation.state == .queued, observation.claimedActorID == nil else {
+                return .hold(.incompatibleRoute)
+            }
+            route = .geminiInboxMonitor
         case .dotMailSignal(let ownerSenderVerified, let inboxActive):
             guard target.provider == .dotAgent, ownerSenderVerified, inboxActive,
                   observation.state == .queued || observation.state == .stale,
@@ -251,7 +265,7 @@ enum OWNAgentWatchdog {
         case .unsupported:
             return .hold(.unsupported)
         }
-        guard now - progress >= staleAfter else { return .hold(.currentProgress) }
+        guard now - progress >= staleAfter || (gates.wakeQueuedImmediately && observation.state == .queued && observation.claimedActorID == nil) else { return .hold(.currentProgress) }
         if let previous = record, route != previous.intent.route { return .hold(.targetChanged) }
 
         let attempt = (record?.intent.attempt ?? 0) + 1
@@ -315,10 +329,10 @@ enum OWNAgentWatchdog {
             guard current.phase == .dispatching else { return false }
             current.phase = .submitted
         case .acknowledged:
-            guard current.intent.route != .dotMailSignal else { return false }
+            guard current.intent.route != .dotMailSignal && current.intent.route != .geminiInboxMonitor else { return false }
             current.phase = .acknowledged
         case .boardPollAcknowledged:
-            guard current.intent.route == .dotMailSignal else { return false }
+            guard current.intent.route == .dotMailSignal || current.intent.route == .geminiInboxMonitor else { return false }
             current.phase = .acknowledged
         case .confirmedNotAccepted:
             current.phase = .confirmedFailure

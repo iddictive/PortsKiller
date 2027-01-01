@@ -16,9 +16,81 @@ struct OWNGmailAccessCredential: Sendable {
     let accessToken: String
 }
 
+/// Closed vocabulary for credential diagnostics. Neither OSStatus text nor
+/// Google response bodies, account identifiers or credentials may escape.
+struct OWNGmailCredentialDiagnostic: Codable, Equatable, Sendable {
+    enum Stage: String, Codable, Sendable {
+        case admission, metadata, binding, interactionGuard, clientItem, refreshItem
+        case tokenRefresh, identityVerification, metadataRecheck, refreshWrite
+    }
+    enum Reason: String, Codable, Sendable {
+        case notConfigured, metadataUnavailable, accountMismatch, busy, missingClientItem, invalidClientItem
+        case missingRefreshItem, invalidRefreshItem, keychainInteractionNotAllowed, keychainInteractionRequired
+        case keychainDarkWake, keychainAuthenticationFailed, keychainUserCancelled, keychainUnavailable
+        case keychainAccessDenied, keychainMissingEntitlement, keychainInvalidQuery, keychainDecodeFailure
+        case keychainDataUnavailable, keychainReadOnly, keychainUnknown, keychainGuardRestoreFailed
+        case googleInvalidGrant, googleClientRejected, googleRateLimited, googleAccessDenied, googleServiceUnavailable
+        case googleResponseRejected, googleNetwork, googleScope, googleIdentity, cancelled, other
+
+        static func keychain(_ status: OSStatus) -> Self {
+            switch status {
+            case errSecInteractionNotAllowed: .keychainInteractionNotAllowed
+            case errSecInteractionRequired: .keychainInteractionRequired
+            case errSecInDarkWake: .keychainDarkWake
+            case errSecAuthFailed: .keychainAuthenticationFailed
+            case errSecUserCanceled: .keychainUserCancelled
+            case errSecNotAvailable, errSecNoSuchKeychain, errSecNoDefaultKeychain, errSecInvalidKeychain: .keychainUnavailable
+            case errSecNoAccessForItem, errSecRestrictedAPI: .keychainAccessDenied
+            case errSecMissingEntitlement: .keychainMissingEntitlement
+            case errSecParam, errSecBadReq: .keychainInvalidQuery
+            case errSecDecode: .keychainDecodeFailure
+            case errSecDataNotAvailable: .keychainDataUnavailable
+            case errSecReadOnly, errSecReadOnlyAttr, errSecDataNotModifiable: .keychainReadOnly
+            default: .keychainUnknown
+            }
+        }
+    }
+    let stage: Stage
+    let reason: Reason
+
+    static func classify(_ error: Error, stage: Stage) -> Self {
+        if error is CancellationError { return .init(stage: stage, reason: .cancelled) }
+        guard let failure = error as? OWNGmailAuthFailure else { return .init(stage: stage, reason: .other) }
+        let reason: Reason
+        switch failure {
+        case .keychain(let detail): reason = detail
+        case .keychainGuard(let detail): return .init(stage: .interactionGuard, reason: detail)
+        case .notConfigured: reason = .notConfigured
+        case .storage:
+            reason = [.clientItem, .refreshItem, .refreshWrite, .interactionGuard].contains(stage) ? .keychainUnknown : .metadataUnavailable
+        case .accountMismatch: reason = .accountMismatch
+        case .busy: reason = .busy
+        case .missingClientItem: reason = .missingClientItem
+        case .invalidClientItem: reason = .invalidClientItem
+        case .refreshRequired: reason = .missingRefreshItem
+        case .invalidRefreshItem: reason = .invalidRefreshItem
+        case .invalidGrant: reason = .googleInvalidGrant
+        case .clientRejected: reason = .googleClientRejected
+        case .rateLimited: reason = .googleRateLimited
+        case .denied: reason = .googleAccessDenied
+        case .providerUnavailable: reason = .googleServiceUnavailable
+        case .providerResponseRejected: reason = .googleResponseRejected
+        case .network: reason = .googleNetwork
+        case .scope: reason = .googleScope
+        case .identity: reason = .googleIdentity
+        case .cancelled: reason = .cancelled
+        default: reason = .other
+        }
+        return .init(stage: stage, reason: reason)
+    }
+}
+
 enum OWNGmailAuthFailure: Error, LocalizedError, Equatable, Sendable {
     case invalidClient, notConfigured, storage, busy, browser, random, cancelled
     case denied, callback, network, invalidGrant, scope, identity, refreshRequired, accountMismatch
+    case missingClientItem, invalidClientItem, invalidRefreshItem
+    case clientRejected, rateLimited, providerUnavailable, providerResponseRejected
+    case keychain(OWNGmailCredentialDiagnostic.Reason), keychainGuard(OWNGmailCredentialDiagnostic.Reason)
     var errorDescription: String? {
         switch self {
         case .invalidClient: "Import an OAuth Desktop client JSON from Google Cloud."
@@ -36,6 +108,20 @@ enum OWNGmailAuthFailure: Error, LocalizedError, Equatable, Sendable {
         case .identity: "Google did not confirm a verified account."
         case .refreshRequired: "Google did not return offline access. Reconnect and approve access."
         case .accountMismatch: "Google returned a different account. Use the selected account."
+        case .missingClientItem: "The configured OAuth client is missing from Keychain. Import that client again."
+        case .invalidClientItem: "The saved OAuth client could not be validated."
+        case .invalidRefreshItem: "The saved Google authorization could not be validated. Reconnect the account."
+        case .clientRejected: "Google rejected the configured OAuth client. Check its application settings."
+        case .rateLimited: "Google rate-limited the authorization request. Wait before retrying."
+        case .providerUnavailable: "Google authorization is temporarily unavailable."
+        case .providerResponseRejected: "Google rejected the authorization request."
+        case .keychain(let reason), .keychainGuard(let reason):
+            switch reason {
+            case .keychainInteractionNotAllowed, .keychainInteractionRequired, .keychainDarkWake, .keychainAuthenticationFailed:
+                "Keychain denied or requires owner interaction. Verify access when the Mac is unlocked."
+            case .keychainUserCancelled: "Keychain authorization was cancelled."
+            default: "Secure account storage is unavailable."
+            }
         }
     }
 }
@@ -72,42 +158,58 @@ protocol OWNGmailSecretStore {
     func get(_ key: String) throws -> Data?
     func set(_ data: Data, key: String) throws
     func delete(_ key: String) throws
+    // A per-operation allowance, never saved or shared with another request.
+    func get(_ key: String, allowInteraction: Bool) throws -> Data?
+    func set(_ data: Data, key: String, allowInteraction: Bool) throws
+}
+
+extension OWNGmailSecretStore {
+    // Non-Keychain fixture stores do not need to prompt; their old contract
+    // remains compatible unless they explicitly exercise interaction modes.
+    func get(_ key: String, allowInteraction: Bool) throws -> Data? { try get(key) }
+    func set(_ data: Data, key: String, allowInteraction: Bool) throws { try set(data, key: key) }
 }
 
 /// Stable across ordinary app updates/renames using the same signed bundle.
 /// No secret reads on initial UI metadata load, no environment fallback.
 struct OWNGmailKeychain: OWNGmailSecretStore {
     private static let service = "com.md.PortsKiller.own.gmail.oauth.v1"
-    private func query(_ key: String) -> [String: Any] {
+    private func query(_ key: String, allowInteraction: Bool = false) -> [String: Any] {
+        // Only the explicit owner Verify operation passes true. This merely
+        // allows the OS to present its authorization UI; it grants nothing.
         let context = LAContext()
-        context.interactionNotAllowed = true
+        context.interactionNotAllowed = !allowInteraction
         return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
                 kSecAttrAccount as String: key, kSecAttrSynchronizable as String: false,
                 kSecUseAuthenticationContext as String: context]
     }
-    func get(_ key: String) throws -> Data? {
-        var request = query(key)
+    func get(_ key: String) throws -> Data? { try get(key, allowInteraction: false) }
+    func get(_ key: String, allowInteraction: Bool) throws -> Data? {
+        var request = query(key, allowInteraction: allowInteraction)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data, data.count <= 65536 else { throw OWNGmailAuthFailure.storage }
+        guard status == errSecSuccess else { throw OWNGmailAuthFailure.keychain(.keychain(status)) }
+        guard let data = item as? Data, data.count <= 65536 else { throw OWNGmailAuthFailure.keychain(.keychainDecodeFailure) }
         return data
     }
-    func set(_ data: Data, key: String) throws {
+    func set(_ data: Data, key: String) throws { try set(data, key: key, allowInteraction: false) }
+    func set(_ data: Data, key: String, allowInteraction: Bool) throws {
         guard data.count <= 65536 else { throw OWNGmailAuthFailure.storage }
-        let request = query(key)
+        let request = query(key, allowInteraction: allowInteraction)
         let status = SecItemUpdate(request as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var new = request
             new[kSecValueData as String] = data
-            guard SecItemAdd(new as CFDictionary, nil) == errSecSuccess else { throw OWNGmailAuthFailure.storage }
-        } else if status != errSecSuccess { throw OWNGmailAuthFailure.storage }
+            let inserted = SecItemAdd(new as CFDictionary, nil)
+            guard inserted == errSecSuccess else { throw OWNGmailAuthFailure.keychain(.keychain(inserted)) }
+        } else if status != errSecSuccess { throw OWNGmailAuthFailure.keychain(.keychain(status)) }
     }
     func delete(_ key: String) throws {
         let result = SecItemDelete(query(key) as CFDictionary)
-        guard result == errSecSuccess || result == errSecItemNotFound else { throw OWNGmailAuthFailure.storage }
+        guard result == errSecSuccess || result == errSecItemNotFound else { throw OWNGmailAuthFailure.keychain(.keychain(result)) }
     }
 }
 
@@ -210,12 +312,21 @@ enum OWNGmailOAuth {
         let (body, status) = try await http.request(request)
         if status != 200 {
             let error = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["error"] as? String
-            throw error == "invalid_grant" ? OWNGmailAuthFailure.invalidGrant : OWNGmailAuthFailure.network
+            switch error {
+            case "invalid_grant": throw OWNGmailAuthFailure.invalidGrant
+            case "invalid_client", "unauthorized_client": throw OWNGmailAuthFailure.clientRejected
+            case "access_denied": throw OWNGmailAuthFailure.denied
+            case "invalid_scope": throw OWNGmailAuthFailure.scope
+            default:
+                if status == 429 { throw OWNGmailAuthFailure.rateLimited }
+                if (500...599).contains(status) { throw OWNGmailAuthFailure.providerUnavailable }
+                throw OWNGmailAuthFailure.providerResponseRejected
+            }
         }
         guard body.count <= 65536, let token = try? JSONDecoder().decode(Token.self, from: body),
               token.token_type.caseInsensitiveCompare("Bearer") == .orderedSame,
               OWNGmailDesktopClient.validSecret(token.access_token), (1...86400).contains(token.expires_in),
-              token.refresh_token.map(OWNGmailDesktopClient.validSecret) ?? true else { throw OWNGmailAuthFailure.network }
+              token.refresh_token.map(OWNGmailDesktopClient.validSecret) ?? true else { throw OWNGmailAuthFailure.providerResponseRejected }
         if let granted = token.scope {
             let normalized = Set(granted.split(separator: " ").map {
                 $0 == "https://www.googleapis.com/auth/userinfo.email" ? "email" : String($0)
@@ -230,6 +341,9 @@ enum OWNGmailOAuth {
         var request = URLRequest(url: userInfoURL)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         let (data, status) = try await http.request(request)
+        if status == 429 { throw OWNGmailAuthFailure.rateLimited }
+        if (500...599).contains(status) { throw OWNGmailAuthFailure.providerUnavailable }
+        if status == 401 || status == 403 { throw OWNGmailAuthFailure.denied }
         guard status == 200, data.count <= 65536,
               let user = try? JSONDecoder().decode(UserInfo.self, from: data),
               user.email_verified, !user.sub.isEmpty, user.sub.utf8.count <= 256,
@@ -343,25 +457,68 @@ final class OWNGmailAuthorizationModel: ObservableObject {
 
     /// Verified send capability is acquired for exactly the selected account,
     /// not from a default mailbox. Access tokens live only in memory.
-    func credential(accountID: String) async throws -> OWNGmailAccessCredential {
-        guard !isBusy, inFlight.insert(accountID).inserted else { throw OWNGmailAuthFailure.busy }
-        defer { inFlight.remove(accountID) }
-        try verifyStorage()
-        guard let account = accounts.first(where: { $0.id == accountID }) else { throw OWNGmailAuthFailure.accountMismatch }
-        let client = try readClient()
-        guard let data = try secrets.get(refreshKey(account.id, client.clientID)),
-              let refresh = String(data: data, encoding: .utf8),
-              OWNGmailDesktopClient.validSecret(refresh) else { throw OWNGmailAuthFailure.refreshRequired }
-        let token = try await OWNGmailOAuth.token(client: client,
-            fields: ["grant_type":"refresh_token", "refresh_token":refresh], isRefresh: true, http: http)
-        let verified = try await OWNGmailOAuth.verifiedAccount(token: token.access_token, http: http)
-        guard verified == account else { throw OWNGmailAuthFailure.accountMismatch }
-        try Task.checkCancellation()
-        try verifyStorage()
-        if let replacement = token.refresh_token {
-            try secrets.set(Data(replacement.utf8), key: refreshKey(account.id, client.clientID))
+    func credential(accountID: String, allowInteraction: Bool = false,
+                    onFailure: ((OWNGmailCredentialDiagnostic) -> Void)? = nil) async throws -> OWNGmailAccessCredential {
+        var stage: OWNGmailCredentialDiagnostic.Stage = .admission
+        do {
+            guard !isBusy, inFlight.insert(accountID).inserted else { throw OWNGmailAuthFailure.busy }
+            defer { inFlight.remove(accountID) }
+            stage = .metadata
+            try verifyStorage()
+            stage = .binding
+            guard let account = accounts.first(where: { $0.id == accountID }) else { throw OWNGmailAuthFailure.accountMismatch }
+            stage = .interactionGuard
+            let (client, refresh) = try withoutBackgroundKeychainInteraction(allowInteraction: allowInteraction) {
+                stage = .clientItem
+                let client = try readClient(allowInteraction: allowInteraction)
+                stage = .refreshItem
+                guard let data = try secrets.get(refreshKey(account.id, client.clientID), allowInteraction: allowInteraction) else { throw OWNGmailAuthFailure.refreshRequired }
+                guard let refresh = String(data: data, encoding: .utf8),
+                      OWNGmailDesktopClient.validSecret(refresh) else { throw OWNGmailAuthFailure.invalidRefreshItem }
+                return (client, refresh)
+            }
+            stage = .tokenRefresh
+            let token = try await OWNGmailOAuth.token(client: client,
+                fields: ["grant_type":"refresh_token", "refresh_token":refresh], isRefresh: true, http: http)
+            stage = .identityVerification
+            let verified = try await OWNGmailOAuth.verifiedAccount(token: token.access_token, http: http)
+            guard verified == account else { throw OWNGmailAuthFailure.accountMismatch }
+            try Task.checkCancellation()
+            stage = .metadataRecheck
+            try verifyStorage()
+            if let replacement = token.refresh_token {
+                stage = .refreshWrite
+                try withoutBackgroundKeychainInteraction(allowInteraction: allowInteraction) {
+                    try secrets.set(Data(replacement.utf8), key: refreshKey(account.id, client.clientID), allowInteraction: allowInteraction)
+                }
+            }
+            return .init(accountID: account.id, email: account.email, accessToken: token.access_token)
+        } catch {
+            // A callback carries only the known stage/reason vocabulary. Keep
+            // the caller's existing typed error contract, never raw strings.
+            onFailure?(.classify(error, stage: stage))
+            throw error
         }
-        return .init(accountID: account.id, email: account.email, accessToken: token.access_token)
+    }
+
+    // Legacy macOS file-backed Keychain can present an ACL dialog even with
+    // LAContext.interactionNotAllowed. The process-local legacy UI guard
+    // applies only to these synchronous reads/writes; restore it before any
+    // suspension. Manual owner-initiated verification may request consent.
+    private func withoutBackgroundKeychainInteraction<T>(allowInteraction: Bool, _ operation: () throws -> T) throws -> T {
+        guard !allowInteraction, secrets is OWNGmailKeychain else { return try operation() }
+        var previous = DarwinBoolean(false)
+        let prior = SecKeychainGetUserInteractionAllowed(&previous)
+        guard prior == errSecSuccess else { throw OWNGmailAuthFailure.keychainGuard(.keychain(prior)) }
+        let disabled = SecKeychainSetUserInteractionAllowed(false)
+        guard disabled == errSecSuccess else { throw OWNGmailAuthFailure.keychainGuard(.keychain(disabled)) }
+        // Restore synchronously before any await, on both success and error.
+        // If restoration itself fails, fail closed; do not return a credential.
+        let result = Result { try operation() }
+        guard SecKeychainSetUserInteractionAllowed(previous.boolValue) == errSecSuccess else {
+            throw OWNGmailAuthFailure.keychainGuard(.keychainGuardRestoreFailed)
+        }
+        return try result.get()
     }
 
     /// Local disconnect only. It never revokes other OAuth grants for the
@@ -377,12 +534,12 @@ final class OWNGmailAuthorizationModel: ObservableObject {
     private func ensureCurrent(_ generation: UUID) throws {
         guard authorizationGeneration == generation, !Task.isCancelled else { throw OWNGmailAuthFailure.cancelled }
     }
-    private func readClient() throws -> OWNGmailDesktopClient {
+    private func readClient(allowInteraction: Bool = false) throws -> OWNGmailDesktopClient {
         guard let clientID else { throw OWNGmailAuthFailure.notConfigured }
-        guard let data = try secrets.get(clientKey(clientID)),
-              let client = try? JSONDecoder().decode(OWNGmailDesktopClient.self, from: data),
+        guard let data = try secrets.get(clientKey(clientID), allowInteraction: allowInteraction) else { throw OWNGmailAuthFailure.missingClientItem }
+        guard let client = try? JSONDecoder().decode(OWNGmailDesktopClient.self, from: data),
               client.clientID == clientID, OWNGmailDesktopClient.validID(clientID),
-              client.clientSecret.map(OWNGmailDesktopClient.validSecret) ?? true else { throw OWNGmailAuthFailure.storage }
+              client.clientSecret.map(OWNGmailDesktopClient.validSecret) ?? true else { throw OWNGmailAuthFailure.invalidClientItem }
         return client
     }
     private func storeAuthorized(account: OWNGmailAccount, refresh: String?, client: OWNGmailDesktopClient) throws {

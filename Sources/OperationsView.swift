@@ -496,55 +496,18 @@ struct OperationsView: View {
         }
     }
 
-    // MARK: - Primitives
+    // MARK: - Primitives (Delegated to DesignSystem)
 
     private func issueBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.circle")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.caution)
-                .padding(.top, 1)
-            Text(verbatim: message)
-                .font(.callout)
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            WorkspaceStyle.caution.opacity(0.10),
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("operations.read-status")
+        DSBanner(message: message, tone: .caution, identifier: "operations.read-status")
     }
 
-    private func card<Content: View>(padding: CGFloat = 16, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            content()
-        }
-        .padding(padding)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-        )
+    private func card<Content: View>(padding: CGFloat = DSTokens.Space.xl, @ViewBuilder content: () -> Content) -> some View {
+        DSSurfaceCard(padding: padding, spacing: DSTokens.Space.lg + 2, content: content)
     }
 
     private func sectionLabel(_ title: String, subtitle: String? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(WorkspaceStyle.ink)
-                .accessibilityAddTraits(.isHeader)
-            if let subtitle {
-                Text(verbatim: subtitle)
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(WorkspaceStyle.subtleInk)
-                    .lineLimit(1)
-            }
-        }
+        DSSectionHeader(title, subtitle: subtitle, style: .sectionTitle)
     }
 
     private func kpiWell(
@@ -552,31 +515,9 @@ struct OperationsView: View {
         value: String,
         detail: String? = nil,
         size: CGFloat = 22,
-        tone: Color = WorkspaceStyle.ink
+        tone: Color = DSTokens.Color.inkPeak
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .lineLimit(1)
-            Text(verbatim: value)
-                .font(.system(size: size, weight: .semibold).monospacedDigit())
-                .tracking(-0.35)
-                .foregroundStyle(tone)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            if let detail {
-                Text(verbatim: detail)
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(WorkspaceStyle.subtleInk)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.top, 1)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
+        DSMetricTile(label: label, value: value, detail: detail, tone: tone, compact: size < 21)
     }
 
     private var verticalMetricDivider: some View {
@@ -838,17 +779,7 @@ struct OperationsView: View {
                                         .foregroundStyle(WorkspaceStyle.ink)
                                         .frame(minWidth: 74, alignment: .trailing)
                                 }
-                                GeometryReader { proxy in
-                                    ZStack(alignment: .leading) {
-                                        Capsule(style: .continuous)
-                                            .fill(WorkspaceStyle.track)
-                                        Capsule(style: .continuous)
-                                            .fill(WorkspaceStyle.barFill)
-                                            .frame(width: max(5, proxy.size.width * share))
-                                    }
-                                }
-                                .frame(height: 4)
-                                .accessibilityHidden(true)
+                                DSMeterBar(fraction: share, tint: DSTokens.Color.barFill, height: DSTokens.Size.barHeight, minVisibleWidth: 5)
                             }
                         }
                     }
@@ -892,7 +823,7 @@ struct OperationsView: View {
     }
 
     private var otherProviders: some View {
-        HStack(alignment: .top, spacing: 12) {
+        DSIntrinsicGrid(minItemWidth: 220, horizontalSpacing: DSTokens.Space.lg, verticalSpacing: DSTokens.Space.lg) {
             ForEach(OperationsCostProvider.allCases) { provider in
                 providerCard(provider)
             }
@@ -1612,15 +1543,7 @@ struct OperationsView: View {
     }
 
     private func actionButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-        }
-        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 8))
-        .disabled(model.busy)
+        DSActionButton(title: title, symbol: icon, variant: .secondary, size: .compact, disabled: model.busy, action: action)
     }
 
     private func pick(folder: Bool, then: @escaping @MainActor (URL) -> Void) {

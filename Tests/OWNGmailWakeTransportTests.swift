@@ -46,7 +46,7 @@ enum OWNGmailWakeTransportContractChecks {
         return .init(hostID: host, projectID: project, routeID: id, targetID: id,
                      actorID: actorID, route: route, gmailAccountID: account.accountID,
                      gmailAddress: account.email,
-                     recipientAddress: recipient ?? (route == .dotMailSignal ? "dot-inbox@example.test" : "gemini@google.com"),
+                     recipientAddress: recipient ?? (route == .dotMailSignal ? "dot-inbox@example.test" : (route == .geminiInboxMonitor ? account.email : "gemini@google.com")),
                      ownerOptIn: enabled, ownerSenderVerified: verifiedOwner,
                      recipientVerified: verifiedRecipient, targetVerified: verifiedTarget)
     }
@@ -65,7 +65,10 @@ enum OWNGmailWakeTransportContractChecks {
         let target = OWNAgentWakeTarget(actorID: binding.actorID, targetID: binding.targetID,
             provider: binding.route == .dotMailSignal ? .dotAgent : .geminiAgent,
             capability: binding.route == .dotMailSignal
-                ? .dotMailSignal(ownerSenderVerified: true, inboxActive: true) : .geminiEmailNewTask(samePersonalGmailVerified: true))
+                ? .dotMailSignal(ownerSenderVerified: true, inboxActive: true)
+                : (binding.route == .geminiInboxMonitor
+                    ? .geminiInboxMonitor(ownerSenderVerified: true, inboxMonitorConfigured: true)
+                    : .geminiEmailNewTask(samePersonalGmailVerified: true)))
         let observation = OWNAgentTaskObservation(taskID: taskID, revision: 7,
             assignedActorID: binding.actorID, claimedActorID: nil, state: .queued, observedAt: now,
             lastProgressAt: 100, verifiedObservation: true)
@@ -97,10 +100,10 @@ enum OWNGmailWakeTransportContractChecks {
         let mock = Mock()
         let transport = OWNGmailWakeTransport(client: mock)
         for index in 0...1 {
-            for route in [OWNAgentWakeRoute.dotMailSignal, .geminiEmailNewTask] {
+            for route in [OWNAgentWakeRoute.dotMailSignal, .geminiEmailNewTask, .geminiInboxMonitor] {
                 let sender = credential(index)
                 let bound = binding(route, account: sender)
-                let character = route == .dotMailSignal ? (index == 0 ? "1" : "2") : (index == 0 ? "3" : "4")
+                let character = route == .dotMailSignal ? (index == 0 ? "1" : "2") : (route == .geminiInboxMonitor ? (index == 0 ? "5" : "6") : (index == 0 ? "3" : "4"))
                 let (intent, record) = try prepared(bound, taskID: String(repeating: character, count: 32))
                 let result = try await transport.send(intent: intent, binding: bound, context: context(bound),
                                                        dispatchRecord: record, credential: sender, now: now)
@@ -113,7 +116,7 @@ enum OWNGmailWakeTransportContractChecks {
                 let mime = try decodeMIME(request)
                 try expect(mime.contains("From: <\(sender.email)>\r\n"), "wrong sender")
                 try expect(mime.contains("To: <\(bound.recipientAddress)>\r\n"), "wrong recipient")
-                let subject = route == .dotMailSignal ? "[OWN-WAKE]" : "OWN board task check"
+                let subject = route == .dotMailSignal ? "[OWN-WAKE]" : (route == .geminiInboxMonitor ? "[OWN-AGENT-WAKE]" : "OWN board task check")
                 try expect(mime.contains("Subject: \(subject)\r\n"), "wrong subject")
                 try expect(mime.contains("host_id=\(bound.hostID)\r\nroute_id=\(bound.routeID)\r\ntask_id=\(intent.taskID)\r\nrevision=7\r\nintent_id=\(intent.id)\r\n"), "malformed routing metadata")
                 try expect(!mime.contains(sender.accessToken) && !mime.contains(sender.accountID) && !mime.contains(bound.projectID),
@@ -121,7 +124,7 @@ enum OWNGmailWakeTransportContractChecks {
             }
         }
         let count = await mock.captured().count
-        try expect(count == 4, "two-account two-route request count")
+        try expect(count == 6, "two-account three-route request count")
     }
 
     private static func rejects(
@@ -174,6 +177,12 @@ enum OWNGmailWakeTransportContractChecks {
         let (geminiIntent, geminiRecord) = try prepared(gemini)
         try await rejects(.wrongRoute, transport: transport, intent: geminiIntent, binding: gemini,
                           context: context(gemini), record: geminiRecord, sender: sender)
+        for recipient in ["gemini@google.com", "someone-else@gmail.com"] {
+            let monitor = binding(.geminiInboxMonitor, account: sender, recipient: recipient)
+            let (monitorIntent, monitorRecord) = try prepared(monitor)
+            try await rejects(.wrongRoute, transport: transport, intent: monitorIntent, binding: monitor,
+                              context: context(monitor), record: monitorRecord, sender: sender)
+        }
         let workspace = credential(0, email: "fixture@example.test")
         let workspaceGemini = binding(.geminiEmailNewTask, account: workspace)
         let (workspaceIntent, workspaceRecord) = try prepared(workspaceGemini)
@@ -240,7 +249,7 @@ enum OWNGmailWakeTransportContractChecks {
 #if canImport(XCTest) && canImport(PortsKiller)
 import XCTest
 final class OWNGmailWakeTransportTests: XCTestCase {
-    func testTwoAccountsTwoRoutesAndExactMIME() async throws {
+    func testTwoAccountsThreeRoutesAndExactMIME() async throws {
         try await OWNGmailWakeTransportContractChecks.routingMatrix()
     }
     func testWrongIdentityScopeMalformedHeadersAndReplay() async throws {

@@ -9,6 +9,34 @@ enum PortsKillerMain {
             print("1")
             exit(0)
         }
+        // Owner-local configuration action; no token output, no provider
+        // approval bypass. The exact invited Gemini alias is mandatory.
+        if (CommandLine.arguments.count == 3 || (CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--fast")), CommandLine.arguments[1] == "--enable-auto-wake" {
+            let alias = CommandLine.arguments[2]
+            Task { @MainActor in
+                let ok = await OWNWakeSupervisor.shared.enableDefaults(geminiAlias: alias, serviceRunning: true, faster: CommandLine.arguments.count == 4)
+                print(ok ? "Auto-wake routes enabled." : "Auto-wake prerequisites not verified.")
+                exit(ok ? 0 : 2)
+            }
+            RunLoop.main.run()
+            exit(1)
+        }
+        // Owner-local, explicit Gmail inbox monitor route migration. The
+        // monitor must already be configured by its authoritative Agent.
+        if CommandLine.arguments.dropFirst().first == "--enable-gemini-inbox-monitor" {
+            guard CommandLine.arguments.count == 3 || (CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--fast") else {
+                print("Usage: --enable-gemini-inbox-monitor <invited-alias> [--fast]")
+                exit(2)
+            }
+            let alias = CommandLine.arguments[2]
+            Task { @MainActor in
+                let ok = await OWNWakeSupervisor.shared.enableGeminiInboxMonitor(geminiAlias: alias, serviceRunning: true, faster: CommandLine.arguments.count == 4)
+                print(ok ? "Gemini inbox monitor route enabled." : "Gemini inbox monitor prerequisites not verified.")
+                exit(ok ? 0 : 2)
+            }
+            RunLoop.main.run()
+            exit(1)
+        }
         if CommandLine.arguments == [CommandLine.arguments[0], "--run-mcp-worker"] {
             MCPWorker.runAndExit()
         }

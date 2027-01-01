@@ -69,7 +69,8 @@ struct GeminiBridgeRefreshButton: View {
 enum GeminiBridgeSection: String, CaseIterable, Identifiable {
     case status = "Overview"
     case activity = "Clients"
-    case settings = "Permissions"
+    case computerUse = "Computer Use"
+    case settings = "Host settings"
     case setup = "Setup"
     var id: Self { self }
 }
@@ -83,6 +84,7 @@ struct GeminiBridgeView: View {
 
     @BridgeState private var showCustom = false
     @BridgeState private var redirectDraft = ""
+    @BridgeState private var showClientActivity = false
 
     private var snapshot: GeminiBridgeSnapshot { model.snapshot }
     private var configurationConflict: Bool { configurationBaseline != model.configuration }
@@ -92,10 +94,19 @@ struct GeminiBridgeView: View {
             if section == .status {
                 overviewContent
             } else if section == .activity {
-                MCPActivityView(
-                    serviceRunning: snapshot.serviceLoaded && snapshot.serviceIdentityVerified && snapshot.pid != nil,
-                    approvedClients: snapshot.approvedClients
-                )
+                OWNDevicePairingView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
+                    && snapshot.serviceIdentityVerified && snapshot.listenerVerified == true && snapshot.localIdentityVerified,
+                    showHostSettings: { onSelectSection(.settings) })
+                WorkspaceSeparator()
+                OWNClientPermissionsView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
+                    && snapshot.serviceIdentityVerified && snapshot.pid != nil
+                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified, onAccessChanged: { Task { await model.refresh() } })
+                DisclosureGroup("Request activity", isExpanded: $showClientActivity) {
+                    MCPActivityView(serviceRunning: snapshot.serviceLoaded && snapshot.serviceIdentityVerified && snapshot.pid != nil,
+                                    approvedClients: snapshot.approvedClients)
+                }
+            } else if section == .computerUse {
+                OWNComputerUseWorkspace(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded && snapshot.serviceIdentityVerified && snapshot.listenerVerified == true && snapshot.localIdentityVerified)
             } else if section == .settings {
                 settingsContent
             }
@@ -107,19 +118,13 @@ struct GeminiBridgeView: View {
     // MARK: - Overview
 
     private var overviewContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: DSTokens.Space.xl) {
             connectionPipeline
             tunnelEndpointCard
 
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 14) {
-                    bridgeHealthCard.frame(minWidth: 340, maxWidth: .infinity, alignment: .leading)
-                    quickLinksColumn.frame(minWidth: 230, idealWidth: 260, maxWidth: 300, alignment: .leading)
-                }
-                VStack(alignment: .leading, spacing: 14) {
-                    bridgeHealthCard
-                    quickLinksColumn
-                }
+            DSIntrinsicSplit(primaryMinWidth: 320, secondaryMinWidth: 230, secondaryWeight: 0.40, spacing: DSTokens.Space.lg + 2) {
+                bridgeHealthCard
+                quickLinksColumn
             }
         }
     }
@@ -350,12 +355,11 @@ struct GeminiBridgeView: View {
             }
 
             if let url = snapshot.publicURL {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { sharingActions(url) }
-                    VStack(alignment: .leading, spacing: 6) { sharingActions(url) }
+                DSFlowLayout(horizontalSpacing: DSTokens.Space.sm, verticalSpacing: DSTokens.Space.sm) {
+                    sharingActions(url)
                 }
                 if showCustom {
-                    Text("Use the copied URL as a remote Streamable HTTP MCP server for Gemini, Codex, Antigravity, or other clients. Complete the client's OAuth prompt. If it requires a custom redirect, add its exact callback URL in Permissions.")
+                    Text("Use the copied URL as a remote Streamable HTTP MCP server for Gemini, Codex, Antigravity, or other clients. Complete the client's OAuth prompt. If it requires a custom redirect, add its exact callback URL in Host settings.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(WorkspaceStyle.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -436,17 +440,17 @@ struct GeminiBridgeView: View {
                 symbol: "person.2",
                 primary: snapshot.approvedClientCount.map { "\($0) approved OAuth \($0 == 1 ? "agent" : "agents")" } ?? "Authorization unavailable",
                 secondary: latestActivitySummary,
-                actionLabel: "Inspect activity"
+                actionLabel: "Manage clients"
             ) {
                 onSelectSection(.activity)
             }
 
             quickJumpCard(
-                title: "Permissions",
+                title: "Host settings",
                 symbol: "shield.lefthalf.filled",
                 primary: model.configuration.map { "Profile: \($0.commandProfile.rawValue.capitalized) · Multi-tool" } ?? "Profile unavailable",
                 secondary: model.configuration.map { "\($0.allowedRoots.count) allowed \($0.allowedRoots.count == 1 ? "folder" : "folders") · \($0.oauthRedirectURIs.count) callbacks" } ?? "Read-only",
-                actionLabel: "Configure access"
+                actionLabel: "Configure host"
             ) {
                 onSelectSection(.settings)
             }
@@ -508,18 +512,12 @@ struct GeminiBridgeView: View {
 
     private func sectionTitle(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(WorkspaceStyle.inkPrimary)
+            .dsText(.calloutSemibold, color: DSTokens.Color.inkPrimary)
             .accessibilityAddTraits(.isHeader)
     }
 
     private func statusBadge(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.14), in: Capsule())
+        DSBadge(text: text, customTint: tint)
     }
 
     private func copyURL(_ url: URL) {
@@ -548,19 +546,8 @@ struct GeminiBridgeView: View {
     }
 
     private func connectionRow(_ name: String, symbol: String, value: String, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            WorkspaceIconSlot(symbol: symbol, size: 24, iconSize: 12.5, tint: WorkspaceStyle.mutedInk)
-            Text(name)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-            Spacer(minLength: 4)
-            Text(verbatim: value)
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 6)
-        .frame(minHeight: 34)
+        DSKeyValueRow(label: name, value: value, symbol: symbol, valueTone: tint)
+            .padding(.horizontal, DSTokens.Space.sm)
     }
 
     private func endpointRow(_ name: String, symbol: String, subtitle: String, code: Int?, verified: Bool, copy: URL? = nil) -> some View {
@@ -603,18 +590,7 @@ struct GeminiBridgeView: View {
     }
 
     private func endpointAction(_ title: String, symbol: String, available: Bool, identifier: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(available ? WorkspaceStyle.inkPrimary : WorkspaceStyle.disabledInk)
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
-        .disabled(!available)
-        .accessibilityLabel(title)
-        .accessibilityIdentifier(identifier)
-        .help(title)
+        DSIconButton(title: title, symbol: symbol, size: DSTokens.Size.controlSM, iconSize: DSTokens.Size.iconSM, tint: DSTokens.Color.inkPrimary, disabled: !available, identifier: identifier, action: perform)
     }
 
     private func httpLabel(_ code: Int?, expected: Int, verified: Bool) -> String {
@@ -630,18 +606,8 @@ struct GeminiBridgeView: View {
         return verified ? WorkspaceStyle.positive : WorkspaceStyle.caution
     }
 
-    private func dataRow(_ label: String, value: String, tint: Color = WorkspaceStyle.mutedInk) -> some View {
-        HStack(spacing: 10) {
-            Text(label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-            Spacer(minLength: 6)
-            Text(verbatim: value)
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(tint)
-        }
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    private func dataRow(_ label: String, value: String, tint: Color = DSTokens.Color.inkSecondary) -> some View {
+        DSKeyValueRow(label: label, value: value, valueTone: tint)
     }
 
     // MARK: - Permissions
@@ -649,42 +615,21 @@ struct GeminiBridgeView: View {
     @ViewBuilder
     private var settingsContent: some View {
         if let draft = configurationDraft {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: DSTokens.Space.lg + 2) {
                 executionProfileCard(draft)
-                gatewayModeCard
 
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            allowedFoldersCard(draft)
-                            oauthCallbacksCard(draft)
-                        }
-                        .frame(minWidth: 330, maxWidth: .infinity, alignment: .leading)
-
-                        VStack(alignment: .leading, spacing: 14) {
-                            capabilitiesCard(draft)
-                            macOSPermissionsCard
-                            storageCard
-                        }
-                        .frame(minWidth: 300, maxWidth: .infinity, alignment: .leading)
-                    }
-                    VStack(alignment: .leading, spacing: 14) {
+                DSIntrinsicSplit(primaryMinWidth: 320, secondaryMinWidth: 280, secondaryWeight: 0.46, spacing: DSTokens.Space.lg + 2) {
+                    VStack(alignment: .leading, spacing: DSTokens.Space.lg + 2) {
                         allowedFoldersCard(draft)
-                        capabilitiesCard(draft)
                         oauthCallbacksCard(draft)
+                    }
+                    VStack(alignment: .leading, spacing: DSTokens.Space.lg + 2) {
+                        capabilitiesCard(draft)
                         macOSPermissionsCard
                         storageCard
                     }
                 }
-                OWNClientPermissionsView(serviceRunning: snapshot.isCanonicalInstallation && snapshot.serviceLoaded
-                    && snapshot.serviceIdentityVerified && snapshot.pid != nil
-                    && snapshot.listenerVerified == true && snapshot.localIdentityVerified)
-                    .padding(12)
-                    .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous))
-                    .accessibilityIdentifier("remote-access.client-permissions")
-                OWNNativeGUIApprovalView()
-                    .padding(12)
-                    .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous))
+                DisclosureGroup("Native GUI diagnostics") { OWNNativeGUIApprovalView().padding(.vertical, DSTokens.Space.md) }
                     .accessibilityIdentifier("remote-access.native-gui-lab")
             }
         } else {
@@ -700,21 +645,14 @@ struct GeminiBridgeView: View {
             HStack {
                 sectionTitle("Execution Profile")
                 Spacer(minLength: 4)
-                Text(selectedProfile == .restricted ? "Read-only default" : "Elevated commands")
+                Text(selectedProfile == .restricted ? "Restricted commands" : "Elevated commands")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(selectedProfile == .restricted ? WorkspaceStyle.positive : WorkspaceStyle.caution)
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    ForEach(GeminiBridgeCommandProfile.allCases) { profile in
-                        profileOption(profile, selected: selectedProfile == profile)
-                    }
-                }
-                VStack(spacing: 8) {
-                    ForEach(GeminiBridgeCommandProfile.allCases) { profile in
-                        profileOption(profile, selected: selectedProfile == profile)
-                    }
+            DSIntrinsicGrid(minItemWidth: 165, horizontalSpacing: DSTokens.Space.md, verticalSpacing: DSTokens.Space.md) {
+                ForEach(GeminiBridgeCommandProfile.allCases) { profile in
+                    profileOption(profile, selected: selectedProfile == profile)
                 }
             }
             .accessibilityIdentifier("gemini-bridge.command-profile")
@@ -931,7 +869,7 @@ struct GeminiBridgeView: View {
                     .padding(.vertical, 3)
                 }
             }
-            Text("Approved agents share these roots today. Per-client scoping is planned.")
+            Text("Host limit. Each new client needs its own exact folder grant.")
                 .font(.system(size: 11))
                 .foregroundStyle(WorkspaceStyle.mutedInk)
         }
@@ -993,6 +931,17 @@ struct GeminiBridgeView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .accessibilityIdentifier("gemini-bridge.native-oauth-callbacks")
+            Toggle(isOn: Binding(
+                get: { configurationDraft?.allowDeviceAuthorization ?? false },
+                set: { configurationDraft?.allowDeviceAuthorization = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Cloud device pairing").font(.system(size: 12, weight: .medium))
+                    Text("Pair an independent client by code; every new client needs local owner approval and separate access grants.")
+                        .font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk).fixedSize(horizontal: false, vertical: true)
+                }
+            }.toggleStyle(.switch).controlSize(.small)
+                .accessibilityIdentifier("gemini-bridge.device-oauth")
             WorkspaceSeparator()
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(draft.oauthRedirectURIs, id: \.self) { uri in
@@ -1083,7 +1032,7 @@ struct GeminiBridgeView: View {
 
     private func capabilitiesCard(_ draft: GeminiBridgeConfiguration) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Capabilities")
+            sectionTitle("Host capability limits")
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], alignment: .leading, spacing: 9) {
                 capabilityToggle("Read files", keyPath: \.fileRead, draft: draft)
                 capabilityToggle("Write files", keyPath: \.fileWrite, draft: draft)
@@ -1155,41 +1104,18 @@ struct GeminiBridgeView: View {
     }
 
     private var macOSPermissionsCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            sectionTitle("macOS Permissions")
-            VStack(alignment: .leading, spacing: 0) {
-                dataRow("Remote GUI over HTTPS", value: "Disabled")
-                WorkspaceSeparator()
-                dataRow("Native GUI lease", value: "Local test fixture", tint: WorkspaceStyle.mutedInk)
-                WorkspaceSeparator()
-                dataRow(
-                    "Accessibility",
-                    value: snapshot.accessibilityGranted ? "Granted" : "Not granted",
-                    tint: snapshot.accessibilityGranted ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk
-                )
-                WorkspaceSeparator()
-                dataRow(
-                    "Screen Recording",
-                    value: snapshot.screenRecordingGranted ? "Granted" : "Not granted",
-                    tint: snapshot.screenRecordingGranted ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk
-                )
-            }
-            Button {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
-                    NSWorkspace.shared.open(url)
+        Button { onSelectSection(.computerUse) } label: {
+            HStack(spacing: 8) {
+                WorkspaceIconSlot(symbol: "desktopcomputer", size: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Computer Use").font(.system(size: 13, weight: .semibold)).foregroundStyle(WorkspaceStyle.inkPrimary)
+                    Text("Choose window, manage macOS permissions").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
                 }
-            } label: {
-                Label("Open Privacy & Security", systemImage: "arrow.up.right.square")
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .buttonStyle(.link)
-            .accessibilityIdentifier("remote-access.privacy-settings")
-        }
-        .padding(12)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-        )
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+            }.padding(8)
+        }.buttonStyle(WorkspaceButton(restingFill: true))
+        .accessibilityIdentifier("remote-access.computer-use")
     }
 
     /// Single consolidated Storage surface for the entire Remote Access tab.
@@ -1232,5 +1158,80 @@ struct GeminiBridgeView: View {
         .accessibilityLabel("Open \(title.lowercased()) folder")
         .accessibilityIdentifier(identifier)
         .help("Open \(title.lowercased()) folder in Finder")
+    }
+}
+
+
+/// One local owner target + required OS permission surface. A selection is not
+/// remote authorization. Observation is one-shot, explicit, in memory only.
+private struct OWNComputerUseWorkspace: View {
+    let serviceRunning: Bool
+    @StateObject private var board = OWNTaskBoardModel()
+    @BridgeState private var target: OWNComputerUseWindowTarget?
+    @BridgeState private var preview: NSImage?
+    @BridgeState private var previewConsent = false
+    @BridgeState private var busy = false
+    @BridgeState private var notice: String?
+    @BridgeState private var showDiagnostics = false
+    @BridgeState private var previewGeneration = UUID()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            DSIntrinsicSplit(primaryMinWidth: 280, secondaryMinWidth: 260, secondaryWeight: 0.43, spacing: 12) {
+                OWNComputerUseTargetView(verifiedDeviceID: board.identity?.deviceID) { selection in
+                    target = selection; preview = nil; notice = nil; previewGeneration = UUID()
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    OWNComputerUsePermissionWizard()
+                    WorkspaceSeparator()
+                    Text("Selected window").font(.system(size: 13, weight: .semibold)).foregroundStyle(WorkspaceStyle.inkPrimary)
+                    if let target {
+                        Text(verbatim: target.title).font(.system(size: 12)).lineLimit(2)
+                        Button { previewConsent = true } label: {
+                            Label(busy ? "Capturing…" : "Focus and preview", systemImage: "eye")
+                        }.buttonStyle(WorkspaceButton(restingFill: true)).disabled(busy)
+                    } else {
+                        Text("Select an eligible window to preview it.").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+                    }
+                    if let notice { Text(notice).font(.system(size: 11)).foregroundStyle(WorkspaceStyle.caution).fixedSize(horizontal: false, vertical: true) }
+                    if let preview { Image(nsImage: preview).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: .infinity).accessibilityLabel("Local selected window preview") }
+                    WorkspaceSeparator()
+                    Text("Remote input is not enabled. Local target selection and OS permissions alone cannot grant a client control.").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk).fixedSize(horizontal: false, vertical: true)
+                    DisclosureGroup("Native input diagnostics", isExpanded: $showDiagnostics) { OWNNativeGUIApprovalView() }
+                }
+            }
+        }
+        .task(id: serviceRunning) { await board.poll(serviceRunning: serviceRunning) }
+        .onDisappear { preview = nil; previewGeneration = UUID(); target = nil }
+        .alert("Preview selected window?", isPresented: $previewConsent, presenting: target) { selected in
+            Button("Cancel", role: .cancel) {}
+            Button("Preview") { Task { await capture(selected) } }
+        } message: { selected in
+            Text("Focus \(selected.applicationName), then capture only the selected non-sensitive window once. The preview stays in this app and is not sent to agents.")
+        }
+        .accessibilityIdentifier("own.computer-use.workspace")
+    }
+
+    @MainActor private func capture(_ selected: OWNComputerUseWindowTarget) async {
+        guard !busy, target?.identifiesSameWindow(as: selected) == true, selected.validated() != nil,
+              let app = NSRunningApplication(processIdentifier: selected.pid) else { notice = "Window no longer matches the selected target."; return }
+        busy = true; notice = nil; preview = nil
+        let generation = previewGeneration
+        defer { busy = false }
+        guard app.activate(options: [.activateIgnoringOtherApps]) else { notice = "Could not focus the selected application."; return }
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+            guard generation == previewGeneration, selected.validated() != nil else { return }
+            let approved = try OWNNativeWindowCapture(ownerSelectedPID: selected.pid, expectedBundleID: selected.bundleID,
+                expectedWindowID: selected.windowID, expectedWindowTitle: selected.title, ownerConfirmedNonSensitiveWindow: true)
+            let image = try await approved.capture()
+            guard generation == previewGeneration, target?.identifiesSameWindow(as: selected) == true else { return }
+            guard let decoded = NSImage(data: image.png) else { notice = "Preview could not be decoded."; return }
+            preview = decoded
+            NSApp.activate(ignoringOtherApps: true)
+        } catch {
+            guard generation == previewGeneration else { return }
+            notice = (error as? OWNNativeWindowCapture.Failure)?.errorDescription ?? "Preview unavailable. Select the window and try again."
+        }
     }
 }

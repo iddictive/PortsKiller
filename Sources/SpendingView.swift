@@ -269,22 +269,7 @@ struct SpendingView: View {
     }
 
     private func issueBanner(_ message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11.5))
-                .foregroundStyle(WorkspaceStyle.caution)
-            Text(message)
-                .font(.system(size: 12))
-                .foregroundStyle(WorkspaceStyle.inkPrimary)
-                .lineLimit(2)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
-        )
+        DSBanner(message: message, tone: .caution, symbol: "exclamationmark.triangle.fill")
     }
 
     // MARK: - Minimal Empty State
@@ -314,7 +299,7 @@ struct SpendingView: View {
                 .padding(.top, 4)
             }
 
-            HStack(spacing: 8) {
+            DSFlowLayout(horizontalSpacing: DSTokens.Space.md, verticalSpacing: DSTokens.Space.md) {
                 quickPickButton(title: "OpenAI", symbol: OperationsCostProvider.openAI.symbolName, color: SpendingProviderCategory.aiModels.accentColor) {
                     openCatalog(tab: .apis, provider: .openAI)
                 }
@@ -328,7 +313,7 @@ struct SpendingView: View {
                     openCatalog(tab: .cloudCSV)
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, DSTokens.Space.sm)
 
             Spacer(minLength: 48)
         }
@@ -354,101 +339,86 @@ struct SpendingView: View {
     // MARK: - Unified Infographic Overview Card
 
     private var overviewCard: some View {
-        HStack(alignment: .center, spacing: 20) {
-            // Left: Donut + pace/budget + category shares
-            HStack(alignment: .center, spacing: 18) {
-                donutChart
-                    .frame(width: 100, height: 100)
+        DSSurfaceCard(padding: DSTokens.Space.xl, spacing: DSTokens.Space.lg) {
+            DSIntrinsicSplit(primaryMinWidth: 250, secondaryMinWidth: 200, secondaryWeight: 0.46, spacing: DSTokens.Space.xl) {
+                // Left: Donut + pace/budget + category shares
+                HStack(alignment: .center, spacing: DSTokens.Space.xl) {
+                    donutChart
+                        .frame(width: 100, height: 100)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(verbatim: "\(formatCurrency(summary.dailyBurnRateUSD))/d")
-                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(WorkspaceStyle.mutedInk)
+                    VStack(alignment: .leading, spacing: DSTokens.Space.md) {
+                        HStack(alignment: .firstTextBaseline, spacing: DSTokens.Space.md) {
+                            Text(verbatim: "\(formatCurrency(summary.dailyBurnRateUSD))/d")
+                                .dsText(.bodyMedium, color: DSTokens.Color.inkSecondary)
+                                .monospacedDigit()
 
-                        Button {
-                            budgetDraft = monthlyBudgetText
-                            editingBudget = true
-                        } label: {
-                            budgetInlineLabel
-                        }
-                        .buttonStyle(.plain)
-                        .help("Edit monthly budget")
-                    }
-
-                    if let budget = monthlyBudgetAmount {
-                        let ratio = min(
-                            NSDecimalNumber(decimal: summary.totalMonthlyUSD).doubleValue
-                                / max(NSDecimalNumber(decimal: budget).doubleValue, 0.01),
-                            1.0
-                        )
-                        let over = summary.totalMonthlyUSD > budget
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(WorkspaceStyle.track)
-                                Capsule()
-                                    .fill(over ? WorkspaceStyle.negative : (ratio >= 0.85 ? WorkspaceStyle.caution : WorkspaceStyle.positive))
-                                    .frame(width: max(4, geo.size.width * ratio))
+                            Button {
+                                budgetDraft = monthlyBudgetText
+                                editingBudget = true
+                            } label: {
+                                budgetInlineLabel
                             }
+                            .buttonStyle(.plain)
+                            .help("Edit monthly budget")
                         }
-                        .frame(height: 4)
-                    }
 
-                    if !categoryShares.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(categoryShares, id: \.category) { entry in
-                                let isSelected = selectedCategory == entry.category
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.14)) {
-                                        selectedCategory = isSelected ? nil : entry.category
+                        if let budget = monthlyBudgetAmount {
+                            let ratio = min(
+                                NSDecimalNumber(decimal: summary.totalMonthlyUSD).doubleValue
+                                    / max(NSDecimalNumber(decimal: budget).doubleValue, 0.01),
+                                1.0
+                            )
+                            let over = summary.totalMonthlyUSD > budget
+                            DSMeterBar(
+                                fraction: ratio,
+                                tint: over ? DSTokens.Color.negative : (ratio >= 0.85 ? DSTokens.Color.caution : DSTokens.Color.positive),
+                                height: DSTokens.Size.barHeight,
+                                minVisibleWidth: 4
+                            )
+                        }
+
+                        if !categoryShares.isEmpty {
+                            VStack(alignment: .leading, spacing: DSTokens.Space.xs) {
+                                ForEach(categoryShares, id: \.category) { entry in
+                                    let isSelected = selectedCategory == entry.category
+                                    Button {
+                                        withAnimation(.easeOut(duration: 0.14)) {
+                                            selectedCategory = isSelected ? nil : entry.category
+                                        }
+                                    } label: {
+                                        HStack(spacing: DSTokens.Space.sm) {
+                                            DSStatusDot(color: entry.category.accentColor)
+                                            Text(entry.category.shortLabel)
+                                                .dsText(isSelected ? .calloutSemibold : .callout, color: isSelected ? DSTokens.Color.inkPeak : DSTokens.Color.inkSecondary)
+                                            Spacer(minLength: DSTokens.Space.md)
+                                            Text(verbatim: formatWholeOrCents(entry.amount))
+                                                .dsText(.calloutMedium, color: DSTokens.Color.inkPrimary)
+                                                .monospacedDigit()
+                                        }
+                                        .padding(.horizontal, DSTokens.Space.xs + 1)
+                                        .padding(.vertical, DSTokens.Space.xxs)
+                                        .background(
+                                            isSelected ? DSTokens.Color.selected : .clear,
+                                            in: RoundedRectangle(cornerRadius: DSTokens.Radius.xs, style: .continuous)
+                                        )
+                                        .contentShape(Rectangle())
                                     }
-                                } label: {
-                                    HStack(spacing: 7) {
-                                        Circle()
-                                            .fill(entry.category.accentColor)
-                                            .frame(width: 6, height: 6)
-                                        Text(entry.category.shortLabel)
-                                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                            .foregroundStyle(isSelected ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
-                                        Spacer(minLength: 8)
-                                        Text(verbatim: formatWholeOrCents(entry.amount))
-                                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                            .foregroundStyle(WorkspaceStyle.inkPrimary)
-                                    }
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        isSelected ? WorkspaceStyle.selected : .clear,
-                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    )
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
+                            .padding(.top, DSTokens.Space.xxs)
                         }
-                        .padding(.top, 2)
                     }
+                    .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Rectangle()
-                .fill(WorkspaceStyle.hairline)
-                .frame(width: 1)
-                .padding(.vertical, 4)
-
-            // Right: Daily chart when available, otherwise top-4 mini share bars
-            rightInfographic
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Right: Daily chart when available, otherwise top-4 mini share bars
+                rightInfographic
+                    .frame(minHeight: 118, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .frame(height: 158)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-        )
     }
 
     @ViewBuilder
@@ -602,15 +572,7 @@ struct SpendingView: View {
                                 .foregroundStyle(WorkspaceStyle.inkPrimary)
                                 .lineLimit(1)
                                 .frame(width: 84, alignment: .leading)
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(WorkspaceStyle.track)
-                                    Capsule()
-                                        .fill(item.category.accentColor.opacity(0.85))
-                                        .frame(width: max(4, geo.size.width * ratio))
-                                }
-                            }
-                            .frame(height: 5)
+                            DSMeterBar(fraction: ratio, tint: item.category.accentColor.opacity(0.85), height: 5, minVisibleWidth: 4)
                             Text(verbatim: item.primaryValue)
                                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                                 .foregroundStyle(WorkspaceStyle.inkPrimary)
@@ -688,16 +650,7 @@ struct SpendingView: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if ratio > 0 {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(WorkspaceStyle.track)
-                            Capsule()
-                                .fill(item.category.accentColor.opacity(0.78))
-                                .frame(width: max(4, geo.size.width * ratio))
-                        }
-                    }
-                    .frame(height: 4)
-                    .frame(maxWidth: .infinity)
+                    DSMeterBar(fraction: ratio, tint: item.category.accentColor.opacity(0.78), height: DSTokens.Size.barHeight, minVisibleWidth: 4)
                 } else {
                     Spacer(minLength: 8)
                 }
@@ -1053,8 +1006,8 @@ struct SpendingCatalogSheet: View {
                 }
             }
         }
-        .padding(18)
-        .frame(width: 480, height: 440)
+        .padding(DSTokens.Space.xl + 2)
+        .frame(minWidth: 420, idealWidth: 480, maxWidth: 560, minHeight: 380, idealHeight: 440, maxHeight: 560)
         .background(WorkspaceStyle.canvas(solid: reduceTransparency))
         .onAppear {
             if let provider = selectedProvider {
@@ -1101,7 +1054,7 @@ struct SpendingCatalogSheet: View {
             )
 
             if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                HStack(spacing: 6) {
+                DSFlowLayout(horizontalSpacing: DSTokens.Space.sm, verticalSpacing: DSTokens.Space.sm) {
                     categoryFilterChip(title: "All", active: filterCategory == nil) { filterCategory = nil }
                     ForEach(SpendingProviderCategory.allCases) { cat in
                         categoryFilterChip(title: cat.shortLabel, active: filterCategory == cat) {
@@ -1158,14 +1111,7 @@ struct SpendingCatalogSheet: View {
     }
 
     private func categoryFilterChip(title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? WorkspaceStyle.ink : WorkspaceStyle.mutedInk)
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-        }
-        .buttonStyle(WorkspaceButton(selected: active, restingFill: !active, cornerRadius: 7))
+        DSFilterChip(title: title, active: active, action: action)
     }
 
     // MARK: Drilled Provider Setup (1–2 Inputs, Zero Prose, Zero Nested Card)

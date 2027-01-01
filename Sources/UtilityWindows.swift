@@ -56,6 +56,9 @@ final class UtilityWindows: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         bridgePollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.bridgeModel.refresh()
+                if let state = self?.bridgeModel.snapshot {
+                    await OWNWakeSupervisor.shared.tick(serviceRunning: state.isCanonicalInstallation && state.serviceLoaded && state.serviceIdentityVerified && state.listenerVerified == true && state.localIdentityVerified)
+                }
                 try? await Task.sleep(for: .seconds(20))
             }
         }

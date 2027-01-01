@@ -4,63 +4,48 @@ import SwiftUI
 private typealias WorkspaceState<Value> = SwiftUI.State<Value>
 
 enum WorkspaceStyle {
-    // True translucent native macOS vibrancy surfaces (zero muddy opaque grey slabs or nested boxes-in-boxes).
-    // Reserve opaque fallbacks strictly for Accessibility Reduce Transparency / Increased Contrast.
-    static let surfaceL0 = adaptiveGray(dark: 0.067, light: 0.961)
-    static let surfaceRail = adaptiveRGBA(dark: (0.0, 0.0, 0.0, 0.26), light: (0.0, 0.0, 0.0, 0.045))
-    static let surfaceL2 = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.045), light: (0.0, 0.0, 0.0, 0.035))
-    static let surfaceWell = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.055), light: (0.0, 0.0, 0.0, 0.045))
-    static let surfaceInput = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.055))
-    static let surfacePopover = adaptiveRGBA(dark: (0.055, 0.055, 0.062, 0.42), light: (0.98, 0.98, 0.99, 0.56))
+    // Canonical façade delegating to DSTokens so there is one single source of truth.
+    static let surfaceL0 = DSTokens.Color.surfaceL0
+    static let surfaceRail = DSTokens.Color.surfaceRail
+    static let surfaceL2 = DSTokens.Color.surfaceL2
+    static let surfaceWell = DSTokens.Color.surfaceWell
+    static let surfaceInput = DSTokens.Color.surfaceInput
+    static let surfacePopover = DSTokens.Color.surfacePopover
 
-    static let ink = adaptiveGray(dark: 0.960, light: 0.078)              // peak
-    static let inkPrimary = adaptiveGray(dark: 0.865, light: 0.149)       // primary
-    static let mutedInk = adaptiveGray(dark: 0.595, light: 0.380)         // secondary
-    static let subtleInk = adaptiveGray(dark: 0.435, light: 0.540)        // tertiary
-    static let disabledInk = adaptiveGray(dark: 0.295, light: 0.720)      // disabled
+    static let ink = DSTokens.Color.inkPeak
+    static let inkPrimary = DSTokens.Color.inkPrimary
+    static let mutedInk = DSTokens.Color.inkSecondary
+    static let subtleInk = DSTokens.Color.inkTertiary
+    static let disabledInk = DSTokens.Color.inkDisabled
 
-    // Restrained semantic colors — strictly for real status, heat thresholds, and live ports.
-    static let positive = adaptive(dark: (0.204, 0.827, 0.600), light: (0.082, 0.502, 0.239))
-    static let portAccent = adaptive(dark: (0.290, 0.865, 0.710), light: (0.060, 0.510, 0.380))
-    static let caution = adaptive(dark: (0.935, 0.675, 0.275), light: (0.725, 0.340, 0.035))
-    static let negative = adaptive(dark: (0.955, 0.405, 0.355), light: (0.785, 0.155, 0.155))
-    static let accentBlue = adaptive(dark: (0.390, 0.695, 0.985), light: (0.110, 0.420, 0.820))
-    static let accentViolet = adaptive(dark: (0.695, 0.545, 0.980), light: (0.430, 0.260, 0.780))
+    static let positive = DSTokens.Color.positive
+    static let portAccent = DSTokens.Color.portAccent
+    static let caution = DSTokens.Color.caution
+    static let negative = DSTokens.Color.negative
+    static let accentBlue = DSTokens.Color.accentBlue
+    static let accentViolet = DSTokens.Color.accentViolet
 
-    // Let native NSVisualEffectView (.hudWindow) vibrancy shine through smoked obsidian glass.
-    static func canvas(solid: Bool) -> Color {
-        solid ? surfaceL0 : adaptiveRGBA(dark: (0.035, 0.035, 0.042, 0.54), light: (0.97, 0.97, 0.98, 0.70))
-    }
+    static func canvas(solid: Bool) -> Color { DSTokens.Color.canvas(solid: solid) }
+    static func memoryHeatColor(megabytes: Double) -> Color { DSTokens.Color.memoryHeat(megabytes: megabytes) }
+    static func cpuHeatColor(percent: Double) -> Color { DSTokens.Color.cpuHeat(percent: percent) }
 
-    static func memoryHeatColor(megabytes: Double) -> Color {
-        if megabytes >= 2048 { return negative }
-        if megabytes >= 500 { return caution }
-        return inkPrimary
-    }
+    static let hairline = DSTokens.Color.hairline
+    static let group = DSTokens.Color.surfaceL2
+    static let control = DSTokens.Color.control
+    static let selectionEdge = DSTokens.Color.selectionEdge
+    static let selected = DSTokens.Color.selected
+    static let selectedHovered = DSTokens.Color.selectedHovered
+    static let hovered = DSTokens.Color.hovered
+    static let rowHovered = DSTokens.Color.rowHovered
+    static let controlHovered = DSTokens.Color.controlHovered
+    static let pressed = DSTokens.Color.pressed
+    static let track = DSTokens.Color.track
+    static let barFill = DSTokens.Color.barFill
 
-    static func cpuHeatColor(percent: Double) -> Color {
-        if percent >= 80 { return negative }
-        if percent >= 25 { return caution }
-        return inkPrimary
-    }
-
-    static let hairline = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.070))
-    static let group = surfaceL2
-    static let control = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.060))
-    static let selectionEdge = Color.primary.opacity(0.16)
-    static let selected = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.120), light: (0.0, 0.0, 0.0, 0.095))
-    static let selectedHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.160), light: (0.0, 0.0, 0.0, 0.125))
-    static let hovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.045))
-    static let rowHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.065), light: (0.0, 0.0, 0.0, 0.045))
-    static let controlHovered = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.125), light: (0.0, 0.0, 0.0, 0.095))
-    static let pressed = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.175), light: (0.0, 0.0, 0.0, 0.140))
-    static let track = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.075), light: (0.0, 0.0, 0.0, 0.080))
-    static let barFill = adaptiveRGBA(dark: (1.0, 1.0, 1.0, 0.340), light: (0.0, 0.0, 0.0, 0.350))
-
-    static let gutter: CGFloat = 24
-    static let controlRadius: CGFloat = 9
-    static let wellRadius: CGFloat = 10
-    static let groupRadius: CGFloat = 14
+    static let gutter: CGFloat = DSTokens.Space.gutter
+    static let controlRadius: CGFloat = DSTokens.Radius.md
+    static let wellRadius: CGFloat = DSTokens.Radius.well
+    static let groupRadius: CGFloat = DSTokens.Radius.group
 
     static func cleanSegments(_ raw: String) -> [String] {
         raw.components(separatedBy: "·")
@@ -72,26 +57,14 @@ enum WorkspaceStyle {
         dark: (CGFloat, CGFloat, CGFloat),
         light: (CGFloat, CGFloat, CGFloat)
     ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let rgb = isDark ? dark : light
-            return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
-        })
+        DSTokens.Color.adaptive(dark: dark, light: light)
     }
 
     static func adaptiveRGBA(
         dark: (CGFloat, CGFloat, CGFloat, CGFloat),
         light: (CGFloat, CGFloat, CGFloat, CGFloat)
     ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let rgba = isDark ? dark : light
-            return NSColor(srgbRed: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
-        })
-    }
-
-    private static func adaptiveGray(dark: CGFloat, light: CGFloat) -> Color {
-        adaptive(dark: (dark, dark, dark), light: (light, light, light))
+        DSTokens.Color.adaptiveRGBA(dark: dark, light: light)
     }
 }
 

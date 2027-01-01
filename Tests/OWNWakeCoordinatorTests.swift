@@ -48,7 +48,7 @@ enum OWNWakeCoordinatorContractChecks {
                           profileID: UUID(), provider: provider,
                           gmailAccountID: String(repeating: accountCharacter, count: 64))
             credential = .init(accountID: route.gmailAccountID!, email: "fixture-sender@gmail.com", accessToken: "dummy-access-token")
-            recipient = provider == .dot ? "fixture-inbox@example.test" : "gemini@google.com"
+            recipient = provider == .dot ? "fixture-inbox@example.test" : (provider == .geminiInboxMonitor ? credential.email : "gemini@google.com")
             try expect(registry.save(route), "save route")
             if enabled { try expect(registry.setOwnerOptIn(id: route.id, enabled: true), "opt-in route") }
         }
@@ -60,7 +60,7 @@ enum OWNWakeCoordinatorContractChecks {
             let provider: OWNAgentProvider = route.provider == .dot ? .dotAgent : .geminiAgent
             let capability: OWNAgentWakeCapability = route.provider == .dot
                 ? .dotMailSignal(ownerSenderVerified: true, inboxActive: true)
-                : .geminiEmailNewTask(samePersonalGmailVerified: true)
+                : (route.provider == .geminiInboxMonitor ? .geminiInboxMonitor(ownerSenderVerified: true, inboxMonitorConfigured: true) : .geminiEmailNewTask(samePersonalGmailVerified: true))
             return .init(routeContext: .init(verifiedDeviceID: route.deviceID, verifiedBoardID: route.boardID,
                     boardParticipantAliases: participant ? [route.participantAlias] : [],
                     participantAlias: route.participantAlias, verifiedProfileID: route.profileID,
@@ -90,6 +90,101 @@ enum OWNWakeCoordinatorContractChecks {
     private static func proposal(_ result: OWNWakePreparation) throws -> OWNWakeProposal {
         guard case .proposed(let proposal) = result else { throw Failure.expectation("expected proposal: \(result)") }
         return proposal
+    }
+
+    /// Mock network and temporary storage only. Verify deterministic cadence,
+    /// self-mail scope, explicit monitor receipts, and legacy digest migration.
+    @MainActor
+    static func monitorAndBurst() async throws -> [String] {
+        let start = 3_599.0
+        let id = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+        let policy = OWNWakeRoutePolicy(ownerOptIn: true, cooldownSeconds: 60, maxAttemptsPerHour: 15, burst: .init())
+        try expect(policy.isValid && policy.allowsDispatch(now: start, attemptTimes: [], routeID: id), "burst first eligible")
+        var times = [start]
+        for _ in 0..<2 {
+            let last = times.last!
+            let next = policy.nextEligibleDispatchTime(now: last, attemptTimes: times, routeID: id)!
+            try expect((20...30).contains(Int(next - last)), "burst spacing")
+            try expect(policy.nextEligibleDispatchTime(now: last + 1, attemptTimes: times, routeID: id) == next, "stable cross-hour seed")
+            try expect(!policy.allowsDispatch(now: next - 0.01, attemptTimes: times, routeID: id) && policy.allowsDispatch(now: next, attemptTimes: times, routeID: id), "same admission and countdown")
+            times.append(next)
+        }
+        let rest = policy.nextEligibleDispatchTime(now: times.last!, attemptTimes: times, routeID: id)!
+        try expect((120...180).contains(Int(rest - times.last!)), "third wake cooling")
+        times.append(rest)
+        let nextBurstGap = policy.nextEligibleDispatchTime(now: rest, attemptTimes: times, routeID: id)!
+        try expect((20...30).contains(Int(nextBurstGap - rest)), "new burst after rest")
+        let cap = (0..<15).map { 10_000.0 + Double($0) * 100 }
+        try expect(policy.nextEligibleDispatchTime(now: cap.last!, attemptTimes: cap, routeID: id) == cap.first! + 3_600, "rolling cap 15")
+        try expect(!policy.allowsDispatch(now: start, attemptTimes: [.nan], routeID: id), "invalid clock fail closed")
+        var bad = policy; bad.burst?.maximumRestSeconds = 181
+        try expect(!bad.isValid, "bound jitter")
+
+        let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("OWNMonitorTests-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let fixture = try Fixture(folder: folder, provider: .geminiInboxMonitor)
+        let mock = Mock(file: fixture.file)
+        let coordinator = OWNWakeCoordinator(registry: fixture.registry, configurationFolder: fixture.folder, transport: .init(client: mock))
+        try expect(coordinator.prepare(routeID: fixture.route.id, snapshot: fixture.snapshot(recipientOverride: "gemini@google.com"), now: 10_000) == .hold(.invalidBinding), "monitor refuses new-chat route")
+        let pending = try proposal(coordinator.prepare(routeID: fixture.route.id, snapshot: fixture.snapshot(), now: 10_000))
+        try expect(pending.intent.route == .geminiInboxMonitor && pending.recipientAddress == fixture.credential.email, "monitor exact account destination")
+        guard let grant = coordinator.approve(pending, ownerConfirmedExactDispatch: true, now: 10_000) else { throw Failure.expectation("monitor grant") }
+        let result = await coordinator.dispatch(approval: grant, current: { fixture.snapshot() }, credential: { _ in fixture.credential }, now: { 10_000 })
+        try expect(result == .submitted && (try fixture.record(coordinator)?.phase) == .submitted, "submitted not active")
+        try expect(!coordinator.recordVerifiedOutcome(proposal: pending, outcome: .acknowledged, now: 10_001), "monitor ack must be Board poll")
+        try expect(coordinator.recordVerifiedOutcome(proposal: pending, outcome: .boardPollAcknowledged, now: 10_001), "verified poll ack")
+        let count = await mock.state().0
+        try expect(count == 1, "one mock submission")
+
+        var changed = fixture.registry.routes[0]
+        let old = OWNWakeCoordinator.automaticDigest(route: changed, sender: fixture.credential.email, recipient: fixture.recipient)
+        changed.policy = policy
+        let burstDigest = OWNWakeCoordinator.automaticDigest(route: changed, sender: fixture.credential.email, recipient: fixture.recipient)
+        try expect(old != burstDigest && fixture.registry.save(changed), "changed pacing needs new consent")
+        try expect(fixture.registry.routes[0].policy.automaticConsentDigest == nil, "no inherited automatic grant")
+        try expect(fixture.registry.setAutomaticWake(id: changed.id, digest: burstDigest), "explicit burst grant")
+        let reopened = OWNWakeRouteRegistry(configurationFolder: fixture.folder)
+        try expect(reopened.routes[0].policy.burst == policy.burst && reopened.routes[0].policy.automaticConsentDigest == burstDigest, "persisted burst and digest")
+        let oldRecord = try coordinator.persistedRecords(deviceID: changed.deviceID, boardID: changed.boardID)[pending.intent.taskID]
+        try expect(oldRecord?.intent.route == .geminiInboxMonitor, "distinct monitor route persisted")
+        let invalidDestination = OWNWakeProfilesModel.candidate(id: UUID(), name: "fixture", provider: .geminiInboxMonitor, sender: "fixture@gmail.com", recipient: "gemini@google.com")
+        try expect(invalidDestination == nil, "monitor profile strict self-mail")
+        let legacyFolder = folder.appendingPathComponent("legacy")
+        let legacy = try Fixture(folder: legacyFolder)
+        let legacyMock = Mock(file: legacy.file)
+        let legacyCoordinator = OWNWakeCoordinator(registry: legacy.registry, configurationFolder: legacyFolder, transport: .init(client: legacyMock))
+        let oldPending = try proposal(legacyCoordinator.prepare(routeID: legacy.route.id, snapshot: legacy.snapshot(), now: 10_000))
+        guard let oldGrant = legacyCoordinator.approve(oldPending, ownerConfirmedExactDispatch: true, now: 10_000) else { throw Failure.expectation("legacy pending grant") }
+        let oldResult = await legacyCoordinator.dispatch(approval: oldGrant, current: { legacy.snapshot() }, credential: { _ in legacy.credential }, now: { 10_000 })
+        try expect(oldResult == .submitted, "old route has pending receipt")
+        try expect(legacy.registry.setOwnerOptIn(id: legacy.route.id, enabled: false), "disable old route")
+        var monitor = OWNWakeRoute(id: UUID(), deviceID: legacy.route.deviceID, boardID: legacy.route.boardID,
+            participantAlias: legacy.route.participantAlias, profileID: UUID(), provider: .geminiInboxMonitor,
+            gmailAccountID: legacy.route.gmailAccountID, policy: policy)
+        try expect(legacy.registry.save(monitor), "separate migrated route")
+        try expect(legacy.registry.setAutomaticWake(id: monitor.id, digest: OWNWakeCoordinator.automaticDigest(route: monitor, sender: legacy.credential.email, recipient: legacy.credential.email)), "independent monitor consent")
+        monitor = legacy.registry.routes.first { $0.id == monitor.id }!
+        func snapshot(_ task: String, at time: Double) -> OWNWakeVerifiedSnapshot {
+            .init(routeContext: .init(verifiedDeviceID: monitor.deviceID, verifiedBoardID: monitor.boardID,
+                    boardParticipantAliases: [monitor.participantAlias], participantAlias: monitor.participantAlias,
+                    verifiedProfileID: monitor.profileID, profileProvider: .geminiInboxMonitor,
+                    verifiedGmailAccountID: monitor.gmailAccountID, accountVerified: true, profileVerified: true),
+                observation: .init(taskID: task, revision: 1, assignedActorID: monitor.participantAlias,
+                    claimedActorID: nil, state: .queued, observedAt: time, lastProgressAt: time - 900, verifiedObservation: true),
+                target: .init(actorID: monitor.participantAlias, targetID: monitor.id.uuidString.lowercased(),
+                    provider: .geminiAgent, capability: .geminiInboxMonitor(ownerSenderVerified: true, inboxMonitorConfigured: true)),
+                gates: .init(ownerOptIn: true, verifiedTarget: true, sessionLocked: false, userActive: false, quota: .available, policyAllows: true),
+                senderAddress: legacy.credential.email, recipientAddress: legacy.credential.email, recipientVerified: true)
+        }
+        try expect(legacyCoordinator.prepare(routeID: monitor.id, snapshot: snapshot(oldPending.intent.taskID, at: 10_001), now: 10_001) == .hold(.bindingChanged), "unresolved old task may never be repurposed")
+        try expect(try legacyCoordinator.nextDispatchTime(route: monitor, now: 10_001) != nil, "recent old route spend remains in actor cooldown")
+        let distinctTask = String(repeating: "f", count: 32)
+        let next = try proposal(legacyCoordinator.prepare(routeID: monitor.id, snapshot: snapshot(distinctTask, at: 10_040), now: 10_040))
+        try expect(next.intent.taskID == distinctTask && next.intent.route == .geminiInboxMonitor, "other ready task can proceed")
+        let oldEvidence = try legacyCoordinator.persistedRecords(deviceID: monitor.deviceID, boardID: monitor.boardID)[oldPending.intent.taskID]
+        try expect(oldEvidence?.phase == .submitted && oldEvidence?.intent.targetID == legacy.route.id.uuidString.lowercased(), "old receipt remained intact")
+        return ["deterministic-burst", "rolling-cap", "strict-monitor-scope", "real-receipt-semantics", "explicit-pacing-consent", "migration-pending-dedup"]
     }
 
     @MainActor
@@ -282,6 +377,11 @@ final class OWNWakeCoordinatorTests: XCTestCase {
     func testDurableOwnerAuthorizedWakeCoordinator() async throws {
         let checks = try await OWNWakeCoordinatorContractChecks.run()
         XCTAssertEqual(checks.count, 10)
+    }
+    @MainActor
+    func testMonitorAndBurst() async throws {
+        let checks = try await OWNWakeCoordinatorContractChecks.monitorAndBurst()
+        XCTAssertEqual(checks.count, 6)
     }
 }
 #endif

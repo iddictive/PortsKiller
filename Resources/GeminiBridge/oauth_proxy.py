@@ -38,6 +38,13 @@ AUTH_CODE_TTL = 300  # 5 minutes
 MAX_BODY = 16384
 MAX_CLIENTS = 128
 MAX_PENDING = 256
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+DEVICE_TTL = 300
+DEVICE_INTERVAL = 5
+DEVICE_PAIRING_TTL = 300
+MAX_DEVICE_PENDING = 16
+MAX_DEVICE_CLIENTS = 8
+DEVICE_ALPHABET = "BCDFGHJKLMNPQRSTVWXYZ"
 PKCE_CHALLENGE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 PKCE_VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 SECURITY_HEADERS = {
@@ -138,6 +145,7 @@ class OAuth21Store:
         public_base_url: str = "",
         allowed_redirect_uris: list[str] | None = None,
         allow_native_loopback_callbacks: bool = False,
+        allow_device_authorization: bool = False,
     ) -> None:
         self._owner_secret_bytes = owner_secret.encode("utf-8")
         self._static_token_bytes = static_mcp_token.encode("utf-8")
@@ -151,10 +159,23 @@ class OAuth21Store:
         if type(allow_native_loopback_callbacks) is not bool:
             raise ValueError("Invalid allow_native_loopback_callbacks")
         self._allow_native_loopback_callbacks = allow_native_loopback_callbacks
+        if type(allow_device_authorization) is not bool:
+            raise ValueError("Invalid allow_device_authorization")
+        self._allow_device_authorization = allow_device_authorization
+        if allow_device_authorization:
+            parsed=urlparse(self._public_base_url)
+            if (parsed.scheme!="https" or not parsed.hostname or parsed.path or parsed.query or
+                    parsed.fragment or parsed.username is not None or parsed.password is not None):
+                raise ValueError("Device authorization requires configured HTTPS public origin")
+        # Device secrets/codes and browser transactions are never persisted.
+        self.device_pending: dict[str,dict[str,Any]] = {}
+        self.device_browser: dict[str,dict[str,Any]] = {}
+        self._device_pairing_until: float | None = None
         self._allow_gemini_dcr = os.getenv("OAUTH_ALLOW_GEMINI_DCR", "").strip() == "1"
         self.pending: dict[str, dict[str, Any]] = {}
         self.rate: dict[str, deque] = {
-            "register": deque(), "authorize_get": deque(), "authorize_post": deque(), "token": deque()
+            "register": deque(), "authorize_get": deque(), "authorize_post": deque(), "token": deque(),
+            "device_start":deque(),"device_poll":deque(),"device_get":deque(),"device_post":deque(),"device_register":deque()
         }
 
         self.clients: dict[str, dict[str, Any]] = {}
@@ -176,6 +197,12 @@ class OAuth21Store:
 
     def _client_redirects_allowed(self, client_id: str) -> bool:
         client = self.clients.get(client_id)
+        if client and client.get("device_grant") is True:
+            method=client.get("token_endpoint_auth_method")
+            secret_hash=client.get("client_secret_hash")
+            return bool(self._allow_device_authorization and client.get("redirect_uris")==[] and (
+                        (method=="none" and secret_hash is None) or
+                        (method=="client_secret_post" and isinstance(secret_hash,str) and re.fullmatch(r"[a-f0-9]{64}",secret_hash))))
         redirects = client.get("redirect_uris", []) if client else []
         return bool(redirects) and all(self.redirect_allowed(uri) for uri in redirects)
 
@@ -226,8 +253,14 @@ class OAuth21Store:
 
     def _prune(self) -> None:
         now = time.time()
-        self.clients = {k:v for k,v in self.clients.items() if v.get("approved") or v.get("created_at", 0) > now - 900}
+        active_device_clients={v["client_id"] for v in self.device_pending.values() if v["exp"]>now}
+        self.clients = {k:v for k,v in self.clients.items() if v.get("approved") or
+                        (v.get("device_grant") is True and v.get("token_endpoint_auth_method")=="client_secret_post") or
+                        k in active_device_clients or v.get("created_at", 0) > now - 900}
         self.pending = {k:v for k,v in self.pending.items() if v["exp"] > now}
+        self.device_pending = {k:v for k,v in self.device_pending.items()
+                               if v["exp"]+DEVICE_TTL > now}
+        self.device_browser = {k:v for k,v in self.device_browser.items() if v["exp"]>now}
         self.used_refresh = {k:v for k,v in self.used_refresh.items() if v["exp"] > now}
         self.auth_codes = {k: v for k, v in self.auth_codes.items() if v["exp"] > now}
         self.access_tokens = {
@@ -261,6 +294,9 @@ class OAuth21Store:
         if not isinstance(body, dict):
             return 400, {"error": "invalid_request"}
         self._prune()
+        grant_types=body.get("grant_types")
+        if isinstance(grant_types,list) and DEVICE_GRANT in grant_types:
+            return self.register_public_device_client(body)
         if len(self.clients) >= MAX_CLIENTS:
             return 429, {"error": "temporarily_unavailable"}
         redirect_uris = body.get("redirect_uris", [])
@@ -366,7 +402,12 @@ class OAuth21Store:
             "family": family,
             "exp": now + REFRESH_TOKEN_TTL,
         }
-        self._save()
+        try:
+            self._save()
+        except BaseException:
+            self.access_tokens.pop(_sha256_hex(access_token),None)
+            self.refresh_tokens.pop(_sha256_hex(refresh_token),None)
+            raise
         return {
             "access_token": access_token,
             "token_type": "Bearer",
@@ -375,15 +416,257 @@ class OAuth21Store:
             "scope": scope,
         }
 
+    def is_device_client(self, client_id: str) -> bool:
+        return self.clients.get(client_id,{}).get("device_grant") is True
+
+    def register_public_device_client(self, body: dict[str,Any]) -> tuple[int,dict[str,Any]]:
+        """Opt-in RFC 8628 public client. Registration alone grants nothing."""
+        if not self._allow_device_authorization:
+            return 400,{"error":"unsupported_grant_type"}
+        if self.device_pairing_until is None:
+            return 403,{"error":"pairing_closed"}
+        self._prune()
+        if self.limited("device_register",6):
+            return 429,{"error":"temporarily_unavailable"}
+        name=body.get("client_name")
+        if (set(body)-{"client_name","grant_types","redirect_uris","token_endpoint_auth_method","response_types"} or
+                not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}",name) or
+                body.get("grant_types")!=[DEVICE_GRANT,"refresh_token"] or body.get("redirect_uris",[])!=[] or
+                body.get("token_endpoint_auth_method")!="none" or body.get("response_types",[])!=[]):
+            return 400,{"error":"invalid_client_metadata"}
+        if len(self.clients)>=MAX_CLIENTS or sum(c.get("device_grant") is True for c in self.clients.values())>=MAX_DEVICE_CLIENTS:
+            return 429,{"error":"temporarily_unavailable"}
+        cid=f"gmd_{secrets.token_urlsafe(24)}"
+        now=int(time.time())
+        self.clients[cid]={"client_id":cid,"client_name":name,"redirect_uris":[],
+                           "token_endpoint_auth_method":"none","client_secret_hash":None,
+                           "created_at":now,"device_grant":True,"approved":False}
+        try:
+            self._save()
+        except BaseException:
+            self.clients.pop(cid,None)
+            raise
+        return 201,{"client_id":cid,"client_id_issued_at":now,"client_name":name,"redirect_uris":[],
+                    "response_types":[],"token_endpoint_auth_method":"none","grant_types":[DEVICE_GRANT,"refresh_token"]}
+
+    def provision_device_client(self, label: str) -> tuple[int,dict[str,Any]]:
+        """Call ONLY after authenticated direct-loopback static owner check."""
+        self._prune()
+        if not self._allow_device_authorization:
+            return 403,{"error":"device_authorization_disabled"}
+        if not isinstance(label,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}",label):
+            return 400,{"error":"invalid_client_metadata"}
+        if len(self.clients)>=MAX_CLIENTS or sum(c.get("device_grant") is True for c in self.clients.values())>=MAX_DEVICE_CLIENTS:
+            return 429,{"error":"temporarily_unavailable"}
+        cid=f"gmd_{secrets.token_urlsafe(24)}"
+        secret=f"gms_{secrets.token_urlsafe(32)}"
+        self.clients[cid]={"client_id":cid,"client_name":label,"redirect_uris":[],
+                           "token_endpoint_auth_method":"client_secret_post","client_secret_hash":_sha256_hex(secret),
+                           "created_at":int(time.time()),"device_grant":True,"approved":False}
+        try:
+            self._save()
+        except BaseException:
+            self.clients.pop(cid,None)
+            raise
+        return 201,{"client_id":cid,"client_secret":secret,"client_name":label,
+                    "token_endpoint_auth_method":"client_secret_post",
+                    "grant_types":[DEVICE_GRANT,"refresh_token"]}
+
+    def revoke_device_client(self, client_id: str) -> bool:
+        """Owner only: remove dedicated client and its complete token families."""
+        if not self.is_device_client(client_id):
+            return False
+        return self.disconnect_client(client_id)
+
+    def disconnect_client(self, client_id: str) -> bool:
+        """Local owner only. Remove authorization and every token family before cleanup."""
+        if client_id not in self.clients:
+            return False
+        snapshot=(self.clients,self.access_tokens,self.refresh_tokens,self.used_refresh)
+        self.clients={k:v for k,v in self.clients.items() if k!=client_id}
+        self.access_tokens={k:v for k,v in self.access_tokens.items() if v.get("client_id")!=client_id}
+        self.refresh_tokens={k:v for k,v in self.refresh_tokens.items() if v.get("client_id")!=client_id}
+        self.used_refresh={k:v for k,v in self.used_refresh.items() if v.get("client_id")!=client_id}
+        try:
+            self._save()
+        except BaseException:
+            self.clients,self.access_tokens,self.refresh_tokens,self.used_refresh=snapshot
+            raise
+        self.device_pending={k:v for k,v in self.device_pending.items() if v["client_id"]!=client_id}
+        self.auth_codes={k:v for k,v in self.auth_codes.items() if v.get("client_id")!=client_id}
+        self.pending={k:v for k,v in self.pending.items() if v.get("params",{}).get("client_id")!=client_id}
+        return True
+
+    def _device_client_auth(self, form: dict[str,str]) -> bool:
+        cid=form.get("client_id","")
+        if not self.is_device_client(cid) or not self._client_redirects_allowed(cid):
+            return False
+        client=self.clients[cid]
+        if client["token_endpoint_auth_method"]=="none":
+            return not form.get("client_secret","")
+        return hmac.compare_digest(_sha256_hex(form.get("client_secret","")),client["client_secret_hash"])
+
+    def _user_code_hash(self, code: str) -> str:
+        return hmac.new(self._static_token_bytes,b"device-user-code/1/"+code.encode("ascii"),hashlib.sha256).hexdigest()
+
+    def start_device_authorization(self, form: dict[str,str]) -> tuple[int,dict[str,Any]]:
+        self._prune()
+        if not self._allow_device_authorization:
+            return 400,{"error":"unsupported_grant_type"}
+        if set(form)-{"client_id","client_secret","resource","scope"} or not self._device_client_auth(form):
+            return 401,{"error":"invalid_client"}
+        if self.clients[form["client_id"]]["token_endpoint_auth_method"]=="none" and self.device_pairing_until is None:
+            return 403,{"error":"pairing_closed"}
+        resource=self._public_base_url+"/mcp"
+        if form.get("resource",resource)!=resource or form.get("scope","mcp")!="mcp":
+            return 400,{"error":"invalid_target"}
+        if len(self.device_pending)>=MAX_DEVICE_PENDING:
+            return 429,{"error":"temporarily_unavailable"}
+        # Limit each device registration to one outstanding authorization.
+        if any(v["client_id"]==form["client_id"] and v["exp"]>time.time() and
+               v["status"] in ("pending","approved") for v in self.device_pending.values()):
+            return 429,{"error":"temporarily_unavailable"}
+        raw=secrets.token_urlsafe(32)
+        code="".join(secrets.choice(DEVICE_ALPHABET) for _ in range(10))
+        digest=self._user_code_hash(code)
+        while any(v["user_hash"]==digest for v in self.device_pending.values()):
+            code="".join(secrets.choice(DEVICE_ALPHABET) for _ in range(10))
+            digest=self._user_code_hash(code)
+        self.device_pending[_sha256_hex(raw)]={"client_id":form["client_id"],"user_hash":digest,"user_code":code[:5]+"-"+code[5:],
+            "resource":resource,"scope":"mcp","status":"pending","exp":time.time()+DEVICE_TTL,
+            "interval":DEVICE_INTERVAL,"next_poll":time.monotonic()+DEVICE_INTERVAL}
+        return 200,{"device_code":raw,"user_code":code[:5]+"-"+code[5:],
+                    "verification_uri":self._public_base_url+"/device",
+                    "expires_in":DEVICE_TTL,"interval":DEVICE_INTERVAL}
+
+    def exchange_device_token(self, form: dict[str,str]) -> tuple[int,dict[str,Any]]:
+        if not self._allow_device_authorization:
+            return 400,{"error":"unsupported_grant_type"}
+        if set(form)-{"grant_type","client_id","client_secret","device_code","resource","scope"} or not self._device_client_auth(form):
+            return 401,{"error":"invalid_client"}
+        raw=form.get("device_code","")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}",raw):
+            return 400,{"error":"invalid_grant"}
+        key=_sha256_hex(raw)
+        record=self.device_pending.get(key)
+        if not record or record["client_id"]!=form["client_id"]:
+            return 400,{"error":"invalid_grant"}
+        if form.get("resource",self._public_base_url+"/mcp")!=record["resource"] or form.get("scope","mcp")!="mcp":
+            return 400,{"error":"invalid_target"}
+        if record["exp"]<=time.time():
+            return 400,{"error":"expired_token"}
+        if record["status"]=="denied":
+            return 400,{"error":"access_denied"}
+        now=time.monotonic()
+        if now<record["next_poll"]:
+            record["interval"]+=5
+            record["next_poll"]=now+record["interval"]
+            return 400,{"error":"slow_down"}
+        record["next_poll"]=now+record["interval"]
+        if record["status"]!="approved":
+            return 400,{"error":"authorization_pending"}
+        # Consume before minting. In case of uncertain save, never replay the
+        # code or mint again. A restart loses pending codes by design.
+        self.device_pending.pop(key,None)
+        client=self.clients[record["client_id"]]
+        previous_approved=client["approved"]
+        client["approved"]=True
+        try:
+            tokens=self._mint_tokens(record["client_id"],record["scope"],record["resource"])
+        except Exception:
+            client["approved"]=previous_approved
+            # The consumed authorization must not be retried after storage
+            # failure. No token or exception details leave this endpoint.
+            return 503,{"error":"temporarily_unavailable"}
+        return 200,tokens
+
+    @property
+    def device_pairing_until(self) -> float | None:
+        return self._device_pairing_until if self._allow_device_authorization and self._device_pairing_until is not None and self._device_pairing_until>time.time() else None
+
+    def owner_set_device_pairing(self, opened: bool) -> bool:
+        """Only an explicit authenticated local owner action opens pairing."""
+        if not self._allow_device_authorization or type(opened) is not bool:
+            return False
+        self._device_pairing_until=time.time()+DEVICE_PAIRING_TTL if opened else None
+        return True
+
+    def owner_device_requests(self) -> list[dict[str,Any]]:
+        """Direct owner endpoint only; pending codes are never persisted."""
+        self._prune()
+        if not self._allow_device_authorization:
+            return []
+        # Same stable alias as bridge activity and scoped tool/Board policy.
+        from bridge_activity import client_alias
+        return [{"id":key,"user_code":v["user_code"],"client_name":self.clients[v["client_id"]]["client_name"],
+                 "client_id":v["client_id"],"alias":client_alias(self._static_token_bytes,b"oauth",v["client_id"].encode("utf-8")),
+                 "expires_at":v["exp"],"status":"pending"}
+                for key,v in self.device_pending.items() if v["status"]=="pending" and
+                v["exp"]>time.time() and self._client_redirects_allowed(v["client_id"])]
+
+    def owner_decide_device(self, request_id: str, code: str, expected: str, action: str) -> bool:
+        self._prune()
+        if (not self._allow_device_authorization or expected!="pending" or action not in ("approve","deny") or
+                not re.fullmatch(r"[a-f0-9]{64}",request_id) or
+                not re.fullmatch(r"["+DEVICE_ALPHABET+"]{5}-["+DEVICE_ALPHABET+"]{5}",code)):
+            return False
+        record=self.device_pending.get(request_id)
+        if not record or not hmac.compare_digest(self._user_code_hash(code.replace("-","")),record["user_hash"]):
+            return False
+        return self.decide_device(request_id,action)
+
+    def device_browser_nonce(self, *, stage, device_key=None, code=None) -> str:
+        self._prune()
+        if len(self.device_browser)>=MAX_DEVICE_PENDING*2:
+            raise ValueError("device browser capacity")
+        nonce=secrets.token_urlsafe(32)
+        self.device_browser[_sha256_hex(nonce)]={"stage":stage,"key":device_key,"code":code,
+                                                  "exp":time.time()+120}
+        return nonce
+
+    def consume_device_nonce(self, nonce: str, cookie: str, stage: str) -> dict[str,Any] | None:
+        self._prune()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}",nonce) or not hmac.compare_digest(nonce.encode(),cookie.encode()):
+            return None
+        tx=self.device_browser.get(_sha256_hex(nonce))
+        if tx and tx["stage"]==stage:
+            return self.device_browser.pop(_sha256_hex(nonce))
+        return None
+
+    def lookup_device_user_code(self, user_code: str) -> tuple[str,str] | None:
+        # Only after owner password verification & CSRF/guess limits.
+        code=user_code.strip().upper().replace("-","")
+        if not re.fullmatch("["+DEVICE_ALPHABET+"]{10}",code):
+            return None
+        digest=self._user_code_hash(code)
+        for k,v in self.device_pending.items():
+            if (hmac.compare_digest(v["user_hash"],digest) and v["status"]=="pending" and
+                    v["exp"]>time.time() and self._client_redirects_allowed(v["client_id"])):
+                return k,code[:5]+"-"+code[5:]
+        return None
+
+    def decide_device(self, key: str, action: str) -> bool:
+        r=self.device_pending.get(key)
+        if not r or r["status"]!="pending" or r["exp"]<=time.time() or not self._client_redirects_allowed(r["client_id"]):
+            return False
+        if action not in ("approve","deny"):
+            return False
+        r["status"]="approved" if action=="approve" else "denied"
+        return True
+
     def exchange_token(self, form: dict[str, str]) -> tuple[int, dict[str, Any]]:
         self._prune()
         grant_type = form.get("grant_type", "")
+        if grant_type == DEVICE_GRANT:
+            return self.exchange_device_token(form)
         client_id = form.get("client_id", "")
         client_secret = form.get("client_secret", "")
 
         client = self.clients.get(client_id)
         if not client or not self._client_redirects_allowed(client_id):
             return 401, {"error": "invalid_client"}
+        if self.is_device_client(client_id) and not self._device_client_auth(form):
+            return 401,{"error":"invalid_client"}
         if client.get("client_secret_hash") and not hmac.compare_digest(
             _sha256_hex(client_secret), client["client_secret_hash"]
         ):
@@ -393,6 +676,8 @@ class OAuth21Store:
             return 400, {"error": "invalid_target"}
 
         if grant_type == "authorization_code":
+            if self.is_device_client(client_id):
+                return 400,{"error":"unauthorized_client"}
             code, verifier, redirect_uri = (form.get(k, "") for k in ("code", "code_verifier", "redirect_uri"))
             if not code or not PKCE_VERIFIER.fullmatch(verifier) or not self.redirect_allowed(redirect_uri):
                 return 400, {"error": "invalid_request"}
@@ -414,13 +699,24 @@ class OAuth21Store:
                     family = replay["family"]
                     self.access_tokens = {k:v for k,v in self.access_tokens.items() if v.get("family") != family}
                     self.refresh_tokens = {k:v for k,v in self.refresh_tokens.items() if v.get("family") != family}
-                    self._save()
+                    try:
+                        self._save()
+                    except Exception:
+                        # Keep the replayed family denied in memory and keep
+                        # its used-refresh record so a subsequent replay can
+                        # persist the revocation. Never report success.
+                        return 503,{"error":"temporarily_unavailable"}
                 return 400, {"error": "invalid_grant"}
             if record["client_id"] != client_id or record.get("resource") != resource or form.get("scope", "mcp") != "mcp":
                 return 400, {"error": "invalid_grant"}
             self.refresh_tokens.pop(key)
             self.used_refresh[key] = record
-            return 200, self._mint_tokens(client_id, record["scope"], resource, record["family"])
+            try:
+                return 200,self._mint_tokens(client_id,record["scope"],resource,record["family"])
+            except Exception:
+                self.used_refresh.pop(key,None)
+                self.refresh_tokens[key]=record
+                return 503,{"error":"temporarily_unavailable"}
 
         return 400, {"error": "unsupported_grant_type"}
 
@@ -481,6 +777,8 @@ OAUTH_PATHS = {
     "/authorize",
     "/token",
     "/revoke",
+    "/device_authorization",
+    "/device",
 }
 
 
@@ -516,12 +814,89 @@ async def handle_oauth_request(store: OAuth21Store, request: Request) -> Respons
         return json_reply({"resource": resource, "authorization_servers": [base],
                            "bearer_methods_supported": ["header"], "scopes_supported": ["mcp"]})
     if path == "/.well-known/oauth-authorization-server" and request.method == "GET":
-        return json_reply({"issuer": base, "authorization_endpoint": base + "/authorize",
-                           "token_endpoint": base + "/token", "registration_endpoint": base + "/register",
-                           "revocation_endpoint": base + "/revoke", "revocation_endpoint_auth_methods_supported": ["none", "client_secret_post"],
-                           "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
-                           "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
-                           "authorization_response_iss_parameter_supported": True, "scopes_supported": ["mcp"]})
+        payload={"issuer": base, "authorization_endpoint": base + "/authorize",
+                 "token_endpoint": base + "/token", "registration_endpoint": base + "/register",
+                 "revocation_endpoint": base + "/revoke", "revocation_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+                 "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
+                 "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+                 "authorization_response_iss_parameter_supported": True, "scopes_supported": ["mcp"]}
+        if store._allow_device_authorization:
+            payload["device_authorization_endpoint"]=base+"/device_authorization"
+            payload["grant_types_supported"].append(DEVICE_GRANT)
+        return json_reply(payload)
+
+    # TLS terminates at the configured HTTPS Funnel origin. Never accept a
+    # device transaction via a different Host or unconfigured plain origin.
+    device_origin_ok=(base.startswith("https://") and
+                      request.headers.get("host","").lower()==urlparse(base).netloc.lower())
+
+    if path in ("/device_authorization","/device"):
+        if not store._allow_device_authorization:
+            return json_reply({"error":"unsupported_grant_type"},404)
+        if not device_origin_ok or request.url.query:
+            return json_reply({"error":"invalid_request"},400)
+        if path=="/device_authorization" and request.method=="POST":
+            if store.limited("device_start",6):
+                return json_reply({"error":"temporarily_unavailable"},429)
+            try:
+                form=await _read_form(request)
+            except (ValueError,UnicodeError):
+                return json_reply({"error":"invalid_request"},400)
+            status,payload=store.start_device_authorization(form)
+            return json_reply(payload,status)
+        if path=="/device":
+            device_headers={**SECURITY_HEADERS,"Referrer-Policy":"no-referrer",
+                "Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
+            def device_page(content,nonce=None,status=200):
+                page=HTMLResponse("<!doctype html><html lang='ru'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>OWN — Device authorization</title><main style='max-width:440px;margin:48px auto;padding:20px;font:16px system-ui'><h1>OWN: подключение устройства</h1>"+content+"</main></html>",
+                                  status_code=status,headers=device_headers)
+                if nonce:
+                    page.set_cookie("own_device_tx",nonce,max_age=120,path="/device",secure=True,httponly=True,samesite="strict")
+                else:
+                    page.delete_cookie("own_device_tx",path="/device",secure=True,httponly=True,samesite="strict")
+                return page
+            if request.method=="GET":
+                if store.limited("device_get",12):
+                    return json_reply({"error":"temporarily_unavailable"},429)
+                try:
+                    nonce=store.device_browser_nonce(stage="lookup")
+                except ValueError:
+                    return json_reply({"error":"temporarily_unavailable"},429)
+                return device_page(f"<p>Введите код только с клиента, подключение которого вы начали сами. Не используйте код из писем или чужих сообщений.</p><form method='post' action='/device'><input type='hidden' name='stage' value='lookup'><input type='hidden' name='nonce' value='{nonce}'><label>Код устройства <input name='user_code' autocomplete='off' required maxlength='16'></label><p><label>Пароль владельца <input type='password' name='owner_secret' autocomplete='current-password' required></label></p><button>Проверить код</button></form>",nonce)
+            if request.method=="POST":
+                if store.limited("device_post",8):
+                    return json_reply({"error":"temporarily_unavailable"},429)
+                if request.headers.get("origin")!=base:
+                    return json_reply({"error":"invalid_request"},400)
+                try:
+                    form=await _read_form(request)
+                except (ValueError,UnicodeError):
+                    return json_reply({"error":"invalid_request"},400)
+                stage=form.get("stage","")
+                if stage=="lookup" and set(form)=={"stage","nonce","user_code","owner_secret"}:
+                    tx=store.consume_device_nonce(form["nonce"],request.cookies.get("own_device_tx",""),"lookup")
+                    if not tx or not store.verify_owner_secret(form["owner_secret"]):
+                        return device_page("<p>Не удалось проверить код или пароль. Начните заново.</p>",status=403)
+                    match=store.lookup_device_user_code(form["user_code"])
+                    if not match:
+                        return device_page("<p>Не удалось проверить код или пароль. Начните заново.</p>",status=403)
+                    key,code=match
+                    record=store.device_pending[key]
+                    client=store.clients[record["client_id"]]
+                    try:
+                        nonce=store.device_browser_nonce(stage="decision",device_key=key,code=code)
+                    except ValueError:
+                        return json_reply({"error":"temporarily_unavailable"},429)
+                    label=html.escape(client["client_name"])
+                    suffix=html.escape(record["client_id"][-8:])
+                    return device_page(f"<p>Клиент владельца: <strong>{label}</strong> (ID …{suffix})</p><p>Код: <strong>{code}</strong></p><p>Сверьте код и клиента с устройством, которое вы подключаете. Это выдаёт токены OWN только этому клиенту, не открывает доступ к файлам, инструментам или Board автоматически.</p><form method='post' action='/device'><input type='hidden' name='stage' value='decision'><input type='hidden' name='nonce' value='{nonce}'><button name='decision' value='approve'>Разрешить подключение</button> <button name='decision' value='deny'>Отклонить</button></form>",nonce)
+                if stage=="decision" and set(form)=={"stage","nonce","decision"}:
+                    tx=store.consume_device_nonce(form["nonce"],request.cookies.get("own_device_tx",""),"decision")
+                    if not tx or not store.decide_device(tx["key"],form["decision"]):
+                        return device_page("<p>Запрос недействителен или истёк. Начните заново.</p>",status=400)
+                    return device_page("<p>Подключение разрешено. Вернитесь к своему клиенту.</p>" if form["decision"]=="approve" else "<p>Подключение отклонено.</p>")
+                return json_reply({"error":"invalid_request"},400)
+        return json_reply({"error":"method_not_allowed"},405)
 
     if path == "/register" and request.method == "POST":
         if store.limited("register", 12):
@@ -530,8 +905,13 @@ async def handle_oauth_request(store: OAuth21Store, request: Request) -> Respons
             body = json.loads(await _read_body(request))
         except (ValueError, UnicodeError):
             return json_reply({"error": "invalid_request"}, 400)
-        status, payload = store.register_client(body)
-        return json_reply(payload, status)
+        if isinstance(body,dict) and isinstance(body.get("grant_types"),list) and DEVICE_GRANT in body["grant_types"] and not device_origin_ok:
+            return json_reply({"error":"invalid_request"},400)
+        try:
+            status,payload=store.register_client(body)
+        except Exception:
+            return json_reply({"error":"temporarily_unavailable"},503)
+        return json_reply(payload,status)
 
     if path == "/authorize" and request.method == "GET":
         store._prune()
@@ -590,6 +970,8 @@ async def handle_oauth_request(store: OAuth21Store, request: Request) -> Respons
         except (ValueError, UnicodeError):
             return json_reply({"error": "invalid_request"}, 400)
         client_id = form.get("client_id", "")
+        if store.is_device_client(client_id) and (not device_origin_ok or not store._device_client_auth(form)):
+            return json_reply({"error":"invalid_client"},401)
         client = store.clients.get(client_id)
         if not client or (client.get("client_secret_hash") and not hmac.compare_digest(
             _sha256_hex(form.get("client_secret", "")), client["client_secret_hash"]
@@ -599,18 +981,26 @@ async def handle_oauth_request(store: OAuth21Store, request: Request) -> Respons
         record = store.access_tokens.get(key) or store.refresh_tokens.get(key) or store.used_refresh.get(key)
         if record and record.get("client_id") == client_id and record.get("family"):
             family = record["family"]
+            snapshot=(store.access_tokens,store.refresh_tokens)
             store.access_tokens = {k:v for k,v in store.access_tokens.items() if v.get("family") != family}
             store.refresh_tokens = {k:v for k,v in store.refresh_tokens.items() if v.get("family") != family}
-            store._save()
+            try:
+                store._save()
+            except Exception:
+                store.access_tokens,store.refresh_tokens=snapshot
+                return json_reply({"error":"temporarily_unavailable"},503)
         return Response(status_code=200, headers=SECURITY_HEADERS)
 
     if path == "/token" and request.method == "POST":
-        if store.limited("token", 60):
-            return json_reply({"error": "temporarily_unavailable"}, 429)
         try:
             form = await _read_form(request)
         except (ValueError, UnicodeError):
             return json_reply({"error": "invalid_request"}, 400)
+        device=(form.get("grant_type")==DEVICE_GRANT or store.is_device_client(form.get("client_id","")))
+        if store.limited("device_poll" if device else "token",60):
+            return json_reply({"error":"temporarily_unavailable"},429)
+        if device and not device_origin_ok:
+            return json_reply({"error":"invalid_client"},401)
         status, payload = store.exchange_token(form)
         return json_reply(payload, status)
 

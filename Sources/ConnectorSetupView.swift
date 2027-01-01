@@ -336,23 +336,7 @@ struct ConnectorSetupView: View {
     }
 
     private func statusBanner(text: String, loading: Bool) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            if loading { ProgressView().controlSize(.small) }
-            else {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .padding(.top, 1)
-                    .accessibilityHidden(true)
-            }
-            Text(text).font(.system(size: 11.5))
-                .foregroundStyle(loading ? WorkspaceStyle.inkPrimary : WorkspaceStyle.mutedInk)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(WorkspaceStyle.surfaceWell, in: RoundedRectangle(cornerRadius: WorkspaceStyle.controlRadius, style: .continuous))
+        DSBanner(message: text, tone: .neutral, isLoading: loading)
     }
 
     @ViewBuilder

@@ -350,29 +350,18 @@ struct QuickAppsView: View {
     }
 
     private func telemetryMeter(label: String, value: String, fraction: Double, barTint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: DSTokens.Space.xs) {
+            HStack(spacing: DSTokens.Space.xs) {
                 Text(label)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.subtleInk)
-                Spacer(minLength: 2)
+                    .dsText(.captionMedium, color: DSTokens.Color.inkTertiary)
+                Spacer(minLength: DSTokens.Space.xxs)
                 Text(verbatim: value)
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .dsText(.captionSemibold, color: DSTokens.Color.inkPrimary)
+                    .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(WorkspaceStyle.track)
-                    Capsule(style: .continuous)
-                        .fill(barTint)
-                        .frame(width: fraction > 0.01 ? max(3, proxy.size.width * fraction) : 0)
-                }
-            }
-            .frame(height: 3)
-            .accessibilityHidden(true)
+            DSMeterBar(fraction: fraction, tint: barTint, height: 3, minVisibleWidth: 3)
         }
         .frame(maxWidth: .infinity)
     }

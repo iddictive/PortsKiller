@@ -202,8 +202,8 @@ struct CascadeStopSheet: View {
                     .tint(WorkspaceStyle.negative)
             }
         }
-        .padding(20)
-        .frame(width: 430)
+        .padding(DSTokens.Space.xxl)
+        .frame(minWidth: 380, idealWidth: 430, maxWidth: 500)
         .background(WorkspaceStyle.canvas(solid: reduceTransparency))
     }
 
@@ -581,28 +581,17 @@ struct SidebarResourceCard: View {
     }
 
     private func meterRow(label: String, value: String, fraction: Double, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: DSTokens.Space.xs) {
+            HStack(spacing: DSTokens.Space.xs) {
                 Text(label)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.subtleInk)
-                Spacer(minLength: 4)
+                    .dsText(.captionMedium, color: DSTokens.Color.inkTertiary)
+                Spacer(minLength: DSTokens.Space.xs)
                 Text(verbatim: value)
-                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .dsText(.captionSemibold, color: DSTokens.Color.inkPrimary)
+                    .monospacedDigit()
                     .lineLimit(1)
             }
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(WorkspaceStyle.track)
-                    Capsule(style: .continuous)
-                        .fill(tint)
-                        .frame(width: max(0, proxy.size.width * fraction))
-                }
-            }
-            .frame(height: 3.5)
-            .accessibilityHidden(true)
+            DSMeterBar(fraction: fraction, tint: tint, height: 3.5, minVisibleWidth: 2)
         }
     }
 }

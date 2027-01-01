@@ -131,7 +131,7 @@ actor OWNGmailWakeTransport {
         guard binding.ownerOptIn, binding.ownerSenderVerified, binding.recipientVerified, binding.targetVerified,
               [binding.hostID, binding.projectID, binding.routeID].allSatisfy({ UUID(uuidString: $0) != nil }),
               binding.targetID == binding.routeID,
-              Self.validHex(binding.actorID, count: 24),
+              (Self.validHex(binding.actorID, count: 24) || (binding.route == .dotMailSignal && binding.actorID == "owner")),
               Self.validHex(binding.gmailAccountID, count: 64),
               Self.validHex(intent.taskID, count: 32),
               Self.validEmail(binding.gmailAddress), Self.validEmail(binding.recipientAddress) else {
@@ -145,7 +145,7 @@ actor OWNGmailWakeTransport {
         }
         guard binding.route == intent.route,
               binding.targetID == intent.targetID, binding.actorID == intent.actorID,
-              intent.route == .geminiEmailNewTask || intent.route == .dotMailSignal else {
+              intent.route == .geminiEmailNewTask || intent.route == .geminiInboxMonitor || intent.route == .dotMailSignal else {
             throw OWNGmailWakeTransportError.wrongRoute
         }
         guard context.hostID == binding.hostID, context.projectID == binding.projectID,
@@ -177,7 +177,17 @@ actor OWNGmailWakeTransport {
             }
             to = Self.officialGeminiRecipient
             subject = "OWN board task check"
-            preamble = "New task: check the OWN task board on the configured host. Read the current assigned task and verify the task identifier and revision. If they do not match, do nothing. Do not bypass approvals or resume a paused session."
+            preamble = "New task: check the OWN task board on the configured host. Read the current assigned task and verify the task identifier and revision. If they do not match, do nothing. After completing or handing off the verified task, continue with another eligible Board task already assigned to this client or unassigned, if the existing scope and quota permit. Claim each exact revision, skip blocked and review-needed tasks, and stop when no eligible work remains. Do not bypass approvals or resume a paused session."
+        case .geminiInboxMonitor:
+            // The owner-configured existing Agent monitor watches self-mail.
+            // Never substitute Email with Gemini or an arbitrary recipient.
+            guard ["gmail.com", "googlemail.com"].contains(credential.email.split(separator: "@").last?.lowercased() ?? ""),
+                  binding.recipientAddress.caseInsensitiveCompare(credential.email) == .orderedSame else {
+                throw OWNGmailWakeTransportError.wrongRoute
+            }
+            to = credential.email
+            subject = OWNWakeProvider.geminiMonitorSubject
+            preamble = "OWN board poll"
         case .dotMailSignal:
             guard binding.recipientAddress.lowercased() != Self.officialGeminiRecipient,
                   binding.recipientAddress.lowercased() != credential.email.lowercased() else {

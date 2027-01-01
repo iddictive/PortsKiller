@@ -91,6 +91,7 @@ final class OWNWakeCoordinator {
     private struct Grant {
         let proposal: OWNWakeProposal
         let expiresAt: ContinuousClock.Instant
+        let automatic: Bool
     }
 
     private let registry: OWNWakeRouteRegistry
@@ -186,7 +187,21 @@ final class OWNWakeCoordinator {
     /// after a minute, and cannot survive a restart.
     func approve(_ proposal: OWNWakeProposal, ownerConfirmedExactDispatch: Bool,
                  now: Double = Date().timeIntervalSince1970) -> OWNWakeOwnerApproval? {
-        guard ownerConfirmedExactDispatch, transport != nil, Self.validTime(now) else { return nil }
+        guard ownerConfirmedExactDispatch else { return nil }
+        return mintApproval(proposal, automatic: false, now: now)
+    }
+
+    func approveAutomatic(_ proposal: OWNWakeProposal, snapshot: OWNWakeVerifiedSnapshot,
+                          now: Double = Date().timeIntervalSince1970) -> OWNWakeOwnerApproval? {
+        guard case .success(let binding) = binding(routeID: proposal.routeID, snapshot: snapshot),
+              matches(proposal, binding: binding, snapshot: snapshot),
+              binding.route.policy.automaticConsentDigest == Self.automaticDigest(route: binding.route,
+                  sender: snapshot.senderAddress, recipient: snapshot.recipientAddress) else { return nil }
+        return mintApproval(proposal, automatic: true, now: now)
+    }
+
+    private func mintApproval(_ proposal: OWNWakeProposal, automatic: Bool, now: Double) -> OWNWakeOwnerApproval? {
+        guard transport != nil, Self.validTime(now) else { return nil }
         do {
             let approved = try transaction(now: now) { document in
                 document.slots.contains {
@@ -201,7 +216,7 @@ final class OWNWakeCoordinator {
         grants = grants.filter { $0.value.expiresAt > current }
         guard grants.count < 128 else { return nil }
         let nonce = UUID()
-        grants[nonce] = Grant(proposal: proposal, expiresAt: current + .seconds(60))
+        grants[nonce] = Grant(proposal: proposal, expiresAt: current + .seconds(60), automatic: automatic)
         return .init(nonce: nonce)
     }
 
@@ -230,6 +245,7 @@ final class OWNWakeCoordinator {
         case .success(let value): first = value
         }
         guard matches(proposed, binding: first, snapshot: initial),
+              !grant.automatic || first.route.policy.automaticConsentDigest == Self.automaticDigest(route: first.route, sender: initial.senderAddress, recipient: initial.recipientAddress),
               let accountID = first.route.gmailAccountID else { return .hold(.bindingChanged) }
         // Verify pending intent before even requesting a credential. A restarted
         // dispatching/unknown record is never re-authorized.
@@ -275,6 +291,7 @@ final class OWNWakeCoordinator {
         case .success(let value): final = value
         }
         guard matches(proposed, binding: final, snapshot: latest),
+              !grant.automatic || final.route.policy.automaticConsentDigest == Self.automaticDigest(route: final.route, sender: latest.senderAddress, recipient: latest.recipientAddress),
               final.scope == first.scope, access.accountID == accountID,
               access.email.caseInsensitiveCompare(final.wire.gmailAddress) == .orderedSame
         else { return .hold(.bindingChanged) }
@@ -370,6 +387,27 @@ final class OWNWakeCoordinator {
         }
     }
 
+    /// Single locked read for the queue's deduplication and route migration.
+    /// Old route records remain authoritative and never get repurposed.
+    func persistedRecords(deviceID: UUID, boardID: UUID) throws -> [String: OWNAgentWatchdogRecord] {
+        try locked { document in
+            Dictionary(uniqueKeysWithValues: document.slots.filter {
+                $0.scope.deviceID == deviceID && $0.scope.boardID == boardID
+            }.map { ($0.scope.taskID, $0.record) })
+        }
+    }
+
+    /// Earliest time for the same verified actor/device/Board budget, including
+    /// recent submissions on a replaced route. No migration resets its cap.
+    func nextDispatchTime(route: OWNWakeRoute, now: Double) throws -> Double? {
+        try locked { document in
+            guard now >= document.clockFloor, let next = route.dispatchPolicy.nextEligibleDispatchTime(
+                now: now, attemptTimes: budgetAttemptTimes(route, document: document), routeID: route.id
+            ) else { throw StoreFailure.clock }
+            return next > now ? next : nil
+        }
+    }
+
     private enum BindingResult {
         case success(Binding)
         case failure(OWNWakeCoordinatorHold)
@@ -400,6 +438,11 @@ final class OWNWakeCoordinator {
                   ["gmail.com", "googlemail.com"].contains(sender.split(separator: "@").last?.lowercased() ?? "")
             else { return .failure(.invalidBinding) }
             wakeRoute = .geminiEmailNewTask
+        case (.geminiInboxMonitor, .geminiAgent, .geminiInboxMonitor(ownerSenderVerified: true, inboxMonitorConfigured: true)):
+            guard sender.caseInsensitiveCompare(recipient) == .orderedSame,
+                  ["gmail.com", "googlemail.com"].contains(sender.split(separator: "@").last?.lowercased() ?? "")
+            else { return .failure(.invalidBinding) }
+            wakeRoute = .geminiInboxMonitor
         case (.dot, .dotAgent, .dotMailSignal(ownerSenderVerified: true, inboxActive: true)):
             guard recipient.lowercased() != sender.lowercased(),
                   recipient.lowercased() != OWNGmailWakeTransport.officialGeminiRecipient
@@ -425,6 +468,17 @@ final class OWNWakeCoordinator {
         return .success(.init(route: route, scope: scope, wire: wire,
             context: .init(hostID: device, projectID: board, routeID: routeString,
                            targetID: routeString, actorID: route.participantAlias)))
+    }
+
+    static func automaticDigest(route: OWNWakeRoute, sender: String, recipient: String) -> String {
+        var fields = [route.id.uuidString.lowercased(), route.deviceID.uuidString.lowercased(),
+            route.boardID.uuidString.lowercased(), route.participantAlias, route.profileID.uuidString.lowercased(),
+            route.provider.rawValue, route.gmailAccountID ?? "", sender.lowercased(), recipient.lowercased(),
+            String(route.policy.cooldownSeconds), String(route.policy.maxAttemptsPerHour)]
+        if let burst = route.policy.burst { fields += burst.consentFields }
+        if route.provider == .geminiInboxMonitor { fields.append(OWNWakeProvider.geminiMonitorSubject) }
+        return SHA256.hash(data: Data(fields.joined(separator: "\n").utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     private func proposal(_ intent: OWNAgentWakeIntent, binding: Binding) -> OWNWakeProposal {
@@ -458,8 +512,16 @@ final class OWNWakeCoordinator {
         }
     }
 
+    private func budgetAttemptTimes(_ route: OWNWakeRoute, document: Document) -> [Double] {
+        let actorRouteIDs = Set(document.slots.filter {
+            $0.scope.deviceID == route.deviceID && $0.scope.boardID == route.boardID
+                && $0.record.intent.actorID == route.participantAlias
+        }.map(\.scope.routeID)).union([route.id])
+        return document.attempts.filter { actorRouteIDs.contains($0.routeID) }.map(\.time)
+    }
+
     private func budgetAllows(_ route: OWNWakeRoute, document: Document, now: Double) -> Bool {
-        route.policy.allowsDispatch(now: now, attemptTimes: document.attempts.filter { $0.routeID == route.id }.map(\.time))
+        route.dispatchPolicy.allowsDispatch(now: now, attemptTimes: budgetAttemptTimes(route, document: document), routeID: route.id)
     }
 
     // MARK: Owner-private durable transaction
@@ -562,7 +624,7 @@ final class OWNWakeCoordinator {
                   (0...maximumRevision).contains(slot.highestRevision),
                   intent.revision >= 0, intent.revision <= slot.highestRevision,
                   intent.taskID == scope.taskID, intent.targetID == scope.routeID.uuidString.lowercased(),
-                  validHex(intent.actorID, count: 24), intent.route != .managedCLIResume,
+                  (validHex(intent.actorID, count: 24) || (intent.route == .dotMailSignal && intent.actorID == "owner")), intent.route != .managedCLIResume,
                   validIntentID(intent.id), intent.id == "\(intent.taskID):\(intent.revision):\(intent.attempt)",
                   (1...OWNAgentWatchdog.maximumAttempts).contains(intent.attempt),
                   validTime(intent.createdAt), validTime(record.updatedAt),

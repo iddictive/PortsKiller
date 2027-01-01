@@ -36,6 +36,7 @@ struct OWNWakeRoutesView: View {
         var accountID: String?
         var cooldownSeconds = 300
         var hourlyLimit = 3
+        var burst: OWNWakeRoutePolicy.Burst? = nil
 
         init(identity: OWNTaskBoardIdentity) { self.identity = identity }
         init(identity: OWNTaskBoardIdentity, route: OWNWakeRoute) {
@@ -45,7 +46,8 @@ struct OWNWakeRoutesView: View {
             profileID = route.profileID
             accountID = route.gmailAccountID
             cooldownSeconds = route.policy.cooldownSeconds
-            hourlyLimit = route.policy.maxAttemptsPerHour
+            hourlyLimit = route.dispatchPolicy.maxAttemptsPerHour
+            burst = route.dispatchPolicy.burst
         }
     }
 
@@ -191,7 +193,7 @@ struct OWNWakeRoutesView: View {
         guard identity.deviceID == route.deviceID, identity.boardID == route.boardID else {
             return "Different device or Board"
         }
-        guard participants.contains(where: { $0.alias == route.participantAlias }) else {
+        guard (route.provider == .dot && route.participantAlias == "owner") || participants.contains(where: { $0.alias == route.participantAlias }) else {
             return "Participant unavailable or removed"
         }
         guard let profile = profilesModel.profiles.first(where: { $0.id == route.profileID }),
@@ -208,6 +210,7 @@ struct OWNWakeRoutesView: View {
         }
         guard boardModel.board?.enabled == true else { return "Board sharing is off" }
         if route.provider == .dot { return "Recipient and delivery unverified" }
+        if route.provider == .geminiInboxMonitor { return "Self-mail monitor · delivery unverified" }
         return "Delivery unverified"
     }
 
@@ -215,7 +218,7 @@ struct OWNWakeRoutesView: View {
         let profile = profilesModel.profiles.first { $0.id == route.profileID }
         let account = gmailModel.accounts.first { $0.id == route.gmailAccountID }
         let participant = sameBoard(route)
-            ? participants.first(where: { $0.alias == route.participantAlias })?.name
+            ? (route.provider == .dot && route.participantAlias == "owner" ? "Dot owner queue" : participants.first(where: { $0.alias == route.participantAlias })?.name)
             : nil
         return HStack(alignment: .top, spacing: 8) {
             WorkspaceIconSlot(symbol: route.provider.symbol, size: 26)
@@ -234,7 +237,7 @@ struct OWNWakeRoutesView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(WorkspaceStyle.mutedInk)
                     .lineLimit(1)
-                Text(verbatim: "\(route.policy.ownerOptIn ? "Consent saved" : "Disabled") · \(routeStatus(route)) · \(route.policy.cooldownSeconds)s · \(route.policy.maxAttemptsPerHour)/h")
+                Text(verbatim: "\(route.policy.ownerOptIn ? "Consent saved" : "Disabled") · \(routeStatus(route)) · \(route.dispatchPolicy.cadenceLabel)")
                     .font(.system(size: 11))
                     .foregroundStyle(WorkspaceStyle.caution)
                     .fixedSize(horizontal: false, vertical: true)
@@ -299,6 +302,10 @@ struct OWNWakeRoutesView: View {
                     guard draft?.profileID != id else { return }
                     draft?.profileID = id
                     draft?.accountID = nil
+                    if let selected = emailProfiles.first(where: { $0.id == id }) {
+                        if selected.provider != .geminiInboxMonitor { draft?.burst = nil }
+                        draft?.hourlyLimit = selected.provider == .dot ? 2 : 3
+                    }
                 }
             )) {
                 Text("Select profile").tag(Optional<UUID>.none)
@@ -313,12 +320,26 @@ struct OWNWakeRoutesView: View {
             .pickerStyle(.menu)
             .accessibilityIdentifier("wake.route.sender")
             if profile != nil, accounts.isEmpty { statusText("Connect the profile's exact sender account.") }
-            HStack(spacing: 10) {
-                Stepper(value: binding(\.cooldownSeconds, fallback: 300), in: 60...3600, step: 60) {
-                    Text(verbatim: "\(draft?.cooldownSeconds ?? 300)s cooldown")
-                        .font(.system(size: 11))
+            if profile?.provider == .geminiInboxMonitor {
+                Toggle("Burst pacing · 20–30s / 2–3m cooling", isOn: Binding(
+                    get: { draft?.burst != nil }, set: { enabled in
+                        draft?.burst = enabled ? .init() : nil
+                        draft?.hourlyLimit = enabled ? 15 : min(draft?.hourlyLimit ?? 3, 12)
+                    })).font(.system(size: 11))
+                if draft?.burst != nil {
+                    Stepper(value: Binding(get: { draft?.burst?.size ?? 3 }, set: { draft?.burst?.size = $0 }), in: 1...3) {
+                        Text("\(draft?.burst?.size ?? 3) wakes per burst").font(.system(size: 11))
+                    }
                 }
-                Stepper(value: binding(\.hourlyLimit, fallback: 3), in: 1...12) {
+            }
+            HStack(spacing: 10) {
+                if draft?.burst == nil {
+                    Stepper(value: binding(\.cooldownSeconds, fallback: 300), in: 60...3600, step: 60) {
+                        Text(verbatim: "\(draft?.cooldownSeconds ?? 300)s cooldown")
+                            .font(.system(size: 11))
+                    }
+                }
+                Stepper(value: binding(\.hourlyLimit, fallback: 3), in: 1...(profile?.provider == .dot ? 2 : (draft?.burst == nil ? 12 : 15))) {
                     Text(verbatim: "\(draft?.hourlyLimit ?? 3)/hour")
                         .font(.system(size: 11))
                 }
@@ -358,9 +379,15 @@ struct OWNWakeRoutesView: View {
               let accountID = draft.accountID, let account = matchingAccounts(profile).first(where: { $0.id == accountID }),
               let recipient = profile.recipient,
               !gmailModel.isBusy, (60...3600).contains(draft.cooldownSeconds),
-              (1...12).contains(draft.hourlyLimit) else { return nil }
+              (1...(profile.provider == .dot ? 2 : (draft.burst == nil ? 12 : 15))).contains(draft.hourlyLimit),
+              draft.burst?.isValid ?? true,
+              draft.burst == nil || profile.provider == .geminiInboxMonitor else { return nil }
+        if let routeID = draft.routeID, let existing = registry.routes.first(where: { $0.id == routeID }), existing.provider != profile.provider { return nil }
         if profile.provider == .gemini {
             guard recipient == OWNWakeProvider.geminiRecipient,
+                  account.email.lowercased().hasSuffix("@gmail.com") else { return nil }
+        } else if profile.provider == .geminiInboxMonitor {
+            guard recipient.caseInsensitiveCompare(account.email) == .orderedSame,
                   account.email.lowercased().hasSuffix("@gmail.com") else { return nil }
         } else if profile.provider == .dot {
             guard recipient.caseInsensitiveCompare(account.email) != .orderedSame else { return nil }
@@ -390,7 +417,7 @@ struct OWNWakeRoutesView: View {
             do {
                 // This is an explicit owner account check, not a send. Never
                 // store, display, log or pass the returned access token.
-                let credential = try await gmailModel.credential(accountID: binding.account.id)
+                let credential = try await gmailModel.credential(accountID: binding.account.id, allowInteraction: true)
                 try Task.checkCancellation()
                 guard generation == verificationGeneration else { return }
                 guard draft == selected, candidate(selected) == binding,
@@ -410,7 +437,7 @@ struct OWNWakeRoutesView: View {
                     profileID: binding.profile.id, provider: binding.profile.provider,
                     gmailAccountID: binding.account.id,
                     policy: .init(ownerOptIn: false, cooldownSeconds: selected.cooldownSeconds,
-                                  maxAttemptsPerHour: selected.hourlyLimit)
+                                  maxAttemptsPerHour: selected.hourlyLimit, burst: selected.burst)
                 )
                 if registry.save(route) {
                     draft = nil

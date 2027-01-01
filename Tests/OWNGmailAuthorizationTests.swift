@@ -14,8 +14,21 @@ enum OWNGmailAuthorizationContractChecks {
 
     private final class MemoryStore: OWNGmailSecretStore {
         var values = [String: Data]()
-        func get(_ key: String) throws -> Data? { values[key] }
-        func set(_ data: Data, key: String) throws { values[key] = data }
+        var interactionModes: [Bool] = []
+        // Simulates an ACL that permits an explicit owner verification, but
+        // never treats that one operation as persistent background approval.
+        var requireExplicitRead = false
+        func get(_ key: String) throws -> Data? { try get(key, allowInteraction: false) }
+        func get(_ key: String, allowInteraction: Bool) throws -> Data? {
+            interactionModes.append(allowInteraction)
+            if requireExplicitRead && !allowInteraction { throw OWNGmailAuthFailure.keychain(.keychainAuthenticationFailed) }
+            return values[key]
+        }
+        func set(_ data: Data, key: String) throws { try set(data, key: key, allowInteraction: false) }
+        func set(_ data: Data, key: String, allowInteraction: Bool) throws {
+            interactionModes.append(allowInteraction)
+            values[key] = data
+        }
         func delete(_ key: String) throws { values.removeValue(forKey: key) }
     }
     private actor HTTP: OWNGmailAuthorizationHTTP {
@@ -125,8 +138,37 @@ enum OWNGmailAuthorizationContractChecks {
         try check(model.accounts.count == 2 && model.accounts[1].id == OWNGmailOAuth.accountID("2"))
         await http.configure("1", refresh: false)
         try await model.connect(reconnectAccountID: first.id)
+        secretStore.interactionModes.removeAll()
         let credential = try await model.credential(accountID: first.id)
         try check(credential.accountID == first.id && credential.email == first.email)
+        try check(secretStore.interactionModes == [false, false]) // client/refresh reads are noninteractive.
+
+        // A blocked background read never opens native approval UI. Explicit
+        // Verify may permit each read and a legitimate refresh rotation; the
+        // mode is per call and must not leak into a later background request.
+        secretStore.requireExplicitRead = true
+        secretStore.interactionModes.removeAll()
+        var diagnostic: OWNGmailCredentialDiagnostic?
+        do {
+            _ = try await model.credential(accountID: first.id, onFailure: { diagnostic = $0 })
+            throw Failure.expectation(#line)
+        } catch OWNGmailAuthFailure.keychain(.keychainAuthenticationFailed) {}
+        try check(diagnostic == .init(stage: .clientItem, reason: .keychainAuthenticationFailed))
+        try check(secretStore.interactionModes == [false])
+        await http.configure("1", refresh: true)
+        secretStore.interactionModes.removeAll()
+        let explicitlyVerified = try await model.credential(accountID: first.id, allowInteraction: true)
+        try check(explicitlyVerified.accountID == first.id && explicitlyVerified.email == first.email)
+        try check(secretStore.interactionModes == [true, true, true])
+        secretStore.interactionModes.removeAll()
+        do { _ = try await model.credential(accountID: first.id); throw Failure.expectation(#line) }
+        catch OWNGmailAuthFailure.keychain(.keychainAuthenticationFailed) {}
+        try check(secretStore.interactionModes == [false])
+        secretStore.requireExplicitRead = false
+        secretStore.interactionModes.removeAll()
+        _ = try await model.credential(accountID: first.id)
+        try check(secretStore.interactionModes == [false, false, false])
+        try check(model.accounts.count == 2 && model.accounts[0] == first)
         await http.configure("2")
         do { try await model.connect(reconnectAccountID: first.id); throw Failure.expectation(#line) }
         catch OWNGmailAuthFailure.accountMismatch {}

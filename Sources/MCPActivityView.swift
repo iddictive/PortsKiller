@@ -200,7 +200,7 @@ struct MCPActivityView: View {
                 topology(visibleRows, now: now)
 
                 HStack(spacing: 8) {
-                    Text("Click any row to highlight its route and inspect agent controls. Names are client-reported during OAuth registration.")
+                    Text("Select a row to inspect observed request activity.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(WorkspaceStyle.subtleInk)
                         .lineLimit(1)
@@ -339,30 +339,23 @@ struct MCPActivityView: View {
         updatedAt: Double,
         now: Double
     ) -> some View {
-        HStack(spacing: 8) {
-            statBadge("Authorized", value: "\(authorized)", tint: authorized > 0 ? WorkspaceStyle.positive : WorkspaceStyle.mutedInk)
-            statBadge("Observed", value: "\(observed)", tint: WorkspaceStyle.inkPrimary)
-            statBadge("Active", value: serviceRunning ? "\(running)" : "Stopped", tint: running > 0 ? WorkspaceStyle.positive : (serviceRunning ? WorkspaceStyle.mutedInk : WorkspaceStyle.caution))
-            statBadge("Errors", value: "\(errors)", tint: errors > 0 ? WorkspaceStyle.negative : WorkspaceStyle.mutedInk)
-            Spacer(minLength: 4)
+        HStack(alignment: .center, spacing: DSTokens.Space.md) {
+            DSFlowLayout(horizontalSpacing: DSTokens.Space.md, verticalSpacing: DSTokens.Space.sm) {
+                statBadge("Authorized", value: "\(authorized)", tint: authorized > 0 ? DSTokens.Color.positive : DSTokens.Color.inkSecondary)
+                statBadge("Observed", value: "\(observed)", tint: DSTokens.Color.inkPrimary)
+                statBadge("Active", value: serviceRunning ? "\(running)" : "Stopped", tint: running > 0 ? DSTokens.Color.positive : (serviceRunning ? DSTokens.Color.inkSecondary : DSTokens.Color.caution))
+                statBadge("Errors", value: "\(errors)", tint: errors > 0 ? DSTokens.Color.negative : DSTokens.Color.inkSecondary)
+            }
+            Spacer(minLength: DSTokens.Space.xs)
             Text("Updated \(Self.elapsed(now - updatedAt)) ago")
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(WorkspaceStyle.subtleInk)
+                .dsText(.caption, color: DSTokens.Color.inkTertiary)
+                .monospacedDigit()
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
     private func statBadge(_ label: String, value: String, tint: Color) -> some View {
-        HStack(spacing: 5) {
-            Text(label)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-            Text(verbatim: value)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced).monospacedDigit())
-                .foregroundStyle(tint)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        DSStatPill(label: label, value: value, tint: tint)
     }
 
     private var authorizedFallback: some View {
@@ -683,54 +676,13 @@ struct MCPActivityView: View {
                 .accessibilityLabel("Close client details")
             }
 
-            HStack(spacing: 8) {
-                plannedActionButton(
-                    "Revoke access",
-                    symbol: "person.badge.minus",
-                    help: "Revoking an individual client requires bridge IPC (planned for Phase 2).",
-                    identifier: "mcp.client.revoke"
-                )
-                plannedActionButton(
-                    "Scope permissions",
-                    symbol: "slider.horizontal.3",
-                    help: "Per-client folder and tool scoping is planned for Phase 2. All agents currently share Permissions.",
-                    identifier: "mcp.client.scope"
-                )
-                plannedActionButton(
-                    "Resource lease",
-                    symbol: "lock",
-                    help: "Resource and GUI lease locking across concurrent agents is planned for Phase 2.",
-                    identifier: "mcp.client.lease"
-                )
-                Spacer(minLength: 0)
-            }
+
         }
         .padding(11)
         .background(
             WorkspaceStyle.surfaceL2,
             in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous)
         )
-    }
-
-    private func plannedActionButton(_ title: String, symbol: String, help: String, identifier: String) -> some View {
-        Button {
-            // Intentionally disabled until Phase 2 bridge IPC ships.
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 10.5, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(WorkspaceStyle.disabledInk)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
-        .disabled(true)
-        .help(help)
-        .accessibilityIdentifier(identifier)
     }
 
     private func recentRow(_ event: MCPActivityDocument.FinishedCall, client: String, now: Double, expanded: Bool) -> some View {
@@ -809,25 +761,7 @@ struct MCPActivityView: View {
     }
 
     private func empty(title: String, detail: String, symbol: String) -> some View {
-        HStack(spacing: 12) {
-            WorkspaceIconSlot(symbol: symbol, size: 32, iconSize: 16)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            WorkspaceStyle.surfaceL2,
-            in: RoundedRectangle(cornerRadius: WorkspaceStyle.groupRadius, style: .continuous)
-        )
+        DSEmptyState(title, detail: detail, symbol: symbol, layout: .inline)
     }
 
     private func expandButton(_ title: String, action: @escaping () -> Void) -> some View {

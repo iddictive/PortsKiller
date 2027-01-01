@@ -40,6 +40,7 @@ struct OWNClientPolicySnapshot: Equatable, Sendable {
     struct Client: Decodable, Equatable, Identifiable, Sendable {
         let alias: String
         let name: String
+        let connected: Bool?
         var id: String { alias }
     }
 
@@ -96,6 +97,7 @@ struct OWNClientPolicySnapshot: Equatable, Sendable {
         let alias: String
         let name: String
         let eligible: Bool
+        let connected: Bool
         let legacy: Bool
         let grant: Grant?
         var id: String { alias }
@@ -106,15 +108,18 @@ struct OWNClientPolicySnapshot: Equatable, Sendable {
     let legacyAlias: String?
     let supported: [OWNClientPermissionCapability]
     let hostRoots: [String]
+    let boardRevision: Int?
+    let boardMembers: [String]
+    let boardEnabled: Bool
 
     var participants: [Participant] {
         let byAlias = Dictionary(uniqueKeysWithValues: eligibleClients.map { ($0.alias, $0) })
         var order = eligibleClients.map(\.alias)
         for alias in policy.grants.keys.sorted() where !order.contains(alias) { order.append(alias) }
-        if let legacyAlias, !order.contains(legacyAlias) { order.append(legacyAlias) }
+        for alias in boardMembers where !order.contains(alias) { order.append(alias) }
         return order.map { alias in
             Participant(alias: alias, name: byAlias[alias]?.name ?? "OAuth client",
-                        eligible: byAlias[alias] != nil, legacy: alias == legacyAlias,
+                        eligible: byAlias[alias] != nil, connected: byAlias[alias]?.connected ?? false, legacy: alias == legacyAlias,
                         grant: policy.grants[alias])
         }
     }
@@ -126,6 +131,8 @@ struct OWNClientPolicySnapshot: Equatable, Sendable {
               eligibleClients.count <= 64, Set(eligibleClients.map(\.alias)).count == eligibleClients.count,
               eligibleClients.allSatisfy({ Self.validAlias($0.alias) && Self.validLabel($0.name) }),
               legacyAlias.map(Self.validAlias) ?? true,
+              boardRevision.map({ $0 >= 0 }) ?? true, boardMembers.count <= 16,
+              Set(boardMembers).count == boardMembers.count, boardMembers.allSatisfy(Self.validAlias),
               Set(supported).count == supported.count,
               Set(supported).isSubset(of: Set(OWNClientPermissionCapability.editable)),
               hostRoots.count <= 32, Set(hostRoots).count == hostRoots.count,
@@ -196,17 +203,22 @@ struct OWNClientPolicyResponse: Decodable, Sendable {
     let supported: [OWNClientPermissionCapability]?
     let hostRoots: [String]?
     let code: String?
+    let boardRevision: Int?
+    let boardMembers: [String]?
+    let boardEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ok, policy, code
         case eligibleClients = "eligible_clients", legacyAlias = "legacy_client_alias"
         case supported = "supported_capabilities", hostRoots = "host_roots"
+        case boardRevision = "board_revision", boardMembers = "board_members", boardEnabled = "board_enabled"
     }
 
     var snapshot: OWNClientPolicySnapshot? {
         guard ok, let policy, let eligibleClients, let supported, let hostRoots else { return nil }
         return OWNClientPolicySnapshot(policy: policy, eligibleClients: eligibleClients,
-                                       legacyAlias: legacyAlias, supported: supported, hostRoots: hostRoots).validated()
+                                       legacyAlias: legacyAlias, supported: supported, hostRoots: hostRoots,
+                                       boardRevision: boardRevision, boardMembers: boardMembers ?? [], boardEnabled: boardEnabled ?? false).validated()
     }
 }
 
@@ -403,10 +415,30 @@ final class OWNClientPermissionsModel: ObservableObject {
         return await mutate(["action": "revoke", "alias": alias, "expected_revision": expectedRevision])
     }
 
+    func changeBoard(alias: String, enabled: Bool, snapshot: OWNClientPolicySnapshot) async -> Bool {
+        guard canMutate, self.snapshot == snapshot, let boardRevision = snapshot.boardRevision else { return false }
+        return await mutate(["action": "board_access", "alias": alias, "enabled": enabled,
+                             "expected_revision": snapshot.policy.revision, "board_revision": boardRevision])
+    }
+
+    func disconnect(alias: String, policyRevision: Int, boardRevision: Int) async -> Bool {
+        guard canMutate, let snapshot, snapshot.policy.revision == policyRevision,
+              snapshot.boardRevision == boardRevision else { return false }
+        return await mutate(["action": "disconnect", "alias": alias,
+                             "expected_revision": policyRevision, "board_revision": boardRevision])
+    }
+
     private static func confirmed(_ payload: [String: Any], in snapshot: OWNClientPolicySnapshot) -> Bool {
         guard let alias = payload["alias"] as? String, let action = payload["action"] as? String,
-              let revision = payload["expected_revision"] as? Int,
-              snapshot.policy.revision == revision + 1, snapshot.legacyAlias != alias else { return false }
+              let revision = payload["expected_revision"] as? Int else { return false }
+        if action == "disconnect" {
+            return !snapshot.eligibleClients.contains(where: { $0.alias == alias }) && !snapshot.boardMembers.contains(alias)
+                && snapshot.policy.grants[alias] == nil && snapshot.legacyAlias != alias
+        }
+        if action == "board_access", let enabled = payload["enabled"] as? Bool {
+            return snapshot.boardMembers.contains(alias) == enabled
+        }
+        guard snapshot.policy.revision == revision + 1, snapshot.legacyAlias != alias else { return false }
         if action == "revoke" { return snapshot.policy.grants[alias] == nil }
         guard action == "set", let grant = snapshot.policy.grants[alias],
               let capabilities = payload["capabilities"] as? [String],
@@ -430,7 +462,7 @@ final class OWNClientPermissionsModel: ObservableObject {
                 notice = "The bridge returned a policy but did not confirm the requested change. Review the current permissions."
                 return false
             }
-            notice = "Scoped permissions updated."
+            notice = payload["action"] as? String == "disconnect" ? "Client disconnected. OAuth, Board and scoped access removed." : "Client access updated."
             return true
         } catch {
             notice = (error as? OWNClientPolicyFailure ?? .unavailable).message
@@ -446,190 +478,146 @@ final class OWNClientPermissionsModel: ObservableObject {
 
 struct OWNClientPermissionsView: View {
     let serviceRunning: Bool
+    var onAccessChanged: () -> Void = {}
     @StateObject private var model = OWNClientPermissionsModel()
     @ClientPermissionState private var draft: OWNClientPolicyGrantDraft?
-    @ClientPermissionState private var pendingRevoke: RevokeIntent?
+    @ClientPermissionState private var expandedAlias: String?
+    @ClientPermissionState private var pending: Intent?
 
-    private struct RevokeIntent {
+    private struct Intent {
+        enum Kind { case revoke, disconnect, board(Bool) }
+        let kind: Kind
         let alias: String
         let name: String
-        let revision: Int
+        let snapshot: OWNClientPolicySnapshot
+        var title: String {
+            switch kind { case .revoke: "Remove tool access?"; case .disconnect: "Disconnect client?"; case .board(let enabled): enabled ? "Allow Board access?" : "Remove Board access?" }
+        }
+        var detail: String {
+            switch kind {
+            case .revoke: "Remove tool permissions for \(name). Board and OAuth remain connected."
+            case .disconnect: "Disconnect \(name) (…\(alias.suffix(6))), revoke all OAuth tokens, remove Board membership and tool grants. The client must authorize again to reconnect."
+            case .board(let enabled): enabled ? "Invite \(name) to the shared Board. No file permissions change." : "Remove Board membership and release its task assignments. Tool permissions and OAuth remain connected."
+            }
+        }
     }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Text("Client permissions")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
-                if model.isLoading || model.isMutating {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text(model.isOnline ? "Owner policy" : "Unavailable")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(model.isOnline ? WorkspaceStyle.mutedInk : WorkspaceStyle.caution)
-                }
-                Button {
-                    Task { await model.refresh() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
-                .disabled(!serviceRunning || model.isMutating)
-                .accessibilityLabel("Refresh client permissions")
-                .accessibilityIdentifier("own-client-policy.refresh")
+                Text("Clients").font(.system(size: 13, weight: .semibold)).foregroundStyle(WorkspaceStyle.inkPrimary)
+                Spacer()
+                if model.isLoading || model.isMutating { ProgressView().controlSize(.small) }
+                else if !model.isOnline { Text("Offline").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.caution) }
+                Button { Task { await model.refresh() } } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 11.5, weight: .medium)).frame(width: 28, height: 28).contentShape(Rectangle())
+                }.buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
+                    .disabled(!serviceRunning || model.isMutating).accessibilityLabel("Refresh clients")
+                    .accessibilityIdentifier("own-client-policy.refresh")
             }
-
             if let notice = model.notice {
-                Text(verbatim: notice)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("own-client-policy.notice")
+                Text(verbatim: notice).font(.system(size: 11.5)).foregroundStyle(WorkspaceStyle.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("own-client-policy.notice")
             }
-
             if let snapshot = model.snapshot {
-                Text("New clients have no scoped tool access until explicitly granted. Board invitations and discovery are separate.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !model.isOnline {
-                    Text("Last verified permissions shown read-only.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(WorkspaceStyle.caution)
-                }
+                if !model.isOnline { Text("Last verified access · read-only").font(.system(size: 11.5)).foregroundStyle(WorkspaceStyle.caution) }
                 if snapshot.participants.isEmpty {
-                    Text("No approved OAuth clients. Connect and authorize a client before granting access.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.vertical, 10)
-                } else {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ForEach(snapshot.participants) { participant in
-                            participantRow(participant, snapshot: snapshot)
+                    Text("No authorized clients. Connect a client in Setup.").font(.system(size: 12)).foregroundStyle(WorkspaceStyle.mutedInk)
+                }
+                ForEach(snapshot.participants) { participant in participantRow(participant, snapshot: snapshot) }
+            } else if !model.isLoading {
+                Text("Client access unavailable. Start or check the bridge.").font(.system(size: 12)).foregroundStyle(WorkspaceStyle.mutedInk)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .task(id: serviceRunning) { await model.poll(serviceRunning: serviceRunning) }
+            .sheet(item: $draft) { draft in OWNClientPermissionGrantEditor(model: model, draft: draft) }
+            .alert(pending?.title ?? "Change access?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { intent in
+                Button("Cancel", role: .cancel) { pending = nil }
+                Button("Confirm", role: .destructive) {
+                    pending = nil
+                    Task {
+                        switch intent.kind {
+                        case .revoke: if await model.revoke(alias: intent.alias, expectedRevision: intent.snapshot.policy.revision) { onAccessChanged() }
+                        case .disconnect:
+                            if let revision = intent.snapshot.boardRevision, await model.disconnect(alias: intent.alias, policyRevision: intent.snapshot.policy.revision, boardRevision: revision) { onAccessChanged() }
+                        case .board(let enabled): if await model.changeBoard(alias: intent.alias, enabled: enabled, snapshot: intent.snapshot) { onAccessChanged() }
                         }
                     }
                 }
-            } else if !model.isLoading {
-                Text("The verified local bridge did not return a valid owner policy. Permissions cannot be changed here.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 6)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: serviceRunning) { await model.poll(serviceRunning: serviceRunning) }
-        .sheet(item: $draft) { draft in
-            OWNClientPermissionGrantEditor(model: model, draft: draft)
-        }
-        .alert("Revoke scoped grant?", isPresented: Binding(
-            get: { pendingRevoke != nil },
-            set: { if !$0 { pendingRevoke = nil } }
-        ), presenting: pendingRevoke) { intent in
-            Button("Cancel", role: .cancel) { pendingRevoke = nil }
-            Button("Revoke grant", role: .destructive) {
-                pendingRevoke = nil
-                Task { _ = await model.revoke(alias: intent.alias, expectedRevision: intent.revision) }
-            }
-        } message: { intent in
-            Text("Remove scoped tool access for \(intent.name) (\(intent.alias)). This does not revoke its OAuth authorization or Board invitation.")
-        }
-        .accessibilityIdentifier("own-client-policy")
+            } message: { intent in Text(intent.detail) }
+            .accessibilityIdentifier("own-client-policy")
     }
 
-    private func participantRow(_ participant: OWNClientPolicySnapshot.Participant,
-                                snapshot: OWNClientPolicySnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: participant.legacy ? "exclamationmark.shield" : "person.crop.circle")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(participant.legacy ? WorkspaceStyle.caution : WorkspaceStyle.mutedInk)
-                    .frame(width: 21, height: 21)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: participant.name)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(WorkspaceStyle.inkPrimary)
-                        .lineLimit(1)
-                        .help(participant.name)
-                    Text(verbatim: participant.alias)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(WorkspaceStyle.mutedInk)
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(participant.alias)
-                    Text(participant.eligible ? "Approved OAuth alias" : "Not currently approved")
-                        .font(.system(size: 11))
-                        .foregroundStyle(participant.eligible ? WorkspaceStyle.subtleInk : WorkspaceStyle.caution)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if !participant.legacy {
-                    VStack(alignment: .trailing, spacing: 5) {
-                        if participant.eligible {
-                            Button {
-                                draft = OWNClientPolicyGrantDraft(alias: participant.alias, name: participant.name,
-                                                                  expectedRevision: snapshot.policy.revision)
-                            } label: {
-                                Text(participant.grant == nil ? "Grant…" : "Replace…")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .padding(.horizontal, 8)
-                                    .frame(height: 27)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(WorkspaceButton(restingFill: true, cornerRadius: 7))
-                            .disabled(!model.canMutate || snapshot.supported.isEmpty)
-                            .accessibilityIdentifier("own-client-policy.grant." + participant.alias)
+    private func participantRow(_ participant: OWNClientPolicySnapshot.Participant, snapshot: OWNClientPolicySnapshot) -> some View {
+        let board = snapshot.boardMembers.contains(participant.alias)
+        let scoped = participant.connected && participant.grant.map { $0.expiresAt > Date().timeIntervalSince1970 } == true
+        let legacy = participant.legacy
+        let expanded = expandedAlias == participant.alias
+        let access = [board && snapshot.boardEnabled && participant.connected ? "Board" : nil, scoped ? "Tools" : nil, legacy && participant.connected ? "Legacy tools" : nil].compactMap { $0 }.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 9) {
+            Button { expandedAlias = expanded ? nil : participant.alias } label: {
+                HStack(spacing: 9) {
+                    OWNClientMark(name: participant.name, isLocal: false, size: 30, fallback: "person.crop.circle")
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Text(verbatim: participant.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(WorkspaceStyle.inkPrimary)
+                            Text("…" + participant.alias.suffix(6)).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(WorkspaceStyle.subtleInk)
                         }
-                        if participant.grant != nil {
-                            Button {
-                                pendingRevoke = RevokeIntent(alias: participant.alias, name: participant.name,
-                                                             revision: snapshot.policy.revision)
-                            } label: {
-                                Text("Revoke…")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .padding(.horizontal, 8)
-                                    .frame(height: 25)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(WorkspaceButton(restingFill: true, destructive: true, cornerRadius: 7))
-                            .disabled(!model.canMutate)
-                            .accessibilityIdentifier("own-client-policy.revoke." + participant.alias)
-                        }
+                        Text(participant.connected ? (access.isEmpty ? "Authorized · no access" : access) : participant.eligible ? "Reconnect required" : "Disconnected · stored rules")
+                            .font(.system(size: 11)).foregroundStyle(legacy || !participant.eligible ? WorkspaceStyle.caution : WorkspaceStyle.mutedInk)
                     }
-                    .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 6)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").foregroundStyle(WorkspaceStyle.mutedInk).font(.system(size: 11, weight: .medium))
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("\(participant.name) client settings").accessibilityIdentifier("own-client-policy.client." + participant.alias)
+            if expanded {
+                WorkspaceSeparator()
+                HStack {
+                    Text("OAuth").font(.system(size: 12, weight: .medium))
+                    Spacer(); Text(participant.connected ? "Authorized" : participant.eligible ? "Reconnect required" : "Disconnected").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+                }
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Board access").font(.system(size: 12, weight: .medium))
+                        Text(snapshot.boardRevision == nil ? "Update bridge to manage" : board ? (snapshot.boardEnabled ? "Invited" : "Sharing paused") : "Not invited").font(.system(size: 11)).foregroundStyle(WorkspaceStyle.mutedInk)
+                    }
+                    Spacer()
+                    Button(board ? "Remove…" : "Allow…") { pending = .init(kind: .board(!board), alias: participant.alias, name: participant.name, snapshot: snapshot) }
+                        .buttonStyle(WorkspaceButton(restingFill: true)).disabled(!model.canMutate || snapshot.boardRevision == nil || (!board && (!snapshot.boardEnabled || !participant.connected)))
+                }
+                WorkspaceSeparator()
+                HStack {
+                    Text("Tool access").font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    if !legacy && participant.connected {
+                        Button(participant.grant == nil ? "Grant…" : "Edit…") {
+                            var value = OWNClientPolicyGrantDraft(alias: participant.alias, name: participant.name, expectedRevision: snapshot.policy.revision)
+                            if let grant = participant.grant {
+                                value.capabilities = Set(grant.capabilities.filter { snapshot.supported.contains($0) })
+                                if grant.uniqueRoots.count == 1 { value.root = grant.uniqueRoots[0] }
+                                let remaining = grant.expiresAt - Date().timeIntervalSince1970
+                                value.duration = OWNClientPermissionDuration.allCases.first(where: { Double($0.rawValue) >= remaining }) ?? .oneWeek
+                            } else if snapshot.supported.contains(.metadata) { value.capabilities = [.metadata] }
+                            draft = value
+                        }.buttonStyle(WorkspaceButton(restingFill: true)).disabled(!model.canMutate || snapshot.supported.isEmpty)
+                    }
+                    if participant.grant != nil && !legacy {
+                        Button("Remove…") { pending = .init(kind: .revoke, alias: participant.alias, name: participant.name, snapshot: snapshot) }
+                            .buttonStyle(WorkspaceButton(restingFill: true, destructive: true)).disabled(!model.canMutate)
+                    }
+                }
+                if legacy { Text("Legacy host-wide tool profile. Disconnect to revoke this identity; reconnect for scoped access.").font(.system(size: 11.5)).foregroundStyle(WorkspaceStyle.caution) }
+                else if let grant = participant.grant { grantDetails(grant, participant: participant, supported: snapshot.supported) }
+                else { Text("No tool rights. Choose Grant to give basic metadata or specific folder access.").font(.system(size: 11.5)).foregroundStyle(WorkspaceStyle.mutedInk) }
+                WorkspaceSeparator()
+                HStack {
+                    Text(verbatim: participant.alias).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(WorkspaceStyle.subtleInk).textSelection(.enabled).lineLimit(1)
+                    Spacer()
+                    Button("Disconnect…") { pending = .init(kind: .disconnect, alias: participant.alias, name: participant.name, snapshot: snapshot) }
+                        .buttonStyle(WorkspaceButton(restingFill: true, destructive: true)).disabled(!model.canMutate || snapshot.boardRevision == nil)
                 }
             }
-
-            if participant.legacy {
-                Text("Legacy compatibility")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.caution)
-                Text("This exact alias is managed by owner-local compatibility configuration. Scoped grant actions cannot revoke or replace it.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let grant = participant.grant {
-                grantDetails(grant, participant: participant, supported: snapshot.supported)
-            } else if !participant.legacy {
-                Text("No scoped tool grant")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
-        .accessibilityIdentifier("own-client-policy.client." + participant.alias)
+        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(WorkspaceStyle.surfaceL2, in: RoundedRectangle(cornerRadius: WorkspaceStyle.wellRadius, style: .continuous))
     }
 
     private func grantDetails(_ grant: OWNClientPolicySnapshot.Grant, participant: OWNClientPolicySnapshot.Participant,
@@ -743,8 +731,8 @@ private struct OWNClientPermissionGrantEditor: View {
                 .accessibilityIdentifier("own-client-policy.review")
             }
         }
-        .padding(18)
-        .frame(width: 440, height: 470)
+        .padding(DSTokens.Space.xl + 2)
+        .frame(minWidth: 400, idealWidth: 440, maxWidth: 520, minHeight: 400, idealHeight: 470, maxHeight: 560)
         .alert(replacing ? "Replace this grant?" : "Grant scoped access?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
             Button(replacing ? "Replace grant" : "Grant access", role: replacing ? .destructive : nil) {

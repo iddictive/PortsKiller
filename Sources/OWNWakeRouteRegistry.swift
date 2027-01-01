@@ -1,29 +1,94 @@
 import Combine
+import CryptoKit
 import Foundation
 
 /// Owner's explicit per-route consent and dispatch ceilings. These are
 /// configuration, not evidence of permission, quotas or a delivery guarantee.
 struct OWNWakeRoutePolicy: Codable, Equatable, Sendable {
+    struct Burst: Codable, Equatable, Sendable {
+        var size = 3
+        var minimumGapSeconds = 20
+        var maximumGapSeconds = 30
+        var minimumRestSeconds = 120
+        var maximumRestSeconds = 180
+
+        var isValid: Bool {
+            (1...3).contains(size) && (20...60).contains(minimumGapSeconds)
+                && (minimumGapSeconds...60).contains(maximumGapSeconds)
+                && (120...180).contains(minimumRestSeconds)
+                && (minimumRestSeconds...180).contains(maximumRestSeconds)
+        }
+        var consentFields: [String] {
+            ["burst-v1", String(size), String(minimumGapSeconds), String(maximumGapSeconds),
+             String(minimumRestSeconds), String(maximumRestSeconds)]
+        }
+    }
+
     var ownerOptIn = false
     var cooldownSeconds = 300
     var maxAttemptsPerHour = 3
+    // Missing on legacy configurations: retain their exact cadence and digest.
+    var burst: Burst? = nil
+    var automaticConsentDigest: String? = nil
 
     var isValid: Bool {
-        (60...3_600).contains(cooldownSeconds) && (1...12).contains(maxAttemptsPerHour)
+        (60...3_600).contains(cooldownSeconds)
+            && (1...(burst == nil ? 12 : 15)).contains(maxAttemptsPerHour)
+            && (burst?.isValid ?? true)
+            && (automaticConsentDigest.map { ownerOptIn && $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } } ?? true)
     }
 
-    /// The dispatcher must supply durable, reconciled attempt times for this
-    /// route (including any uncertain submission) and persist the next intent
-    /// atomically before delivery. This function does not create that ledger.
-    func allowsDispatch(now: Double, attemptTimes: [Double]) -> Bool {
-        guard ownerOptIn, isValid, now.isFinite, now >= 0,
-              attemptTimes.count <= 10_000,
-              attemptTimes.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= now })
-        else { return false }
-        if let latest = attemptTimes.max(), now - latest < Double(cooldownSeconds) {
-            return false
+    var cadenceLabel: String {
+        if let burst {
+            return "Up to \(burst.size) wakes · \(burst.minimumGapSeconds)–\(burst.maximumGapSeconds)s spacing · \(burst.minimumRestSeconds / 60)–\(burst.maximumRestSeconds / 60)m cooling · max \(maxAttemptsPerHour)/h"
         }
-        return attemptTimes.filter { now - $0 < 3_600 }.count < maxAttemptsPerHour
+        return "Minimum \(cooldownSeconds)s between wakes · max \(maxAttemptsPerHour)/h"
+    }
+
+    /// One source of truth for the admission transaction, countdown, and UI.
+    /// Counts every reserved submission (including uncertain outcomes) in the
+    /// last rolling hour. Jitter is stable across polls/restarts; it spreads
+    /// work rather than probing or circumventing provider controls.
+    func nextEligibleDispatchTime(now: Double, attemptTimes: [Double], routeID: UUID? = nil) -> Double? {
+        guard ownerOptIn, isValid, now.isFinite, (0...253_402_300_799).contains(now),
+              attemptTimes.count <= 10_000,
+              attemptTimes.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= now }),
+              burst == nil || routeID != nil else { return nil }
+        let times = attemptTimes.filter { now - $0 < 3_600 }.sorted()
+        var next = now
+        if let latest = times.last {
+            if let burst, let routeID {
+                // Start a fresh burst after an actual cooling gap. A late
+                // check does not manufacture or erase attempted dispatches.
+                var count = 1
+                for index in times.indices.reversed().dropLast() {
+                    guard times[index] - times[index - 1] < Double(burst.minimumRestSeconds) else { break }
+                    count += 1
+                    if count >= burst.size { break }
+                }
+                let cooling = count >= burst.size
+                let minimum = cooling ? burst.minimumRestSeconds : burst.minimumGapSeconds
+                let maximum = cooling ? burst.maximumRestSeconds : burst.maximumGapSeconds
+                // Seed is route identity, last-attempt hour and exact attempt
+                // timestamp plus burst count; stable even as the poll crosses
+                // a wall-clock hour. No random retry loop or provider probes.
+                let seed = "\(routeID.uuidString.lowercased()):\(Int64(latest / 3600)):\(latest.bitPattern):\(count):\(cooling)"
+                let digest = SHA256.hash(data: Data(seed.utf8))
+                let value = digest.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                let jitter = minimum + Int(value % UInt64(maximum - minimum + 1))
+                next = max(next, latest + Double(jitter))
+            } else {
+                next = max(next, latest + Double(cooldownSeconds))
+            }
+        }
+        if times.count >= maxAttemptsPerHour {
+            next = max(next, times[times.count - maxAttemptsPerHour] + 3_600)
+        }
+        return next
+    }
+
+    func allowsDispatch(now: Double, attemptTimes: [Double], routeID: UUID? = nil) -> Bool {
+        nextEligibleDispatchTime(now: now, attemptTimes: attemptTimes, routeID: routeID) == now
     }
 }
 
@@ -40,6 +105,16 @@ struct OWNWakeRoute: Codable, Equatable, Identifiable, Sendable {
     var gmailAccountID: String?
     var policy = OWNWakeRoutePolicy()
 
+    /// Provider-side Dotmail event cap remains absolute even for a legacy or
+    /// manually edited profile. Clamping can only reduce an approved bound.
+    var dispatchPolicy: OWNWakeRoutePolicy {
+        guard provider == .dot else { return policy }
+        var effective = policy
+        effective.burst = nil
+        effective.maxAttemptsPerHour = min(2, effective.maxAttemptsPerHour)
+        return effective
+    }
+
     fileprivate struct Key: Hashable {
         let deviceID: UUID
         let boardID: UUID
@@ -55,7 +130,7 @@ struct OWNWakeRoute: Codable, Equatable, Identifiable, Sendable {
     }
 
     fileprivate var isValid: Bool {
-        guard Self.validAlias(participantAlias), policy.isValid,
+        guard (Self.validAlias(participantAlias) || (provider == .dot && participantAlias == "owner")), policy.isValid,
               !Self.zeroUUID(id), !Self.zeroUUID(deviceID),
               !Self.zeroUUID(boardID), !Self.zeroUUID(profileID) else { return false }
         if provider.usesEmail {
@@ -153,6 +228,7 @@ final class OWNWakeRouteRegistry: ObservableObject {
             let old = routes[index]
             candidate.policy.ownerOptIn = old.key == value.key && old.policy.ownerOptIn
                 && value.policy.ownerOptIn
+            candidate.policy.automaticConsentDigest = candidate.policy.ownerOptIn && old.policy == value.policy ? old.policy.automaticConsentDigest : nil
             next[index] = candidate
         } else {
             guard routes.count < Self.maxRoutes else {
@@ -160,6 +236,7 @@ final class OWNWakeRouteRegistry: ObservableObject {
                 return false
             }
             candidate.policy.ownerOptIn = false
+            candidate.policy.automaticConsentDigest = nil
             next.append(candidate)
         }
         guard Set(next.map(\.key)).count == next.count else {
@@ -175,6 +252,20 @@ final class OWNWakeRouteRegistry: ObservableObject {
               !enabled || routes[index].provider.usesEmail else { return false }
         var next = routes
         next[index].policy.ownerOptIn = enabled
+        if !enabled { next[index].policy.automaticConsentDigest = nil }
+        return persist(next)
+    }
+
+    /// Explicit owner toggle: bind consent to exact account, recipient, actor,
+    /// board, device and limits, never inherited across edits or reconnects.
+    @discardableResult
+    func setAutomaticWake(id: UUID, digest: String) -> Bool {
+        guard checkUnchanged(), let index = routes.firstIndex(where: { $0.id == id }),
+              routes[index].provider.usesEmail else { return false }
+        var next = routes
+        next[index].policy.ownerOptIn = true
+        next[index].policy.automaticConsentDigest = digest
+        guard next[index].isValid else { return false }
         return persist(next)
     }
 
@@ -193,9 +284,9 @@ final class OWNWakeRouteRegistry: ObservableObject {
         else { return .hold(.deviceUnverified) }
         guard let boardID = context.verifiedBoardID, !OWNWakeRoute.zeroUUID(boardID)
         else { return .hold(.boardUnverified) }
-        guard OWNWakeRoute.validAlias(context.participantAlias),
-              context.boardParticipantAliases.count <= 16,
-              context.boardParticipantAliases.allSatisfy(OWNWakeRoute.validAlias)
+        guard (OWNWakeRoute.validAlias(context.participantAlias) || (context.participantAlias == "owner" && context.profileProvider == .dot)),
+              context.boardParticipantAliases.subtracting(["owner"]).count <= 16,
+              context.boardParticipantAliases.allSatisfy({ OWNWakeRoute.validAlias($0) || $0 == "owner" })
         else { return .hold(.invalidContext) }
         guard context.boardParticipantAliases.contains(context.participantAlias)
         else { return .hold(.participantMissingOrRevoked) }
@@ -235,7 +326,11 @@ final class OWNWakeRouteRegistry: ObservableObject {
                   let keys = Set(route.keys)
                   guard required.isSubset(of: keys), keys.isSubset(of: required.union(["gmailAccountID"])),
                         let policy = route["policy"] as? [String: Any],
-                        Set(policy.keys) == ["ownerOptIn", "cooldownSeconds", "maxAttemptsPerHour"] else { return false }
+                        Set(["ownerOptIn", "cooldownSeconds", "maxAttemptsPerHour"]).isSubset(of: Set(policy.keys)),
+                        Set(policy.keys).isSubset(of: ["ownerOptIn", "cooldownSeconds", "maxAttemptsPerHour", "automaticConsentDigest", "burst"]) else { return false }
+                  if let rawBurst = policy["burst"] {
+                      guard let burst = rawBurst as? [String: Any], Set(burst.keys) == ["size", "minimumGapSeconds", "maximumGapSeconds", "minimumRestSeconds", "maximumRestSeconds"] else { return false }
+                  }
                   return true
               }),
               let document = try? JSONDecoder().decode(Document.self, from: data),

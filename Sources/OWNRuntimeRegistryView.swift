@@ -16,9 +16,12 @@ final class OWNRuntimeRegistryModel: ObservableObject {
 
     @Published private(set) var state: State = .loading
     @Published private(set) var records: [OWNAgentRuntimeRecord] = []
+    @Published private(set) var executionGraph: OWNExecutionGraphSnapshot?
+    @Published private(set) var sourceIdentity: OWNTaskBoardIdentity?
 
     func replace(
         deviceID: UUID,
+        boardIdentity: OWNTaskBoardIdentity? = nil,
         processes: [OWNRuntimeProcessObservation],
         workspaces: [OWNRuntimeRegisteredWorkspace] = [],
         adapterSessions: [OWNRuntimeAdapterSession] = [],
@@ -36,13 +39,27 @@ final class OWNRuntimeRegistryModel: ObservableObject {
             board: board, boardVerifiedCurrent: boardVerifiedCurrent, now: observedAt
         )
         if next != records { records = next }
+        let graph = OWNExecutionGraph.project(board: board, boardVerifiedCurrent: boardVerifiedCurrent,
+            runtimes: next, bridgeActivity: bridgeActivity, verifiedBridgeRunning: verifiedBridgeRunning,
+            now: observedAt)
+        if graph != executionGraph { executionGraph = graph }
+        sourceIdentity = boardIdentity?.deviceID == deviceID ? boardIdentity : nil
         if state != .ready(observedAt) { state = .ready(observedAt) }
+    }
+
+    func beginLoading() {
+        records = []
+        executionGraph = nil
+        sourceIdentity = nil
+        state = .loading
     }
 
     /// Do not present the previous process/connector snapshot as current when
     /// the source fails. The app's existing refresh owner may try again.
     func markUnavailable() {
         records = []
+        executionGraph = nil
+        sourceIdentity = nil
         state = .unavailable
     }
 }
@@ -295,24 +312,8 @@ struct OWNRuntimeRegistryView: View {
     }
 
     private func empty(_ title: String, detail: String, symbol: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 14))
-                .foregroundStyle(WorkspaceStyle.mutedInk)
-                .frame(width: 25, height: 22)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(WorkspaceStyle.inkPrimary)
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(WorkspaceStyle.mutedInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        DSEmptyState(title, detail: detail, symbol: symbol, layout: .inline)
+            .frame(minHeight: 64)
     }
 
     private func abbreviated(_ value: String) -> String {
@@ -378,7 +379,9 @@ struct OWNRuntimeRegistryView: View {
         }
     }
 
-    private func providerTitle(_ provider: OWNRuntimeProvider) -> String {
+    private func providerTitle(_ provider: OWNRuntimeProvider) -> String { Self.providerTitle(provider) }
+
+    static func providerTitle(_ provider: OWNRuntimeProvider) -> String {
         switch provider {
         case .codexCLI: "Codex CLI"
         case .antigravityCLI: "Antigravity CLI"

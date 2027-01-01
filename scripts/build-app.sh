@@ -20,7 +20,7 @@ cp "$ROOT_DIR/.build/release/PortsKiller" "$MACOS_DIR/PortsKiller"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 # Only the reviewed connector source manifest is packaged. No local settings/state.
 mkdir -p "$RESOURCES_DIR/GeminiBridge"
-for file in server.py oauth_proxy.py browser_helper.py scoped_edit_helper.py bridge_paths.py bridge_activity.py own_board.py own_client_policy.py own_project_registry.py own_checkout_evidence.py test_server.py test_bridge_activity.py test_own_board.py test_own_client_policy.py test_policy_integration.py test_own_project_registry.py setup.sh start.sh install-launchagent.sh requirements.txt .env.example README.md; do
+for file in server.py oauth_proxy.py browser_helper.py scoped_edit_helper.py bridge_paths.py bridge_activity.py own_board.py own_client_policy.py own_project_registry.py own_checkout_evidence.py test_server.py test_bridge_activity.py test_own_board.py test_own_client_policy.py test_policy_integration.py test_own_project_registry.py test_oauth_device.py setup.sh start.sh install-launchagent.sh requirements.txt .env.example README.md; do
     cp "$ROOT_DIR/Resources/GeminiBridge/$file" "$RESOURCES_DIR/GeminiBridge/$file"
 done
 
@@ -58,7 +58,20 @@ PLIST
 dot_clean -m "$APP_DIR" 2>/dev/null || true
 find "$APP_DIR" -name '._*' -delete
 find "$APP_DIR" -print0 | xargs -0 xattr -c 2>/dev/null || true
-codesign --force --deep --sign - "$APP_DIR"
+# An owner-local signing identity preserves Keychain access across local
+# updates. No personal certificate ID is shipped or stored in the repository.
+SIGN_IDENTITY="${PORTSKILLER_SIGN_IDENTITY:-}"
+LOCAL_SIGNING_CONFIG="$HOME/Library/Application Support/PortsKiller/Configuration/local-signing-identity"
+if [[ -z "$SIGN_IDENTITY" && -f "$LOCAL_SIGNING_CONFIG" && ! -L "$LOCAL_SIGNING_CONFIG" ]]; then
+    read -r SIGN_IDENTITY < "$LOCAL_SIGNING_CONFIG"
+fi
+if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
+    [[ "$SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo "Invalid local signing identity" >&2; exit 1; }
+    security find-identity -v -p codesigning | grep -qi "$SIGN_IDENTITY" || { echo "Configured local signing identity unavailable" >&2; exit 1; }
+    codesign --force --deep --sign "$SIGN_IDENTITY" --timestamp=none "$APP_DIR"
+else
+    codesign --force --deep --sign - "$APP_DIR"
+fi
 codesign --verify --deep --strict "$APP_DIR"
 
 if [[ "${PORTSKILLER_APP_ONLY:-0}" == 1 ]]; then

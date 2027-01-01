@@ -46,7 +46,7 @@ struct ConnectorsView: View {
     let profilesModel: ConnectorProfilesModel
     @Binding var selection: ConnectorSelection
 
-    @ConnectorState private var bridgeSection: GeminiBridgeSection = .status
+    @ConnectorState private var bridgeSection: GeminiBridgeSection = .activity
     @ConnectorState private var pendingAction: BridgeControl?
     @ConnectorState private var configurationDraft: GeminiBridgeConfiguration?
     @ConnectorState private var configurationBaseline: GeminiBridgeConfiguration?
@@ -105,7 +105,7 @@ struct ConnectorsView: View {
                 Group {
                     if bridgeSection == .setup {
                         ConnectorSetupView {
-                            selectSection(.settings)
+                            selectSection(.activity)
                         }
                     } else {
                         GeminiBridgeView(
@@ -147,7 +147,7 @@ struct ConnectorsView: View {
             updateConfiguration(updated)
         }
         .alert(
-            pendingAction == .apply ? "Apply permissions and restart?" :
+            pendingAction == .apply ? "Apply host settings and restart?" :
                 pendingAction == .stop ? "Stop Gemini Bridge?" : "Restart Gemini Bridge?",
             isPresented: Binding(
                 get: { pendingAction != nil },
@@ -162,7 +162,7 @@ struct ConnectorsView: View {
             }
         } message: { action in
             if action == .apply {
-                Text("The saved permissions take effect after the bridge restarts. Existing OAuth grants are retained. In-flight requests may be interrupted.")
+                Text("The saved host settings take effect after the bridge restarts. Existing OAuth grants are retained. In-flight requests may be interrupted.")
             } else if let count = snapshot.activeCallCount, count > 0 {
                 Text("This may interrupt \(count) active \(count == 1 ? "request" : "requests"). Existing OAuth grants are retained.")
             } else {
@@ -252,20 +252,11 @@ struct ConnectorsView: View {
     }
 
     private var statusPill: some View {
-        let color = GeminiBridgePresentation.color(for: snapshot.state)
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-            Text(GeminiBridgePresentation.title(for: snapshot.state))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(color)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(color.opacity(0.12), in: Capsule())
+        DSBadge(
+            text: GeminiBridgePresentation.title(for: snapshot.state),
+            customTint: GeminiBridgePresentation.color(for: snapshot.state),
+            showDot: true
+        )
         .accessibilityIdentifier("gemini-bridge.status")
     }
 
@@ -317,39 +308,27 @@ struct ConnectorsView: View {
 
     private func controlButton(_ action: BridgeControl, available: Bool) -> some View {
         let disabled = !available || bridgeModel.isBusy
-        let isStop = action == .stop
-        return Button {
+        return DSActionButton(
+            title: action.rawValue,
+            symbol: action.symbol,
+            variant: action == .stop ? .destructive : .secondary,
+            size: .compact,
+            disabled: disabled,
+            identifier: "gemini-bridge.\(action.rawValue.lowercased())",
+            helpText: action.rawValue + " Mac MCP"
+        ) {
             if action != .start && snapshot.activeCallCount != 0 {
                 pendingAction = action
             } else {
                 perform(action)
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: action.symbol)
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(action.rawValue)
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .foregroundStyle(
-                disabled
-                    ? WorkspaceStyle.disabledInk
-                    : (isStop ? WorkspaceStyle.negative : WorkspaceStyle.inkPrimary)
-            )
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(WorkspaceButton(restingFill: true, destructive: isStop, cornerRadius: 7))
-        .disabled(disabled)
-        .accessibilityLabel(action.rawValue)
-        .accessibilityIdentifier("gemini-bridge.\(action.rawValue.lowercased())")
-        .help(action.rawValue + " Mac MCP")
     }
 
     private var bridgeTabs: some View {
+        HStack(spacing: 8) {
         WorkspaceSegmentedControl(
-            options: GeminiBridgeSection.allCases,
+            options: [GeminiBridgeSection.activity, .computerUse, .status, .setup],
             selection: Binding(
                 get: { bridgeSection },
                 set: { selectSection($0) }
@@ -362,6 +341,12 @@ struct ConnectorsView: View {
             expand: true
         )
         .accessibilityIdentifier("gemini-bridge.section")
+        Button { selectSection(bridgeSection == .settings ? .activity : .settings) } label: {
+            Image(systemName: "gearshape").font(.system(size: 13, weight: .medium))
+                .frame(width: 30, height: 26).contentShape(Rectangle())
+        }.buttonStyle(WorkspaceButton(restingFill: true))
+            .accessibilityLabel("Host settings").help("Host settings")
+        }
     }
 
     private var stickyApplyBar: some View {
@@ -375,7 +360,7 @@ struct ConnectorsView: View {
                 } else if !validLimits {
                     barStatus("A limit value is outside its allowed range.", color: WorkspaceStyle.caution)
                 } else if draftChanged {
-                    barStatus("Unsaved permission changes", color: WorkspaceStyle.caution)
+                    barStatus("Unsaved host settings", color: WorkspaceStyle.caution)
                 }
 
                 Spacer(minLength: 8)
@@ -424,14 +409,10 @@ struct ConnectorsView: View {
     }
 
     private func barStatus(_ message: String, color: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
+        HStack(spacing: DSTokens.Space.sm) {
+            DSStatusDot(color: color)
             Text(message)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(color)
+                .dsText(.captionMedium, color: color)
                 .lineLimit(1)
         }
     }

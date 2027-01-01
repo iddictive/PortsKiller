@@ -123,6 +123,52 @@ class MCPPolicyIntegrationTests(unittest.TestCase):
         self.assertFalse(f.rpc(t1,"read_file",{"path":str(first)})["ok"])
         self.assertTrue(f.rpc(t1,"board_list",{})["ok"])
 
+    def test_client_disconnect_revokes_every_access_layer_and_survives_restart(self):
+        f=self.f
+        c1,t1=f.mint("Same name"); c2,t2=f.mint("Same name")
+        a1,a2=self.alias(c1),self.alias(c2)
+        board=f.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_aliases":[a1,a2]}).json()["board"]
+        self.assertEqual(self.grant(a1,["metadata"],{}).status_code,200)
+        self.assertEqual(self.grant(a2,["metadata"],{},revision=1).status_code,200)
+        self.restart(own_legacy_client_alias=a1)
+        state=self.policy().json(); self.assertEqual(state["board_members"],[a1,a2]); self.assertTrue(state["board_enabled"])
+        payload={"action":"disconnect","alias":a1,"expected_revision":state["policy"]["revision"],"board_revision":state["board_revision"]}
+        self.assertEqual(self.policy(payload,token=t2).status_code,403)
+        self.assertEqual(self.policy({**payload,"board_revision":0}).status_code,409)
+        self.assertTrue(f.rpc(t1,"system_status",{})["ok"])
+        disconnected=self.policy(payload)
+        self.assertEqual(disconnected.status_code,200,disconnected.text)
+        read=disconnected.json(); self.assertIsNone(read["legacy_client_alias"])
+        self.assertEqual(read["board_members"],[a2]); self.assertNotIn(a1,read["policy"]["grants"])
+        self.assertEqual({x["alias"] for x in read["eligible_clients"]},{a2})
+        for _ in range(2):
+            rejected=f.client.post(f.base+"/mcp",headers=f.headers(t1),json={"jsonrpc":"2.0","id":1,"method":"tools/list"})
+            self.assertEqual(rejected.status_code,401)
+            self.assertTrue(f.rpc(t2,"board_list",{})["ok"])
+            self.assertTrue(f.rpc(t2,"system_status",{})["ok"])
+            self.restart(own_legacy_client_alias=a1)
+        # An old registration cannot obtain another access token without a new registration and consent.
+        self.assertEqual(f.client.post(f.base+"/token",data={"grant_type":"refresh_token","client_id":c1,"refresh_token":"unused"}).status_code,401)
+
+    def test_board_access_management_does_not_change_tool_grant(self):
+        f=self.f
+        c1,t1=f.mint("Board teammate"); c2,t2=f.mint("Existing teammate")
+        a1,a2=self.alias(c1),self.alias(c2)
+        f.endpoint({"action":"configure","expected_revision":0,"project_name":"Fixture","enabled":True,"client_aliases":[a2]})
+        self.assertEqual(self.grant(a1,["metadata"],{}).status_code,200)
+        state=self.policy().json()
+        data={"action":"board_access","alias":a1,"enabled":True,"expected_revision":state["policy"]["revision"],"board_revision":state["board_revision"]}
+        invited=self.policy(data); self.assertEqual(invited.status_code,200,invited.text)
+        self.assertTrue(f.rpc(t1,"board_list",{})["ok"])
+        self.assertTrue(f.rpc(t1,"system_status",{})["ok"])
+        updated=invited.json()
+        removed=self.policy({**data,"enabled":False,"board_revision":updated["board_revision"]})
+        self.assertEqual(removed.status_code,200,removed.text)
+        self.assertFalse(f.rpc(t1,"board_list",{})["ok"])
+        self.assertTrue(f.rpc(t1,"system_status",{})["ok"])
+        self.assertTrue(f.rpc(t2,"board_list",{})["ok"])
+        self.assertEqual(removed.json()["policy"],state["policy"])
+
     def test_exact_explicit_legacy_alias_migration_not_same_name(self):
         f=self.f
         c1,t1=f.mint("Same name"); c2,t2=f.mint("Same name")
